@@ -63,7 +63,10 @@
         "rpm",
         "zip"
       ],
-      "icon": "./icons/icon-512.png"
+      "icon": "./icons/icon-512.png",
+      "maintainer": "dahua <970263611@qq.com>",
+      "category": "Utility",
+      "syncDesktopName": true
     },
     "nsis": {
       "oneClick": false,
