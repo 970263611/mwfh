@@ -14,7 +14,7 @@ function waitAllIceComplete(pc) {
         const allCandidates = []
         // 5 秒超时兜底
         const timer = setTimeout(() => {
-            pushLog('系统', 'ICE收集超时，返回当前已收集候选', 'log-warn')
+            AppLog.warn('RTC', 'ICE 候选收集超时，使用已收集候选')
             resolve({sdp: pc.localDescription, candidates: allCandidates})
         }, 5000)
 
@@ -60,9 +60,9 @@ async function startRtc(node, videoDom) {
         ordered: false,
         maxRetransmits: 3
     })
-    dc.onopen = () => pushLog('系统', 'RTC数据通道建立成功', 'log-succ')
-    dc.onmessage = (ev) => pushLog('系统', 'RTC数据通道接收消息：' + ev.data, 'log-succ')
-    dc.onerror = (err) => pushLog('系统', 'RTC数据通道异常：' + err.message, 'log-err')
+    dc.onopen = () => AppLog.success('RTC', '数据通道建立成功')
+    dc.onmessage = (ev) => AppLog.success('RTC', '数据通道接收消息：' + ev.data)
+    dc.onerror = (err) => AppLog.error('RTC', '数据通道异常：' + err.message)
 
     // 手动创建视频收发器，声明只接收视频（发起方不发送自己的画面）
     pc.addTransceiver('video', {direction: 'recvonly'})
@@ -70,10 +70,10 @@ async function startRtc(node, videoDom) {
     // 接收远端视频轨道
     const remoteStream = new MediaStream()
     pc.ontrack = (e) => {
-        pushLog('系统', '收到远端轨道' + e.track.kind, 'log-succ')
+        AppLog.success('RTC', '收到远端轨道：' + e.track.kind)
         remoteStream.addTrack(e.track)
         videoDom.srcObject = remoteStream
-        videoDom.play().catch(err => pushLog('系统', 'RTC播放异常：' + err.message, 'log-err'))
+        videoDom.play().catch(err => AppLog.error('RTC', '播放异常：' + err.message))
     }
 
     // 创建 offer 并收集 ICE
@@ -155,7 +155,7 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
             pc_.addTrack(track, localStream)
         }
     } catch (err) {
-        pushLog('错误', err.message, 'log-err')
+        AppLog.error('RTC', err.message)
         return
     }
 
@@ -221,7 +221,7 @@ async function peerClose(peer) {
         // 最后关闭连接
         peer.close()
     } catch (err) {
-        pushLog('系统', `RTC关闭异常: ${err.message}`, 'log-err')
+        AppLog.error('RTC', `关闭异常：${err.message}`)
     }
 }
 
@@ -250,7 +250,7 @@ function sendMessage(channel, data) {
             const msg = typeof data === 'string' ? data : JSON.stringify(data)
             channel.send(msg)
         } catch (err) {
-            pushLog('系统', '发送DC消息异常：' + err.message, 'log-err')
+            AppLog.error('RTC', '发送数据通道消息异常：' + err.message)
         }
     }
 }

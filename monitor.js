@@ -235,7 +235,7 @@ function monitorStart(videoDom, remoteW = 1920, remoteH = 1080) {
             throttle: 16,
             minDelta: 0.002
         })
-        pushLog('系统', '打开键鼠监听', 'log-succ')
+        AppLog.success('INPUT', '键鼠监听已开启')
     }
 }
 
@@ -253,6 +253,6 @@ function monitorDestroy() {
     if (capture) {
         capture.destroy()
         capture = null
-        pushLog('系统', '已关闭键鼠监听', 'log-succ')
+        AppLog.success('INPUT', '键鼠监听已关闭')
     }
 }

@@ -1,142 +1,183 @@
-const http = require('http')
-const fs = require('fs')
-const path = require('path')
-const {URL} = require('url')
-const crypto = require('crypto')
-
-// 全局引用，由 start() 初始化
-let win, db, args
+'use strict'
 
 /**
- * HTTP 服务端
- * 处理三类请求：
- *   GET  /  - 文字消息
- *   POST /  - 文件上传
- *   PUT  /  - RTC 信令
+ * HTTP 传输模块
+ *
+ * 服务端：GET 收文字 / POST 收文件 / PUT 收 RTC 信令
+ * 客户端：sendGet / sendPostFile / sendPutRtc
+ *
+ * 依赖通过 context 注入，日志通过 logger 统一输出，不再直接持有窗口与数据库引用。
  */
-const server = http.createServer((req, res) => {
-    // 从请求头取密钥
+
+const http = require('node:http')
+const fs = require('node:fs')
+const path = require('node:path')
+const crypto = require('node:crypto')
+const {URL} = require('node:url')
+
+const ctx = require('./context')
+const logger = require('./logger')
+
+/** 日期格式化为 "年月日时分"，用于分钟级动态密钥 */
+function timeKey(date) {
+    const p = (n) => String(n).padStart(2, '0')
+    return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}${p(date.getHours())}${p(date.getMinutes())}`
+}
+
+/** 当前分钟 / 前一分钟的密钥，容差 ±1 分钟 */
+function nowSecret() {
+    return md5('Hua' + ctx.db.data.secret + timeKey(new Date()))
+}
+
+function prevSecret() {
+    return md5('Hua' + ctx.db.data.secret + timeKey(new Date(Date.now() - 60000)))
+}
+
+function md5(str) {
+    return crypto.createHash('md5').update(str, 'utf8').digest('hex')
+}
+
+/** IPv6 地址作为 URL hostname 时需要去方括号 */
+function cleanHost(host) {
+    return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
+/** 鉴权：本机密钥非空时校验请求头中的分钟密钥 */
+function authorized(req) {
+    if (ctx.db.data.secret === '') return true
     const secret = req.headers['mwfh-secret']
+    return secret === nowSecret() || secret === prevSecret()
+}
 
-    // 计算当前/前一分钟的合法密钥（允许 ±1 分钟时钟差）
-    const s1 = md5('Hua' + db.data.secret + getNowMin())
-    const s2 = md5('Hua' + db.data.secret + getPrevMin())
+/** 去掉 URL host 的方括号，供 http.request 使用 */
+function requestTarget(baseUrl) {
+    const urlObj = new URL(baseUrl)
+    return {
+        urlObj,
+        options: {
+            hostname: cleanHost(urlObj.hostname),
+            port: urlObj.port || undefined,
+            path: urlObj.pathname + urlObj.search
+        }
+    }
+}
 
-    // 鉴权：本机密钥非空时校验
-    if (secret !== s1 && secret !== s2 && db.data.secret !== '') {
+/** 解析 GET query 参数 */
+function parseGetParams(req) {
+    const params = {}
+    new URL(req.url, `http://${req.headers.host}`).searchParams.forEach((v, k) => {
+        params[k] = v
+    })
+    return params
+}
+
+// ========== 服务端 ==========
+
+const server = http.createServer((req, res) => {
+    if (!authorized(req)) {
+        logger.debug('HTTP', '鉴权失败', req.socket.remoteAddress)
         res.writeHead(403)
         res.end(JSON.stringify({code: 403}))
         return
     }
 
-    res.setHeader('Content-Type', 'application/jsoncharset=utf-8')
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
     const pathname = new URL(req.url, `http://${req.headers.host}`).pathname
 
-    // GET - 接收文字消息
-    if (pathname === '/' && req.method === 'GET') {
-        const params = parseGetParams(req)
-        win.webContents.send('trace-show', {
-            time: new Date().toLocaleString('zh-CN'),
-            target: params.name,
-            msg: '接收到新文字信息：' + params.data,
-            type: 'log-succ'
-        })
-        res.end(JSON.stringify({code: 200}))
-    }
-    // POST - 接收文件上传
-    else if (pathname === '/' && req.method === 'POST') {
-        savePostFile(req, db.data.saveFolderPath).then(result => {
-            win.webContents.send('trace-show', {
-                time: new Date().toLocaleString('zh-CN'),
-                target: result.fields.name,
-                msg: '接收到新文件：' + result.fields.fileName,
-                type: 'log-succ'
-            })
-            res.end(JSON.stringify({code: 200}))
-        }).catch(err => {
-            res.writeHead(500)
-            res.end(JSON.stringify({code: 500, msg: err.message}))
-        })
-    }
-    // PUT - 接收 RTC 信令
-    else if (pathname === '/' && req.method === 'PUT') {
-        const type = req.headers['mwfh-rtc-type']
-        const remotePort = req.headers['mwfh-my-port']
-        const remoteSecret = req.headers['mwfh-my-secret']
-
-        let bodyBuf = []
-        req.on('data', chunk => bodyBuf.push(chunk))
-        req.on('end', () => {
-            try {
-                const payload = JSON.parse(Buffer.concat(bodyBuf).toString('utf8'))
-
-                // 拼接对方完整地址（IPv6 加方括号）
-                let remoteAddr
-                if (req.socket.remoteAddress) {
-                    remoteAddr = req.socket.remoteAddress.includes(':')
-                        ? '[' + req.socket.remoteAddress + ']:' + remotePort
-                        : req.socket.remoteAddress + ':' + remotePort
-                }
-                payload.addr = remoteAddr
-                payload.secret = remoteSecret
-
-                win.webContents.send('trace-show', {
-                    time: new Date().toLocaleString('zh-CN'),
-                    target: payload.name,
-                    msg: `收到RTC[${type}]指令：${JSON.stringify(payload.data)}`,
-                    type: 'log-succ'
-                })
-
-                // 分发给渲染进程对应事件
-                if (type === 'offer') {
-                    win.webContents.send('rtc-recv', JSON.stringify(payload))
-                } else if (type === 'answer') {
-                    win.webContents.send('rtc-callback', JSON.stringify(payload))
-                }
-
-                res.end(JSON.stringify({code: 200}))
-            } catch (e) {
-                res.writeHead(500)
-                res.end(JSON.stringify({code: 500, msg: e.message}))
-            }
-        })
-        req.on('error', err => {
-            res.writeHead(500)
-            res.end(JSON.stringify({code: 500, msg: err.message}))
-        })
-    }
-    // 其他路径返回 404
-    else {
+    if (pathname !== '/') {
         res.writeHead(404)
         res.end(JSON.stringify({code: 404}))
+        return
     }
+
+    if (req.method === 'GET') {
+        const params = parseGetParams(req)
+        // 保留文案前缀，渲染层据此显示"复制"按钮
+        logger.success(params.name || 'HTTP', `接收到新文字信息：${params.data || ''}`)
+        res.end(JSON.stringify({code: 200}))
+        return
+    }
+
+    if (req.method === 'POST') {
+        savePostFile(req, ctx.db.data.saveFolderPath).then(result => {
+            // 保留文案前缀，渲染层据此显示"打开位置"按钮
+            logger.success(result.fields.name || 'HTTP', `接收到新文件：${result.fields.fileName}`)
+            res.end(JSON.stringify({code: 200}))
+        }).catch(err => {
+            logger.error('HTTP', '文件接收失败', err)
+            res.writeHead(500)
+            res.end(JSON.stringify({code: 500, msg: err.message}))
+        })
+        return
+    }
+
+    if (req.method === 'PUT') {
+        handleRtcSignal(req, res)
+        return
+    }
+
+    res.writeHead(405)
+    res.end(JSON.stringify({code: 405}))
 })
 
+/** 接收 RTC 信令并转发给渲染进程 */
+function handleRtcSignal(req, res) {
+    const type = req.headers['mwfh-rtc-type']
+    const remotePort = req.headers['mwfh-my-port']
+    const remoteSecret = req.headers['mwfh-my-secret']
+    const chunks = []
+
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+        try {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            const remoteIp = req.socket.remoteAddress
+            payload.addr = remoteIp
+                ? (remoteIp.includes(':') ? `[${remoteIp}]:${remotePort}` : `${remoteIp}:${remotePort}`)
+                : undefined
+            payload.secret = remoteSecret
+
+            logger.success('HTTP', `收到远程连接指令（${type}）：${JSON.stringify(payload.data)}`, payload.name)
+
+            if (type === 'offer') ctx.win.webContents.send('rtc-recv', JSON.stringify(payload))
+            else if (type === 'answer') ctx.win.webContents.send('rtc-callback', JSON.stringify(payload))
+
+            res.end(JSON.stringify({code: 200}))
+        } catch (err) {
+            logger.error('HTTP', 'RTC 信令解析失败', err)
+            res.writeHead(500)
+            res.end(JSON.stringify({code: 500, msg: err.message}))
+        }
+    })
+    req.on('error', err => {
+        logger.error('HTTP', 'RTC 信令请求异常', err)
+        res.writeHead(500)
+        res.end(JSON.stringify({code: 500, msg: err.message}))
+    })
+}
+
+// ========== 客户端 ==========
+
 /**
- * 发送 GET 请求（文字消息）
- * @param {string} secret - 对方密钥
- * @param {string} baseUrl - 对方地址
- * @param {object} params - 查询参数
- * @returns {Promise<any>} 响应数据
+ * 发送文字消息
+ * @param {string} secret 对方密钥
+ * @param {string} baseUrl 对方地址
+ * @param {object} params 查询参数
  */
 function sendGet(secret, baseUrl, params = {}) {
     return new Promise((resolve, reject) => {
-        const urlObj = new URL(baseUrl)
+        const {urlObj, options} = requestTarget(baseUrl)
         Object.entries(params).forEach(([k, v]) => urlObj.searchParams.set(k, String(v)))
-
-        let host = urlObj.hostname
-        if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1)
+        options.path = urlObj.pathname + urlObj.search
 
         const req = http.get({
-            hostname: host,
-            port: urlObj.port,
-            path: urlObj.pathname + urlObj.search,
+            ...options,
             method: 'GET',
-            headers: {'Mwfh-Secret': md5('Hua' + secret + getNowMin())}
+            headers: {'Mwfh-Secret': md5('Hua' + secret + timeKey(new Date()))}
         }, res => {
             let raw = ''
             res.setEncoding('utf8')
-            res.on('data', c => raw += c)
+            res.on('data', chunk => raw += chunk)
             res.on('end', () => {
                 try {
                     resolve(JSON.parse(raw))
@@ -156,38 +197,32 @@ function sendGet(secret, baseUrl, params = {}) {
 }
 
 /**
- * 发送 PUT 请求（RTC 信令）
- * @param {string} secret - 对方密钥
- * @param {string} url - 对方地址
- * @param {string} type - offer / answer
- * @param {object} payload - 数据
- * @returns {Promise<any>} 响应数据
+ * 发送 RTC 信令（offer / answer）
+ * @param {string} secret 对方密钥
+ * @param {string} url 对方地址
+ * @param {'offer'|'answer'} type
+ * @param {object} payload
  */
 function sendPutRtc(secret, url, type, payload = {}) {
     return new Promise((resolve, reject) => {
-        const urlObj = new URL(url)
+        const {options} = requestTarget(url)
         const body = JSON.stringify(payload)
 
-        let host = urlObj.hostname
-        if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1)
-
         const req = http.request({
-            hostname: host,
-            port: urlObj.port,
-            path: urlObj.pathname + urlObj.search,
+            ...options,
             method: 'PUT',
             headers: {
-                'Content-Type': 'application/jsoncharset=utf-8',
+                'Content-Type': 'application/json; charset=utf-8',
                 'Content-Length': Buffer.byteLength(body),
-                'Mwfh-Secret': md5('Hua' + secret + getNowMin()),
-                'Mwfh-My-Secret': db.data.secret,
+                'Mwfh-Secret': md5('Hua' + secret + timeKey(new Date())),
+                'Mwfh-My-Secret': ctx.db.data.secret,
                 'Mwfh-Rtc-Type': type,
-                'Mwfh-My-Port': args.port
+                'Mwfh-My-Port': ctx.args.port
             }
         }, res => {
             let raw = ''
             res.setEncoding('utf8')
-            res.on('data', c => raw += c)
+            res.on('data', chunk => raw += chunk)
             res.on('end', () => {
                 try {
                     const json = JSON.parse(raw)
@@ -208,55 +243,37 @@ function sendPutRtc(secret, url, type, payload = {}) {
             req.destroy()
             reject(new Error('RTC请求超时，请检查地址是否变化'))
         })
-
         req.write(body)
         req.end()
     })
 }
 
 /**
- * 解析 GET 请求的 query 参数
- * @param {http.IncomingMessage} req
- * @returns {object}
- */
-function parseGetParams(req) {
-    const urlObj = new URL(req.url, `http://${req.headers.host}`)
-    const params = {}
-    urlObj.searchParams.forEach((v, k) => params[k] = v)
-    return params
-}
-
-/**
- * 发送 POST 请求（文件上传，multipart/form-data）
- * @param {string} secret - 对方密钥
- * @param {string} url - 对方地址
- * @param {string} filePath - 本地文件路径
- * @param {object} extraFields - 额外表单参数
- * @param {string} fieldName - 文件字段名，默认 'file'
- * @returns {Promise<any>}
+ * 流式上传文件（multipart/form-data）
+ * @param {string} secret 对方密钥
+ * @param {string} url 对方地址
+ * @param {string} filePath 本地文件路径
+ * @param {object} extraFields 附加表单字段
+ * @param {string} fieldName 文件字段名
  */
 function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file') {
     return new Promise((resolve, reject) => {
-        const urlObj = new URL(url)
+        const {options} = requestTarget(url)
         const fileName = path.basename(filePath)
-        const boundary = `NodeFileBoundary_${Date.now()}`
-
-        let host = urlObj.hostname
-        if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1)
+        const boundary = `NodeFileBoundary_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
 
         const req = http.request({
-            hostname: host,
-            port: urlObj.port || 80,
-            path: urlObj.pathname + urlObj.search,
+            ...options,
+            port: options.port || 80,
             method: 'POST',
             headers: {
-                'Content-Type': `multipart/form-data boundary=${boundary}`,
-                'Mwfh-Secret': md5('Hua' + secret + getNowMin())
+                'Content-Type': `multipart/form-data; boundary=${boundary}`,
+                'Mwfh-Secret': md5('Hua' + secret + timeKey(new Date()))
             }
         }, res => {
             let raw = ''
             res.setEncoding('utf8')
-            res.on('data', c => raw += c)
+            res.on('data', chunk => raw += chunk)
             res.on('end', () => {
                 try {
                     resolve(JSON.parse(raw))
@@ -273,19 +290,16 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
             reject(new Error('文件上传超时'))
         })
 
-        // 写入普通表单字段
         Object.entries(extraFields).forEach(([k, v]) => {
             req.write(`--${boundary}\r\n`)
-            req.write(`Content-Disposition: form-data name="${k}"\r\n\r\n`)
+            req.write(`Content-Disposition: form-data; name="${k}"\r\n\r\n`)
             req.write(`${String(v)}\r\n`)
         })
 
-        // 写入文件字段头
         req.write(`--${boundary}\r\n`)
-        req.write(`Content-Disposition: form-data name="${fieldName}" filename="${encodeURIComponent(fileName)}"\r\n`)
+        req.write(`Content-Disposition: form-data; name="${fieldName}"; filename="${encodeURIComponent(fileName)}"\r\n`)
         req.write('Content-Type: application/octet-stream\r\n\r\n')
 
-        // 流式写入文件内容，避免大文件占内存
         const stream = fs.createReadStream(filePath)
         stream.pipe(req, {end: false})
         stream.on('end', () => {
@@ -300,76 +314,61 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
 }
 
 /**
- * 接收并保存上传的文件（解析 multipart/form-data）
+ * 接收 multipart/form-data 并落盘
  * @param {http.IncomingMessage} req
- * @param {string} saveDir - 保存目录
- * @returns {Promise<{fileName, filePath, size, fields}>}
+ * @param {string} saveDir
  */
 function savePostFile(req, saveDir) {
     return new Promise((resolve, reject) => {
-        // 自动创建目录
         if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, {recursive: true})
 
-        // 提取分隔符
         const ct = req.headers['content-type'] || ''
-        const m = ct.match(/boundary=([^]+)/)
+        const m = ct.match(/boundary=(.+)$/)
         if (!m) return reject(new Error('请求格式错误，非文件上传请求'))
         const boundary = Buffer.from('--' + m[1].trim())
 
         const chunks = []
-        req.on('data', c => chunks.push(c))
+        req.on('data', chunk => chunks.push(chunk))
         req.on('end', () => {
-            const buf = Buffer.concat(chunks)
+            const parts = splitBuffer(Buffer.concat(chunks), boundary)
             const fields = {}
             let fileResult = null
 
-            // 按分隔符切割
-            const parts = splitBuffer(buf, boundary)
-            parts.forEach(part => {
-                if (part.length === 0) return
-                // 结束标记以 -- 开头（直接检查字节，不转字符串，避免大文件性能问题）
-                if (part.length >= 2 && part[0] === 0x2d && part[1] === 0x2d) return
-                // 去掉开头的 \r\n
-                if (part[0] === 0x0d && part[1] === 0x0a) part = part.slice(2)
+            parts.forEach(rawPart => {
+                if (rawPart.length === 0) return
+                if (rawPart[0] === 0x2d && rawPart[1] === 0x2d) return
 
+                let part = rawPart
+                if (part[0] === 0x0d && part[1] === 0x0a) part = part.slice(2)
                 const headerEnd = part.indexOf('\r\n\r\n')
                 if (headerEnd === -1) return
 
                 const headerStr = part.slice(0, headerEnd).toString()
                 const body = part.slice(headerEnd + 4)
-
                 const nameM = headerStr.match(/name="([^"]+)"/)
                 if (!nameM) return
-                const fieldName = nameM[1]
 
                 const fileM = headerStr.match(/filename="([^"]+)"/)
                 if (fileM) {
-                    // 文件字段
-                    const fileName = decodeURIComponent(fileM[1])
-                    const content = body.slice(0, body.length - 2) // 去掉末尾 \r\n
-                    const savePath = path.join(saveDir, fileName)
-                    fs.writeFileSync(savePath, content)
-                    fileResult = {fileName, filePath: savePath, size: content.length}
+                    // 只取文件名，阻断 ../ 路径穿越
+                    const fileName = path.basename(decodeURIComponent(fileM[1]))
+                    const content = body.slice(0, body.length - 2)
+                    const filePath = path.join(saveDir, fileName)
+                    fs.writeFileSync(filePath, content)
+                    fileResult = {fileName, filePath, size: content.length}
                 } else {
-                    // 普通字段
-                    fields[fieldName] = body.toString('utf8').trim()
+                    fields[nameM[1]] = body.toString('utf8').trim()
                 }
             })
 
             if (!fileResult) return reject(new Error('未解析到上传文件'))
             resolve({...fileResult, fields})
         })
-
         req.on('error', reject)
     })
 }
 
-/**
- * 按分隔符切割 Buffer（类似 String.split）
- * @param {Buffer} buffer
- * @param {Buffer} separator
- * @returns {Buffer[]}
- */
+/** 按分隔符切割 Buffer，行为对齐 String.split */
 function splitBuffer(buffer, separator) {
     const parts = []
     let offset = 0, idx
@@ -381,77 +380,36 @@ function splitBuffer(buffer, separator) {
     return parts
 }
 
-/**
- * 启动 HTTP 服务
- * @param {object} mainWin - 主窗口
- * @param {object} mainDb - 数据库
- * @param {object} mainArgs - 启动参数
- */
-function start(mainWin, mainDb, mainArgs) {
-    args = mainArgs
-    win = mainWin
-    db = mainDb
+// ========== 生命周期 ==========
 
-    // 端口号，默认 5216
-    let port = mainArgs.port ? Number(mainArgs.port) : 5216
-    if (!mainArgs.port) args.port = port
+server.on('error', err => {
+    logger.error('HTTP', '传输服务异常', err)
+})
 
-    // 重启服务
-    if (server) {
-        server.close(err => {
-            win.webContents.send('trace-show', {
-                time: new Date().toLocaleString('zh-CN'),
-                target: '系统',
-                msg: err ? '关闭失败：' + err.message : '传输服务已停止',
-                type: err ? 'log-succ' : 'log-err'
-            })
-        })
-    }
-
+function listen(port) {
     server.listen(port, () => {
-        // 延迟通知，等页面加载完成
-        setTimeout(() => {
-            win.webContents.send('trace-show', {
-                time: new Date().toLocaleString('zh-CN'),
-                target: '系统',
-                msg: `服务启动成功：http://localhost:${port}`,
-                type: 'log-succ'
-            })
-        }, 3000)
+        logger.success('HTTP', `服务启动成功：http://localhost:${port}`)
     })
 }
 
-/**
- * 日期格式化为 "年月日时分"（无分隔符），用于分钟级密钥
- * @param {Date} d
- * @returns {string}
- */
-function getTimeToMinNoSep(d) {
-    const y = d.getFullYear()
-    const m = String(d.getMonth() + 1).padStart(2, '0')
-    const day = String(d.getDate()).padStart(2, '0')
-    const h = String(d.getHours()).padStart(2, '0')
-    const mi = String(d.getMinutes()).padStart(2, '0')
-    return `${y}${m}${day}${h}${mi}`
-}
+/** 启动或重启传输服务；重启等待 close 回调后再 listen，避免端口占用竞态 */
+function start() {
+    const port = ctx.args.port ? Number(ctx.args.port) : 5216
+    if (!ctx.args.port) ctx.args.port = port
 
-/** 当前分钟时间字符串 */
-function getNowMin() {
-    return getTimeToMinNoSep(new Date())
-}
-
-/** 前一分钟时间字符串 */
-function getPrevMin() {
-    return getTimeToMinNoSep(new Date(Date.now() - 60000))
-}
-
-/**
- * MD5 加密
- * @param {string} str
- * @returns {string} 32位小写
- */
-function md5(str) {
-    return crypto.createHash('md5').update(str, 'utf8').digest('hex')
+    if (server.listening) {
+        logger.info('HTTP', '正在重启传输服务', {port})
+        server.close(err => {
+            if (err) {
+                logger.error('HTTP', '关闭旧服务失败', err)
+                return
+            }
+            logger.info('HTTP', '旧服务已停止')
+            listen(port)
+        })
+    } else {
+        listen(port)
+    }
 }
 
 module.exports = {start, sendGet, sendPostFile, sendPutRtc}

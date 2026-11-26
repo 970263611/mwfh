@@ -2,6 +2,8 @@ const nutjs = require('@nut-tree-fork/nut-js')
 const {screen} = require('electron')
 const os = require('os')
 
+const logger = require('./logger')
+
 /**
  * 键鼠事件播放器（被控端执行远程操作）
  * 接收归一化坐标的键鼠事件，转换为本地屏幕坐标后执行
@@ -240,8 +242,9 @@ class MouseKeyboardPlayer {
                 const {px, py} = this.#normToPixel(x, y)
                 await nutjs.mouse.setPosition({x: px, y: py})
                 this.latestMousePos = null
-            } catch (e) {
-                // 静默失败
+            } catch (err) {
+                // 高频路径，只进终端不推送界面
+                logger.debug('INPUT', '鼠标位置更新失败', err)
             }
         }, this.frameRate)
     }
@@ -326,6 +329,7 @@ class MouseKeyboardPlayer {
             }
             return true
         } catch (err) {
+            logger.debug('INPUT', '输入事件执行失败', err)
             return false
         }
     }
@@ -372,8 +376,8 @@ class MouseKeyboardPlayer {
                 clearInterval(this.mouseFrameInterval)
                 this.mouseFrameInterval = null
             }
-        } catch (e) {
-            // 静默失败
+        } catch (err) {
+            logger.debug('INPUT', '释放按键时发生异常', err)
         }
         this.latestMousePos = null
         this.isFirstMove = true
@@ -385,7 +389,10 @@ let player = null
 
 /** 启动键鼠播放器（单例） */
 function start() {
-    if (!player) player = new MouseKeyboardPlayer()
+    if (!player) {
+        player = new MouseKeyboardPlayer()
+        logger.info('INPUT', '键鼠播放器已启动')
+    }
 }
 
 /** 播放单个输入事件 */
@@ -398,6 +405,7 @@ async function destroy() {
     if (player) {
         await player.destroy()
         player = null
+        logger.info('INPUT', '键鼠播放器已停止')
     }
 }
 

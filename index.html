@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src *;">
     <title>花之交互工具</title>
     <!-- Favicon 图标 - 多尺寸支持 -->
     <link rel="icon" type="image/png" sizes="16x16" href="icons/icon-16.png">
@@ -890,6 +891,7 @@
         </div>
     </div>
 </div>
+<script src="./renderer-logger.js"></script>
 <script src="./webrtc.js"></script>
 <script src="./monitor.js"></script>
 <script>
@@ -1273,17 +1275,13 @@
 
     // ========== 日志功能 ==========
 
-    /**
-     * 添加一条日志
-     * @param {string} target - 目标/来源
-     * @param {string} msg - 消息内容
-     * @param {string} [type] - 日志类型：log-info / log-succ / log-err / log-warn
-     */
-    function pushLog(target, msg, type = 'log-info') {
-        const trace = {time: new Date().toLocaleString('zh-CN'), target, msg, type}
-        if (logData.length > 200) logData.length = 200
-        window.ea.addTrace(trace)
-        renderLog()
+    // 日志写入统一由 renderer-logger.js 的 AppLog / pushLog 处理，此处不再重复定义
+
+    /** HTML 转义，阻断日志内容注入界面 */
+    function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, ch => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[ch])
     }
 
     /** 渲染日志列表 */
@@ -1298,27 +1296,30 @@
                 }
                 box.innerHTML = logData.map((l, index) => {
                     let btnHtml = ''
-                    // 收到文字消息：显示复制按钮
                     if (l.msg.startsWith('接收到新文字信息：')) {
-                        btnHtml = `<button class="log-btn" onclick="copyLogText(${index})">复制</button>`
-                    }
-                    // 收到文件：显示打开位置按钮
-                    else if (l.msg.startsWith('接收到新文件：')) {
-                        btnHtml = `<button class="log-btn" onclick="openFileInExplorer('${l.msg}')">打开位置</button>`
+                        btnHtml = `<button class="log-btn" data-log-action="copy" data-log-index="${index}">复制</button>`
+                    } else if (l.msg.startsWith('接收到新文件：')) {
+                        btnHtml = `<button class="log-btn" data-log-action="open" data-log-index="${index}">打开位置</button>`
                     }
                     return `
-                <div class="log-line ${l.type}">
-                  <span class="log-content">[${l.time}] [${l.target}] ${l.msg}</span>
+                <div class="log-line ${escapeHtml(l.type)}">
+                  <span class="log-content">[${escapeHtml(l.time)}] [${escapeHtml(l.target)}] ${escapeHtml(l.msg)}</span>
                   ${btnHtml}
                 </div>
               `
                 }).join('')
-                // 滚动到顶部（最新的在最上面）
+
+                // 事件委托：不再把用户数据拼进 onclick 属性
+                box.querySelectorAll('[data-log-action]').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        const idx = Number(btn.dataset.logIndex)
+                        if (btn.dataset.logAction === 'copy') copyLogText(idx)
+                        else openFileInExplorer(logData[idx].msg.slice(7))
+                    })
+                })
                 box.scrollTop = 0
             })
-            .catch(err => {
-                console.log(err)
-            })
+            .catch(err => AppLog.error('UI', '读取日志失败：' + err.message))
     }
 
     /** 清空所有日志 */

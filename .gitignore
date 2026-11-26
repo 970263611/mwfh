@@ -35,5 +35,3 @@ db.json
 dist/**
 package-lock.json
 db/**
-native/build/**
-native/node_modules/**
