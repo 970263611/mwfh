@@ -172,11 +172,28 @@ function createWinBackend(koffi) {
     }
 }
 
+// koffi 的 struct 注册在进程内是全局的，同名重复定义会抛
+// "Type 'CGPoint' is already defined"。第二次控制时 destroy() 后 start()
+// 重新构造后端，若每次都注册 CGPoint 就会在这里抛错 —— 表现为
+// "键鼠注入后端初始化失败"、第二次注入器建不起来、CGPoint 相关报错。
+// 用模块级标志保证跨会话只注册一次；已由其它模块注册时直接复用。
+let cgPointRegistered = false
+function ensureCGPointStruct(koffi) {
+    if (cgPointRegistered) return
+    try {
+        koffi.struct('CGPoint', {x: 'double', y: 'double'})
+        cgPointRegistered = true
+    } catch (err) {
+        if (/already|defined|exists/i.test(err.message)) cgPointRegistered = true
+        else throw err
+    }
+}
+
 /** macOS：CGWarpMouseCursorPosition 定位 + CGEvent 注入按键/滚轮 */
 function createMacBackend(koffi) {
     const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
     const cf = koffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
-    const CGPoint = koffi.struct('CGPoint', {x: 'double', y: 'double'})
+    ensureCGPointStruct(koffi)
 
     const warp = cg.func('int CGWarpMouseCursorPosition(CGPoint point)')
     const createMouse = cg.func('void* CGEventCreateMouseEvent(void* source, uint32 type, CGPoint loc, uint32 button)')

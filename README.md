@@ -84,7 +84,7 @@ npm run dev-uos
 
 传输侧：坐标量化为 `0..65535` 整数（`qx/qy`），1920 宽下每级 0.029px；移动采用尾随节流（默认约 83fps，窗口内只发末次坐标），每个事件带单调序号 `s` 防止乱序回退。DataChannel 拆为两条：**控制通道**（点击/按键/心跳/释放）`ordered:true` 可靠有序，必达且不乱序；**移动通道**（移动/滚轮）`ordered:false, maxRetransmits:0` 无序不可靠，过期包直接丢弃。移动通道未 open 时首个移动退回控制通道。切勿把 `ordered:true` 与 `maxRetransmits:0` 混用——丢包后有序通道队头阻塞，SCTP 缓冲堆积会导致点击失效与画面卡顿。屏幕采集限制 30fps 降低编码压力。画质与延迟：采集按 `width:3840 / height:2160` 请求原生 4K（不再把 4K/Retina 屏降采样到 2560×1440），编码 `contentHint=detail` 保文字细节、`maxBitrate=20Mbps` 为天花板、`minBitrate=0` 让弱网码率能下调、`degradationPreference=balanced` 弱网同时降分辨率与帧率（不再死守分辨率产生大帧堆积）、`scaleResolutionDownBy=1` 初始不二次降采样。接收端给远端视频轨道设 `playoutDelayHint=0`，抖动时直接丢帧而非缓冲积压。发送端每 2 秒读 `getStats` 的实测发送速率与 RTT：吞吐持续低于目标 70% 或 RTT 超过 200ms 就自动下调码率（最低 1.5Mbps），消除发送队列积压；带宽富余且 RTT 低于 100ms 再逐步升回 20Mbps。画面静止时编码输出本就很少，不会据此误判带宽不足。这样键鼠走 SCTP 小包始终跟手，画面延迟也稳定在亚秒级。参数生效写「屏幕编码已优化」，码率调整与浏览器拒绝都只写追踪面板，不打印 console/F12。
 
-远端注入的 `mouse_event`/`keybd_event`（macOS `CGEventPost`、Linux XTest）会刷新系统"最后输入时间"，被动态显隐误判为本地活动导致光标冒出。注入前由 IPC 调用 `noteInjectedInput()`：被控模式下**只要有远端注入就立即隐藏光标**，600ms 抑制窗口内不信任系统空闲时间、强制保持隐藏；注入停止后恢复真实检测，本地用户动鼠标立即显示接管。这样即便进入被控瞬间本地刚动过鼠标（空闲时间很小），也不会把小值冻结成基准导致光标一直可见。
+远端注入的 `mouse_event`/`keybd_event`（macOS `CGEventPost`、Linux XTest）会刷新系统"最后输入时间"，被动态显隐误判为本地活动导致光标冒出。注入前由 IPC 调用 `noteInjectedInput()`：被控模式下**只要有远端注入就立即隐藏光标**，600ms 抑制窗口内不信任系统空闲时间、强制保持隐藏；注入停止后恢复真实检测，本地用户动鼠标立即显示接管。这样即便进入被控瞬间本地刚动过鼠标（空闲时间很小），也不会把小值冻结成基准导致光标一直可见。macOS 的 `CGEventPost(HID)` 注入鼠标事件后会把光标自动显示，因此 `monitorInput` 在注入完成后再调用一次 `forceHide()`，连续注入期间始终隐藏，不再"只生效一小会"。注入后端重建时 `CGPoint` / `LASTINPUTINFO` / `XScreenSaverInfo` 等 koffi 结构体跨会话只注册一次，避免第二次控制因同名类型重复定义而报「键鼠注入后端初始化失败」。
 
 macOS 的按钮/滚轮事件坐标取**当前光标真实位置**（`CGEventCreate` + `CGEventGetLocation`），不再固定传 `(0,0)`——否则光标虽已 warp 到目标点，点击却落在屏幕左上角，表现为"位置不对、点击完全失效"。Windows 的 `mouse_event` 本身不带坐标、跟随 `SetCursorPos` 后的光标，无此问题。
 
@@ -120,13 +120,13 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS \
 单一测试入口 `test.js`，纯 Node 运行，无需 GUI、无需额外参数：
 
 ```bash
-node test.js                    # 全部自动化断言（366 项）
+node test.js                    # 全部自动化断言（371 项）
 node test.js cursor check       # 诊断光标后端是否可用
 node test.js cursor watch 15    # 隐藏光标 15 秒供肉眼验证，到时自动恢复
 node test.js cursor status      # 查询光标当前状态
 ```
 
-自动化断言按模块分组，共 366 项：
+自动化断言按模块分组，共 371 项：
 
 - **A 参数解析**：`--key=value` / `--key value` / 无值开关 / 畸形参数
 - **B 工具函数**：地址补协议头、`getMac()`
@@ -141,13 +141,14 @@ node test.js cursor status      # 查询光标当前状态
 - **F8 macOS 鼠标事件坐标**（mock koffi 跑真实后端）：`warp` 到目标点后，点击/抬起/滚轮事件坐标都取该目标位置，不读 `CGEventCreate(null)` 返回的过期事件位置，也不再钉死 `(0,0)`（mac→mac 点击落空的根因）
 - **F9 macOS 定位失败可见**：`CGWarpMouseCursorPosition` 非 0 或抛错时写入 INPUT 日志（含辅助功能权限提示），连续失败只记一次不刷屏，且不阻断后续事件播放
 - **F6 Linux 回退**：缺少 `libXss` 时空闲时间恒为 0，光标保持显示不卡隐藏态
-- **F7 注入基准**：IPC `monitorInput` 在播放前先记录注入、再播放输入事件
+- **F7 注入基准**：IPC `monitorInput` 在播放前先记录注入、再播放输入事件，注入完成后再次 `forceHide()` 覆盖 CGEventPost 自动显示光标的行为
+- **F11 结构体重复注册防护**（严格 koffi mock，同名 struct 重复定义即抛错）：macOS 后端销毁重建不再因 `CGPoint` 重复注册失败，进程内只注册一次；光标后端 `defineStruct` 对 `LASTINPUTINFO` / `XScreenSaverInfo` 同样做进程级去重
 - **G 被控端映射**：16bit 量化到像素、越界 clamp、无插值队列、单调序号去重防位置回退、鼠标按键/滚轮/键盘映射、未知键码忽略、三端共用滚轮方向换算（向下滚→负向、限幅、抖动过滤、非法值兜底）；Windows DPI 缩放按物理像素映射（后端 `GetSystemMetrics` 优先，无该接口时按 `scaleFactor` 回退）、macOS Retina 用逻辑点不乘 `scaleFactor`；跨通道乱序回归——高序号移动先到时可靠通道点击/键盘仍被播放，同时过期移动仍被丢弃
 - **H 主控端归一化**：无黑边 / 上下黑边 / 左右黑边 / 边界 clamp、尾随节流只发末次坐标、滚轮/移动/键盘采集、修饰键掩码、重复键忽略、失焦 `releaseAll`、元数据重算；`mouseup` 挂在 window 上，视频外释放也能抬起，up 不带坐标避免跳到边缘，下一次按下前补发丢失的 up 防止按钮卡死
 - **I 端到端闭环**：主控归一化输出直接喂给被控映射，六个场景像素精确命中
 - **J WebRTC**：RTC 配置（无公网 STUN / 候选池 0）、心跳消息消费、握手宽限、`bye` 即时断开、防重入、ICE 收集与 200ms 静默 / 1200ms 兜底、虚拟网卡候选过滤（ULA/link-local/loopback 排除、物理网卡与公网候选保留、实时过滤不重置计时器、过滤数量写日志）、注入器预热早于选屏、双通道分流（点击/按键走可靠控制通道、移动/滚轮走不可靠通道、未就绪退回）、30fps 帧率限制、屏幕共享编码质量（`contentHint=detail`、20Mbps 上限 / 0 下限、`balanced` 均衡降级、初始禁二次降采样、接口缺失/参数被拒安全降级、下发成功写追踪日志）、接收端低延迟播放（远端视频轨道 `playoutDelayHint=0`、音频轨道不受影响、轨道仍正常绑定 video）、自适应码率（静止画面不误降、吞吐持续偏低自动降到 14Mbps、降码率写追踪日志、定时器可停止回收）、完整 `handleRemoteOffer` 链路采集约束与参数下发、数据通道 open 状态、断开时显式关闭模块持有的全部四条通道（不依赖标准不存在的 `peer.dataChannels`）、选屏失败统一清理被控状态、建连异常被捕获并清理、被控断开幂等保护、会话代次校验（旧 peer 延迟 `closed` 事件不误杀第二次会话）、关闭前解绑全部 peer 事件回调并清空模块引用（心跳/bye 不再碰旧通道）、offer/answer 异步回调异常兜底、注入器未就绪懒重建（F10：收到事件自动 `start`、就绪后复用、销毁后新一轮仍可重建）、注入器重建失败限流日志、异步 restore/unmaximize 代次校验
 - **O 完整消息流**：采集对象 → DataChannel JSON 序列化 → 心跳过滤 → IPC 解析 → 注入落点全链路一致；跨序列化序号去重；断开时释放所有按住的键鼠
-- **K IPC 装配**：关键处理器注册（含 `prepareInput/stopInput/monitorInput`）、`monitorInput` 注入前先记空闲基准、`copy-text` 走主进程系统剪贴板原样写入 PowerShell 指令且写入异常如实返回 false、`minimize` 启动动态显隐、`restore`/`stopInput` 兜底停止并恢复光标、被控关闭用 `finally` 保证恢复窗口与光标、节点增删改、追踪日志增删、配置读写
+- **K IPC 装配**：关键处理器注册（含 `prepareInput/stopInput/monitorInput`）、`monitorInput` 注入前先记空闲基准、注入后强制重隐、`copy-text` 走主进程系统剪贴板原样写入 PowerShell 指令且写入异常如实返回 false、`minimize` 启动动态显隐、`restore`/`stopInput` 兜底停止并恢复光标、被控关闭用 `finally` 保证恢复窗口与光标、节点增删改、追踪日志增删、配置读写
 - **L 窗口控制**：`minimize/restore/maximize/unmaximize/showWindow/toggleWindow`、无窗口安全返回
 - **M HTTP**：`sendGet/sendPutRtc/sendPostFile` 请求构造、分钟密钥、IPv6 方括号、非 200 拒绝（含文件上传真实时序）；服务端鉴权与路由分发
 - **M2 文字发送真实端到端**：真实 `node:http` 服务端 + 真实 `sendT` handler，验证文字经 `sendGet` 到达服务端并落库、PowerShell 指令原文无损、无节点时给出明确提示

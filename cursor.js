@@ -35,6 +35,22 @@ let opError = null        // 最近一次 hide/show 的操作错误
 let autoTimer = null      // 动态显隐轮询定时器
 let injectSuppressUntil = 0 // 注入抑制窗口截止时刻（窗口内不信任系统空闲时间）
 let lastInjectAt = 0      // 最后一次远端注入时刻，用于识别被注入刷新的系统 idleMs
+const registeredStructs = new Set() // 已注册的 koffi 结构体，避免同名重复定义抛错
+
+/**
+ * koffi 的 struct 注册在进程内全局生效，同名重复定义会抛
+ * "Type 'Xxx' is already defined"。后端重建或初始化失败后重试都会走到这里，
+ * 必须复用已注册类型，否则留下的 struct 错误会让显隐后端永久起不来。
+ */
+function defineStruct(name, fields) {
+    if (registeredStructs.has(name)) return
+    try {
+        koffi.struct(name, fields)
+    } catch (err) {
+        if (!/already|defined|exists/i.test(err.message)) throw err
+    }
+    registeredStructs.add(name)
+}
 
 const POLL_MS = 200       // 检测周期 200ms
 const ACTIVE_MS = 800     // 800ms 内有本地物理输入视为"正在活动"
@@ -58,7 +74,7 @@ function createWinBackend() {
     // 结构体必须先注册：koffi 在 func() 声明阶段就解析类型名，
     // 若 LASTINPUTINFO 尚未注册会抛 "Unknown or invalid type name"，
     // 导致整个 Windows 后端初始化失败，表现为 hide/show 全部无效。
-    koffi.struct('LASTINPUTINFO', {cbSize: 'uint32', dwTime: 'uint32'})
+    defineStruct('LASTINPUTINFO', {cbSize: 'uint32', dwTime: 'uint32'})
     const GetLastInputInfo = user32.func('bool GetLastInputInfo(LASTINPUTINFO* plii)')
     const GetTickCount = kernel32.func('uint32 GetTickCount()')
 
@@ -238,7 +254,7 @@ function createLinuxBackend() {
     let idleMs = () => 0
     try {
         const xss = koffi.load('libXss.so.1')
-        koffi.struct('XScreenSaverInfo', {
+        defineStruct('XScreenSaverInfo', {
             display: 'void*',
             window: 'uintptr_t',
             state: 'int',

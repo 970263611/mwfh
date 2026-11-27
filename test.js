@@ -658,6 +658,8 @@ async function runSuite() {
         const seg = sysCode.slice(sysCode.indexOf("ipcMain.on('monitorInput'"))
         ok(/cursor\.noteInjectedInput\(\)[\s\S]{0,80}input\.playInput/.test(seg),
             '每次注入前先记录空闲基准，再播放输入事件')
+        ok(/input\.playInput\(evt\)[\s\S]{0,400}?cursor\.forceHide\(\)/.test(seg),
+            '注入后再次强制重隐，覆盖 macOS CGEventPost 自动显示光标（隐藏不再只生效一小会）')
     }
 
     // ========== F4. Windows 恢复 OR 判定与三重兜底 ==========
@@ -1006,6 +1008,52 @@ async function runSuite() {
             })
         } finally {
             if (inp) inp.destroy()
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+            delete require.cache[require.resolve('./input')]
+        }
+    }
+
+    // ========== F11. 严格 koffi：同名结构体只注册一次（第二次控制） ==========
+    console.log('\n[F11] koffi 结构体重复注册防护')
+    {
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+        try {
+            const registered = []
+            // 严格复刻真实 koffi：同名 struct 重复定义直接抛错。
+            // 旧实现每次 start() 都注册 CGPoint，第二次控制必然在这里失败。
+            const strictKoffi = {
+                load: () => ({func: () => () => 1}),
+                struct: (name) => {
+                    if (registered.includes(name)) {
+                        throw new Error(`Type '${name}' is already defined`)
+                    }
+                    registered.push(name)
+                }
+            }
+            withMocks({
+                'electron': {screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}, scaleFactor: 1})}},
+                koffi: strictKoffi,
+                './logger': {error(){}, success(){}, info(){}, warn(){}, debug(){}}
+            }, () => {
+                delete require.cache[require.resolve('./input')]
+                const IP = require('./input').InputPlayer
+                const p1 = new IP()
+                p1.destroy()
+                // 销毁后重建：正确实现应沿用首次的注册结果，不再碰 CGPoint
+                const p2 = new IP()
+                ok(!!p2, '第二次构造 macOS 后端不再因 CGPoint 重复注册而失败')
+                ok(registered.filter(n => n === 'CGPoint').length === 1,
+                    'CGPoint 在进程内只注册一次', JSON.stringify(registered))
+                p2.destroy()
+            })
+            const curCode = fs.readFileSync(path.join(__dirname, 'cursor.js'), 'utf8')
+            ok(/function defineStruct[\s\S]{0,300}?registeredStructs\.has\(name\)/.test(curCode),
+                '光标后端结构体注册带进程级去重，重建不抛重复定义错误')
+            ok(/defineStruct\('LASTINPUTINFO'/.test(curCode) &&
+                /defineStruct\('XScreenSaverInfo'/.test(curCode),
+                'Windows / Linux 结构体注册统一走去重封装')
+        } finally {
             Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
             delete require.cache[require.resolve('./input')]
         }

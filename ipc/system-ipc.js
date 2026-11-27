@@ -79,6 +79,11 @@ function register() {
             // 把这 600ms 内的时间戳变化视为注入而非本地活动，避免光标冒出来。
             cursor.noteInjectedInput()
             input.playInput(evt)
+            // macOS 的 CGEventPost(HID) 注入鼠标事件后会把光标自动显示出来。
+            // 只在注入前隐藏会立刻被系统覆盖 —— 表现为"隐藏只生效一小会"，
+            // 之后整个控制期指针一直可见。注入完成后立刻重隐，连续注入期间
+            // 始终看不到本机指针；本地物理动鼠标由 autoTimer 下一轮 show() 接管。
+            cursor.forceHide()
         } catch (err) {
             logger.debug('CONTROL', '输入事件处理失败', err)
         }
