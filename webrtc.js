@@ -353,8 +353,11 @@ async function handleRemoteAnswer(screen, {sdp, candidates}) {
  * - minBitrate 0：不强制下限，弱网时码率能随带宽下调，避免拥塞恶化
  * - degradationPreference='balanced'：弱网同时降分辨率与帧率。原先的
  *   maintain-resolution 死守分辨率，每帧体积大、编码慢，正是延迟累积的主因
- * - scaleResolutionDownBy=1：初始不二次降采样，弱网时由 balanced 策略动态下调
- * 失败只记日志，绝不影响建连。
+ *
+ * Chromium 的 setParameters 在 degradationPreference 非 disabled 时会拒绝同时
+ * 指定 scaleResolutionDownBy / maxFramerate（InvalidModificationError →
+ * "视频编码参数未生效"）。采集端已按 frameRate:30 约束，这两个字段不需要重复
+ * 下发。完整参数被拒时自动降级为只下发码率，保证核心设置一定生效。
  * @param {MediaStreamTrack} track
  * @param {RTCRtpSender} sender
  */
@@ -367,17 +370,32 @@ function applyVideoQuality(track, sender) {
     try {
         if (!sender || typeof sender.getParameters !== 'function' ||
             typeof sender.setParameters !== 'function') return
+        const apply = (params) => {
+            try { return Promise.resolve(sender.setParameters(params)) }
+            catch (e) { return Promise.reject(e) }
+        }
         const params = sender.getParameters()
         if (!params.encodings || !params.encodings.length) params.encodings = [{}]
         params.degradationPreference = 'balanced'
         for (const enc of params.encodings) {
             enc.maxBitrate = VIDEO_BITRATE_MAX
             enc.minBitrate = 0
-            enc.scaleResolutionDownBy = 1
-            enc.maxFramerate = 30
         }
-        sender.setParameters(params).then(() => {
+        apply(params).then(() => {
             AppLog.success('RTC', '屏幕编码已优化：20Mbps 上限 / 均衡降级 / 30fps')
+        }, (err) => {
+            AppLog.info('RTC', '编码降级策略未生效，改为仅设置码率：' + err.message)
+            try {
+                const minimal = sender.getParameters()
+                if (!minimal.encodings || !minimal.encodings.length) minimal.encodings = [{}]
+                for (const enc of minimal.encodings) {
+                    enc.maxBitrate = VIDEO_BITRATE_MAX
+                    enc.minBitrate = 0
+                }
+                return apply(minimal)
+            } catch (e) {
+                return Promise.reject(e)
+            }
         }).catch(err => {
             AppLog.warn('RTC', '视频编码参数未生效：' + err.message)
         })

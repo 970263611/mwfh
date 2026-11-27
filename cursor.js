@@ -56,7 +56,10 @@ const POLL_MS = 200       // 检测周期 200ms
 const ACTIVE_MS = 800     // 800ms 内有本地物理输入视为"正在活动"
 const IDLE_HIDE_MS = 3000 // 静止超过 3 秒自动隐藏
 const INJECT_WINDOW_MS = 600 // 注入停止后继续抑制的时长
-const INJECT_IDLE_TOLERANCE = 250 // 系统最后输入时刻晚于最后注入时刻超过此值才认定为本地物理输入
+// 系统最后输入时刻晚于最后注入时刻超过此值才认定为本地物理输入。
+// 事件投递与系统时间戳存在滞后，250ms 太紧会把注入刷新的 idleMs 误判为本地活动，
+// 导致整个控制期光标一直可见（"无法隐藏"）。600ms 覆盖注入事件的实际滞后。
+const INJECT_IDLE_TOLERANCE = 600
 
 /** 创建 Windows 后端：SetSystemCursor 全局隐藏 + GetLastInputInfo 判断本地活动 */
 function createWinBackend() {
@@ -351,13 +354,13 @@ function hide() {
 }
 
 /**
- * 清除注入抑制状态。
+ * 会话切换时清除注入抑制状态。只在进入/退出被控时调用。
  *
- * lastInjectAt / injectSuppressUntil 是"远端正在控制"的凭证，不能跨本地接管、
- * 跨会话保留。一旦本地用户物理动过鼠标（show()）或退出被控（stopAutoHide()），
- * 这两个基准就失效；若继续沿用，effectiveIdleMs 会把之后的本地空闲误判为
- * "注入残留"，autoTimer 永远走 show() 分支，静止 3 秒也不再 forceHide ——
- * 表现为本地动一下鼠标后光标再也隐藏不了，断开重连也不恢复。
+ * 注意：本地物理接管（show()）绝不能调用这里。lastInjectAt 是区分
+ * "注入刷新的系统时间戳"与"本地物理输入"的唯一基准，清掉它之后
+ * effectiveIdleMs 会把每一次注入都当成真实本地活动，autoTimer 永远走
+ * show() 分支 —— 表现为本地动过一次鼠标后光标再也隐藏不了，
+ * 断开重连也不恢复。这是上一轮修复引入的根因。
  */
 function resetInjectState() {
     lastInjectAt = 0
@@ -375,8 +378,8 @@ function show() {
     const ok = b.show()
     // 无论部分恢复是否成功都必须清状态，否则后续 hide() 会被 hidden=true 挡住。
     hidden = false
-    // 光标已经交给本地用户：旧注入基准立即作废，后续静止才能重新隐藏。
-    resetInjectState()
+    // 保留 lastInjectAt：后续注入仍会刷新系统"最后输入时间"，
+    // 必须靠这个基准把它们识别为远端事件，否则光标再也不会隐藏。
     return ok
 }
 

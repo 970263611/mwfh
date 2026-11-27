@@ -642,7 +642,17 @@ async function runSuite() {
             }
         }
 
-        // 本地物理接管后必须作废注入基准：旧基准残留会让后续静止无法重新隐藏
+        // 本地物理接管后必须保留注入基准：清掉 lastInjectAt 会让后续每次注入
+        // 都被误判为本地活动，光标再也隐藏不了（上一轮修复引入的根因）
+        {
+            const src = fs.readFileSync(path.join(__dirname, 'cursor.js'), 'utf8')
+            const showSeg = src.slice(src.indexOf('function show()'),
+                src.indexOf('function noteInjectedInput()'))
+            ok(!/resetInjectState\(\)/.test(showSeg),
+                'show() 不清空 lastInjectAt，保留区分注入与本地物理输入的唯一基准')
+            ok(/INJECT_IDLE_TOLERANCE = 600/.test(src),
+                '注入时间戳容差 600ms，覆盖事件投递滞后导致的误判')
+        }
         {
             const k = winKoffi()
             k.state.lastInput = k.state.tick - 5000
@@ -657,10 +667,15 @@ async function runSuite() {
                 fakeNow = 100100
                 ok(e.mc.show() === true && e.mc.isHidden() === false,
                     '本地物理接管立即显示光标')
-                fakeNow = 103300
+                fakeNow = 100700
+                k.state.lastInput = k.state.tick - 600
+                e.mc.noteInjectedInput()
+                e.tick()
+                ok(e.mc.isHidden() === true, '本地接管后远端再次注入立即重新隐藏')
+                fakeNow = 103800
                 k.state.lastInput = k.state.tick - 3100
                 e.tick()
-                ok(e.mc.isHidden() === true, '本地接管后静止 3 秒重新隐藏')
+                ok(e.mc.isHidden() === true, '本地接管后静止 3 秒仍保持隐藏')
             } finally {
                 Date.now = savedNow
                 e.close()
@@ -1553,8 +1568,8 @@ async function runSuite() {
                 '码率上限降到 20Mbps，产出速率不再远超实际带宽造成画面延迟',
                 `maxBitrate=${enc.maxBitrate}`)
             ok(enc.minBitrate === 0, '取消 2Mbps 强制下限，弱网时码率能随带宽下调避免拥塞更糊')
-            ok(enc.scaleResolutionDownBy === 1, '初始不二次降采样，弱网由 balanced 策略动态下调')
-            ok(enc.maxFramerate === 30, '编码帧率与采集一致 30fps')
+            ok(enc.scaleResolutionDownBy === undefined && enc.maxFramerate === undefined,
+                '不随 degradationPreference 下发 scaleResolutionDownBy/maxFramerate，避免 Chromium 拒绝整组参数（视频编码参数未生效根因）')
         }
         {
             const r = makeRtc()
@@ -1588,7 +1603,29 @@ async function runSuite() {
             })
             await new Promise(resolve => setImmediate(resolve))
             ok(r.logs.some(l => l[0] === 'warn' && l[2].includes('视频编码参数未生效')),
-                'setParameters 失败只记告警，不影响连接')
+                '两次 setParameters 都失败才记告警，不影响连接')
+        }
+        {
+            const r = makeRtc()
+            // Chromium 拒绝整组参数时自动降级：只下发码率，且不报"未生效"
+            const attempts = []
+            r.sandbox.applyVideoQuality({kind: 'video'}, {
+                getParameters: () => ({encodings: [{}]}),
+                setParameters: (p) => {
+                    attempts.push(JSON.parse(JSON.stringify(p)))
+                    return attempts.length === 1
+                        ? Promise.reject(new Error('InvalidModificationError'))
+                        : Promise.resolve()
+                }
+            })
+            await new Promise(resolve => setImmediate(resolve))
+            ok(attempts.length === 2, '完整参数被拒后自动降级重试一次')
+            ok(attempts[1].degradationPreference === undefined &&
+                attempts[1].encodings[0].maxBitrate === 20000000,
+                '降级请求只含码率参数，剔除被拒的 degradationPreference')
+            ok(r.logs.some(l => l[0] === 'info' && l[2].includes('改为仅设置码率')) &&
+                !r.logs.some(l => l[2].includes('视频编码参数未生效')),
+                '降级成功只写信息日志，不再误报"视频编码参数未生效"')
         }
         {
             const r = makeRtc()
