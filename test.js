@@ -619,7 +619,10 @@ async function runSuite() {
                 k.state.lastInput = k.state.tick - 5000
                 e.mc.startAutoHide()
                 ok(e.mc.isHidden() === true, '进入被控且本地静止时已隐藏')
-                e.mc.noteInjectedInput()  // lastInjectAt = 100000
+                e.mc.noteInjectedInput()
+                // 注入已播放：系统"最后输入时间"刷新到当前，反推基准 = 100000
+                k.state.lastInput = k.state.tick
+                e.mc.markInjectedAt()
                 // 注入停止 700ms：系统 idleMs 被注入重置为 700ms
                 fakeNow += 700
                 k.state.lastInput = k.state.tick - 700
@@ -650,8 +653,8 @@ async function runSuite() {
                 src.indexOf('function noteInjectedInput()'))
             ok(!/resetInjectState\(\)/.test(showSeg),
                 'show() 不清空 lastInjectAt，保留区分注入与本地物理输入的唯一基准')
-            ok(/INJECT_IDLE_TOLERANCE = 600/.test(src),
-                '注入时间戳容差 600ms，覆盖事件投递滞后导致的误判')
+            ok(/INJECT_IDLE_TOLERANCE = 300/.test(src),
+                '注入时刻由系统时间戳反推，容差收敛到 300ms 避免吞掉本地接管')
         }
         {
             const k = winKoffi()
@@ -708,6 +711,66 @@ async function runSuite() {
             }
         }
 
+        // 注入基准取系统实际记录的最后输入时刻：事件投递滞后不吞掉本地接管
+        {
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick - 5000
+            const e = autoEnv('win32', k.koffi)
+            const savedNow = Date.now
+            let fakeNow = 100000
+            Date.now = () => fakeNow
+            try {
+                e.mc.startAutoHide()
+                ok(e.mc.isHidden() === true, '进入被控静止后已隐藏')
+                e.mc.noteInjectedInput()
+                // 事件刚播放，系统时间戳仍滞后 200ms（注入前 idle=5000）
+                k.state.lastInput = k.state.tick - 200
+                e.mc.markInjectedAt() // 基准 = 100000 - 200 = 99800
+                fakeNow = 100700
+                k.state.lastInput = k.state.tick - 550 // 本地输入系统时刻 100150
+                e.tick()
+                ok(e.mc.isHidden() === false,
+                    '系统时间戳反推基准，轻微滞后的本地物理输入立即显示指针')
+            } finally {
+                Date.now = savedNow
+                e.close()
+            }
+        }
+
+        // macOS Dock / 菜单栏属于系统 UI，会把光标自动显示：隐藏态在中间态也要重隐
+        {
+            const state = {hideCalls: 0, showCalls: 0, idleSec: 10}
+            const macKoffi = {
+                load: () => ({
+                    func: (sig) => {
+                        if (/CGDisplayHideCursor/.test(sig)) return () => { state.hideCalls++ }
+                        if (/CGDisplayShowCursor/.test(sig)) return () => { state.showCalls++ }
+                        if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, count) => {
+                            ids[0] = 1; count[0] = 1; return 0
+                        }
+                        if (/CGMainDisplayID/.test(sig)) return () => 1
+                        if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => state.idleSec
+                        return () => 0
+                    }
+                }),
+                struct: () => {}
+            }
+            const e = autoEnv('darwin', macKoffi)
+            try {
+                ok(e.mc.startAutoHide() === true && e.mc.isHidden() === true,
+                    'macOS 进入被控静止后隐藏')
+                state.idleSec = 1.5 // 鼠标经过 Dock，系统自动显示；idle 落在中间态
+                state.hideCalls = 0
+                e.tick()
+                ok(e.mc.isHidden() === true && state.hideCalls > 0,
+                    '中间态隐藏态持续调用 CGDisplayHideCursor，离开 Dock 后不露指针')
+                state.idleSec = 0.2 // 本地物理操作
+                e.tick()
+                ok(e.mc.isHidden() === false && state.showCalls > 0,
+                    '本地物理操作立即显示指针，不被 Dock 重隐逻辑吞掉')
+            } finally { e.close() }
+        }
+
         // 心跳不刷新注入时刻：仅心跳保活时不应改变本地活动判定
         {
             const rtccode = fs.readFileSync(path.join(__dirname, 'webrtc.js'), 'utf8')
@@ -726,6 +789,8 @@ async function runSuite() {
             '每次注入前先记录空闲基准，再播放输入事件')
         ok(/input\.playInput\(evt\)[\s\S]{0,400}?cursor\.forceHide\(\)/.test(seg),
             '注入后再次强制重隐，覆盖 macOS CGEventPost 自动显示光标（隐藏不再只生效一小会）')
+        ok(/cursor\.forceHide\(\)[\s\S]{0,200}?cursor\.markInjectedAt\(\)/.test(seg),
+            '注入完成后反推系统最后输入时刻，本地物理操作不再被误判为注入（指针该显示就显示）')
     }
 
     // ========== F4. Windows 恢复 OR 判定与三重兜底 ==========

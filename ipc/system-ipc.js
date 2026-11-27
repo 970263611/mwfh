@@ -84,6 +84,9 @@ function register() {
             // 之后整个控制期指针一直可见。注入完成后立刻重隐，连续注入期间
             // 始终看不到本机指针；本地物理动鼠标由 autoTimer 下一轮 show() 接管。
             cursor.forceHide()
+            // 事件已播放，此刻系统"最后输入时间"才反映本次注入。反推真实时刻
+            // 作为基准，让后续 idleMs 能被正确识别为注入而非本地物理操作。
+            cursor.markInjectedAt()
         } catch (err) {
             logger.debug('CONTROL', '输入事件处理失败', err)
         }

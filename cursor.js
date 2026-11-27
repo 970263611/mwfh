@@ -57,9 +57,9 @@ const ACTIVE_MS = 800     // 800ms 内有本地物理输入视为"正在活动"
 const IDLE_HIDE_MS = 3000 // 静止超过 3 秒自动隐藏
 const INJECT_WINDOW_MS = 600 // 注入停止后继续抑制的时长
 // 系统最后输入时刻晚于最后注入时刻超过此值才认定为本地物理输入。
-// 事件投递与系统时间戳存在滞后，250ms 太紧会把注入刷新的 idleMs 误判为本地活动，
-// 导致整个控制期光标一直可见（"无法隐藏"）。600ms 覆盖注入事件的实际滞后。
-const INJECT_IDLE_TOLERANCE = 600
+// 注入时刻由 markInjectedAt() 在事件播放后反推系统实际记录的时间戳，已消除投递滞后，
+// 这里只需容纳一次轮询周期（200ms）内的抖动；设成 600ms 会把本地物理接管误吞。
+const INJECT_IDLE_TOLERANCE = 300
 
 /** 创建 Windows 后端：SetSystemCursor 全局隐藏 + GetLastInputInfo 判断本地活动 */
 function createWinBackend() {
@@ -398,12 +398,32 @@ function show() {
 function noteInjectedInput() {
     const b = ensureBackend()
     if (!b) return
-    const now = Date.now()
-    lastInjectAt = now
-    injectSuppressUntil = now + INJECT_WINDOW_MS
+    // 只开抑制窗口：注入期间系统时间戳不可信，autoTimer 不据此判本地活动。
+    // 基准时刻不能在这里用 Date.now() 记 —— 事件还没播放，系统时间戳尚未刷新，
+    // 提前记下的基准会让注入完成后的 idleMs 被误判成"本地物理输入"。
+    injectSuppressUntil = Date.now() + INJECT_WINDOW_MS
     // 每次注入都强制重隐：macOS 的 CGEventPost 会自动显示光标，hidden 标志不可信。
     // 不依赖 autoTimer —— 即使动态显隐启动失败，被控期间也必须看不到本机指针。
     forceHide()
+}
+
+/**
+ * 注入完成后登记系统实际记录的最后输入时刻。
+ *
+ * 事件已由 input.playInput 播放，此时 getLastInputInfo / HID 空闲时间才反映这次注入。
+ * 用 now - idleMs 反推系统时间戳作为 lastInjectAt，与 effectiveIdleMs 里的
+ * now - ms 同一时基，才能可靠区分：最后输入来自远端注入（继续隐藏）还是
+ * 本地物理操作（立即显示）。基准偏差过大会造成两个方向的误判——
+ * 本地操作不显示指针、或鼠标一离开 Dock 指针就冒出来。
+ */
+function markInjectedAt() {
+    const b = ensureBackend()
+    if (!b) return
+    const now = Date.now()
+    let idle = 0
+    try { idle = Math.max(0, Number(b.idleMs()) || 0) } catch (e) { /* 检测失败按 now 记 */ }
+    lastInjectAt = now - idle
+    injectSuppressUntil = now + INJECT_WINDOW_MS
 }
 
 /** 取对动态显隐可见的空闲时长：注入活跃期返回静止态，避免注入刷新时间戳冒出光标 */
@@ -445,9 +465,12 @@ function startAutoHide() {
         try {
             const ms = effectiveIdleMs(b)
             if (ms < ACTIVE_MS) {
-                if (hidden) show()           // 本地一动鼠标 → 立即显示
-            } else if (ms >= IDLE_HIDE_MS) {
-                forceHide()                  // 静止超时 → 强制重隐（系统可能已自动显示）
+                if (hidden) show()           // 明确的本地物理活动 → 立即显示、随时接管
+            } else if (hidden || ms >= IDLE_HIDE_MS) {
+                // 隐藏态在 800~3000ms 中间态也要持续重隐：macOS 的 Dock / 菜单栏
+                // 属于系统 UI，鼠标经过时会自动把光标显示出来，只靠"静止满 3 秒
+                // 才重隐"会让光标离开 Dock 后一直露着。显示态的中间态保持不闪回。
+                forceHide()
             }
         } catch (e) {
             /* 单次检测失败不能中断定时器，下一轮继续 */
@@ -484,5 +507,5 @@ function getError() {
 
 module.exports = {
     hide, forceHide, show, isHidden, getError,
-    startAutoHide, stopAutoHide, isAutoHiding, noteInjectedInput
+    startAutoHide, stopAutoHide, isAutoHiding, noteInjectedInput, markInjectedAt
 }
