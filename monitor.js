@@ -25,6 +25,7 @@ class RenderInputCapture {
         this.flushTimer = null
         this.seq = 0                                         // 单调序号
         this.cache = {x: -999, y: -999}
+        this.pressedButtons = new Set()              // 记录已按下但未抬起的鼠标键
         this.handlers = new Map()
 
         this.videoEl = options.videoEl
@@ -50,7 +51,10 @@ class RenderInputCapture {
         this.videoEl.addEventListener('loadedmetadata', this.handleMetadata)
         this.#bindAllEvents()
         this.videoEl.focus()
-        this.handleBlur = () => this.#sendImmediate({t: 'releaseAll', s: ++this.seq})
+        this.handleBlur = () => {
+            this.pressedButtons.clear()
+            this.#sendImmediate({t: 'releaseAll', s: ++this.seq})
+        }
         window.addEventListener('blur', this.handleBlur)
     }
 
@@ -154,19 +158,29 @@ class RenderInputCapture {
 
         const onMouseDown = (e) => {
             e.preventDefault()
+            // 上一次点击若在视频外释放，up 会丢失，被控端按钮永久保持按下，
+            // 之后所有 mousedown 都不再产生新点击。按下前先补发残留 up。
+            for (const btn of this.pressedButtons) {
+                this.#sendImmediate({t: 'up', b: btn, s: ++this.seq})
+            }
+            this.pressedButtons.clear()
             const {x, y} = this.#getNormalizedPos(e)
             this.videoEl.focus()
+            this.pressedButtons.add(e.button)
             this.#sendImmediate({t: 'down', b: e.button, qx: quantize(x), qy: quantize(y), s: ++this.seq})
         }
         this.videoEl.addEventListener('mousedown', onMouseDown)
         this.handlers.set('mousedown', onMouseDown)
 
+        // mouseup 必须挂在 window：鼠标移出视频区域再释放时 video 收不到 up。
+        // up 不带坐标，避免视频外释放被 clamp 到边缘导致被控端光标跳到屏幕角落。
         const onMouseUp = (e) => {
+            if (!this.pressedButtons.has(e.button)) return
             e.preventDefault()
-            const {x, y} = this.#getNormalizedPos(e)
-            this.#sendImmediate({t: 'up', b: e.button, qx: quantize(x), qy: quantize(y), s: ++this.seq})
+            this.pressedButtons.delete(e.button)
+            this.#sendImmediate({t: 'up', b: e.button, s: ++this.seq})
         }
-        this.videoEl.addEventListener('mouseup', onMouseUp)
+        window.addEventListener('mouseup', onMouseUp)
         this.handlers.set('mouseup', onMouseUp)
 
         const onWheel = (e) => {
@@ -203,7 +217,8 @@ class RenderInputCapture {
         this.flushTimer = null
         this.pending = null
         for (const [eventName, handler] of this.handlers) {
-            this.videoEl.removeEventListener(eventName, handler)
+            const target = eventName === 'mouseup' ? window : this.videoEl
+            target.removeEventListener(eventName, handler)
         }
         this.handlers.clear()
         window.removeEventListener('resize', this.handleResize)

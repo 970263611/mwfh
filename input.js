@@ -181,8 +181,6 @@ function createMacBackend(koffi) {
     const warp = cg.func('int CGWarpMouseCursorPosition(CGPoint point)')
     const createMouse = cg.func('void* CGEventCreateMouseEvent(void* source, uint32 type, CGPoint loc, uint32 button)')
     const createKey = cg.func('void* CGEventCreateKeyboardEvent(void* source, uint16 key, bool down)')
-    const createEvent = cg.func('void* CGEventCreate(void* source)')
-    const getLocation = cg.func('CGPoint CGEventGetLocation(void* event)')
     const setField = cg.func('void CGEventSetIntegerValueField(void* event, int field, int64 value)')
     const post = cg.func('void CGEventPost(uint32 tap, void* event)')
     const release = cf.func('void CFRelease(void* obj)')
@@ -193,24 +191,12 @@ function createMacBackend(koffi) {
     const kCGScrollWheelEventDeltaAxis1 = 9
 
     // CGEventCreateMouseEvent 的 loc 参数决定按钮/滚轮落在哪个坐标。
-    // 此前固定传 {x:0,y:0}，把每次点击都钉在屏幕左上角：
-    // 光标虽然 warp 到了目标位置，点击却始终发生在左上角 ——
-    // 表现为"指针位置对了但点击完全失效"。改为读取系统当前光标真实位置。
+    // 不能固定传 {x:0,y:0}（点击钉死左上角），也不能依赖 CGEventCreate(null)
+    // 读位置 —— 它取到的是"最近一次鼠标事件"的坐标，没有新事件时会是旧值；
+    // 远端连续只发 down/up 而 move 走不可靠通道丢失时，点击就落到旧位置。
+    // warp 时同步写入 lastPos，点击/滚轮直接用它，坐标始终对应最近一次 move。
     let lastPos = {x: 0, y: 0}
-    const currentPos = () => {
-        const ev = createEvent(null)
-        if (!ev) return lastPos
-        try {
-            const p = getLocation(ev)
-            if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-                lastPos = {x: p.x, y: p.y}
-            }
-        } catch (e) {
-            /* 读取失败时沿用最后一次 warp 的位置 */
-        }
-        release(ev)
-        return lastPos
-    }
+    let warpFailed = false    // 定位失败状态，避免高频移动刷屏日志
 
     const postEvent = (event) => {
         post(kCGHIDEventTap, event)
@@ -220,20 +206,40 @@ function createMacBackend(koffi) {
     return {
         move: (x, y) => {
             lastPos = {x, y}
-            return warp({x, y}) === 0
+            let rc = -1
+            try {
+                rc = warp({x, y})
+            } catch (err) {
+                rc = -1
+                if (!warpFailed) {
+                    warpFailed = true
+                    logger.error('INPUT', 'macOS 光标定位调用异常', err)
+                }
+            }
+            // CGWarpMouseCursorPosition 非 0 表示定位失败（常见原因：无辅助功能权限）。
+            // 失败必须记到追踪面板，否则表现为"鼠标不动、点击不生效"却查不到原因；
+            // 高频移动时只在状态翻转时记一次，避免刷屏。
+            if (rc !== 0 && !warpFailed) {
+                warpFailed = true
+                logger.error('INPUT', 'macOS 光标定位失败',
+                    new Error(`CGWarpMouseCursorPosition 返回 ${rc}（检查辅助功能权限）`))
+            } else if (rc === 0) {
+                warpFailed = false
+            }
+            return rc === 0
         },
         button: (btn, down) => {
             let type, button
             if (btn === 2) { type = down ? RIGHT_DOWN : RIGHT_UP; button = 1 }
             else if (btn === 1) { type = down ? OTHER_DOWN : OTHER_UP; button = 2 }
             else { type = down ? LEFT_DOWN : LEFT_UP; button = 0 }
-            const ev = createMouse(null, type, currentPos(), button)
+            const ev = createMouse(null, type, lastPos, button)
             if (ev) postEvent(ev)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
             if (steps === 0) return
-            const ev = createMouse(null, SCROLL_WHEEL, currentPos(), 0)
+            const ev = createMouse(null, SCROLL_WHEEL, lastPos, 0)
             if (!ev) return
             setField(ev, kCGScrollWheelEventDeltaAxis1, steps)
             postEvent(ev)

@@ -551,6 +551,41 @@ async function runSuite() {
             } finally { e.close() }
         }
 
+        // macOS 系统会在 CGEventPost 后自动显示光标，hidden 标志不可信：
+        // forceHide 与每次注入都必须真正调用 CGDisplayHideCursor，且不能依赖 autoTimer。
+        {
+            const state = {hideCalls: 0, showCalls: 0, idleSec: 10}
+            const macKoffi = {
+                load: () => ({
+                    func: (sig) => {
+                        if (/CGDisplayHideCursor/.test(sig)) return () => { state.hideCalls++ }
+                        if (/CGDisplayShowCursor/.test(sig)) return () => { state.showCalls++ }
+                        if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, count) => {
+                            ids[0] = 1; count[0] = 1; return 0
+                        }
+                        if (/CGMainDisplayID/.test(sig)) return () => 1
+                        if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => state.idleSec
+                        return () => 0
+                    }
+                }),
+                struct: () => {}
+            }
+            const e = autoEnv('darwin', macKoffi)
+            try {
+                state.hideCalls = 0
+                ok(e.mc.hide() === true && state.hideCalls === 1, 'macOS hide 调用 CGDisplayHideCursor')
+                ok(e.mc.hide() === true && state.hideCalls === 1, 'hidden=true 时普通 hide 幂等跳过底层')
+                ok(e.mc.forceHide() === true && state.hideCalls === 2,
+                    'forceHide 绕过 hidden 标志，真正重隐一次')
+                const beforeInject = state.hideCalls
+                e.mc.noteInjectedInput()
+                ok(state.hideCalls > beforeInject,
+                    '每次远端注入都强制重隐（macOS 自动显示光标后不会一直露出）')
+                ok(e.mc.isAutoHiding() === false && e.mc.isHidden() === true,
+                    '未启动动态显隐时注入也能隐藏（不依赖 autoTimer）')
+            } finally { e.close() }
+        }
+
         // 注入停止 600ms 后恢复真实检测：本地物理移动应显示（本地可随时接管）
         {
             const k = winKoffi()
@@ -572,6 +607,48 @@ async function runSuite() {
                 e.close()
             }
         }
+
+        // 注入刷新了系统空闲时间：抑制窗口过后不得把"距上次注入的时间"误判为本地活动
+        {
+            const k = winKoffi()
+            const e = autoEnv('win32', k.koffi)
+            const savedNow = Date.now
+            let fakeNow = 100000
+            Date.now = () => fakeNow
+            try {
+                k.state.lastInput = k.state.tick - 5000
+                e.mc.startAutoHide()
+                ok(e.mc.isHidden() === true, '进入被控且本地静止时已隐藏')
+                e.mc.noteInjectedInput()  // lastInjectAt = 100000
+                // 注入停止 700ms：系统 idleMs 被注入重置为 700ms
+                fakeNow += 700
+                k.state.lastInput = k.state.tick - 700
+                e.tick()
+                ok(e.mc.isHidden() === true,
+                    '注入停止后 idleMs=700ms 不再误判本地活动，光标不自动冒出')
+                // 注入停止 3.7 秒，本地仍无物理输入
+                fakeNow += 3000
+                k.state.lastInput = k.state.tick - 3700
+                e.tick()
+                ok(e.mc.isHidden() === true, '注入后长期无本地输入仍保持隐藏')
+                // 本地真实动鼠标：最后输入时刻明显晚于最后注入时刻
+                fakeNow += 3000
+                k.state.lastInput = k.state.tick - 100
+                e.tick()
+                ok(e.mc.isHidden() === false, '本地物理输入晚于注入时刻，仍能显示接管')
+            } finally {
+                Date.now = savedNow
+                e.close()
+            }
+        }
+
+        // 心跳不刷新注入时刻：仅心跳保活时不应改变本地活动判定
+        {
+            const rtccode = fs.readFileSync(path.join(__dirname, 'webrtc.js'), 'utf8')
+            const seg = rtccode.slice(rtccode.indexOf('function heartbeatConsume'))
+            ok(!/noteInjectedInput/.test(seg),
+                '心跳消费不调用注入抑制，避免把心跳间隔误当远端操作')
+        }
     }
 
     // ========== F7. IPC 注入前记录空闲基准 ==========
@@ -583,44 +660,121 @@ async function runSuite() {
             '每次注入前先记录空闲基准，再播放输入事件')
     }
 
-    // ========== F4. 系统光标方案重载失败可见 ==========
-    console.log('\n[F4] 恢复失败可见性（win32 mock）')
+    // ========== F4. Windows 恢复 OR 判定与三重兜底 ==========
+    console.log('\n[F4] 恢复判定与兜底（win32 mock）')
     {
-        const k = winKoffiForF4()
-        function winKoffiForF4() {
-            const state = {spiOk: false}
+        // cfg.cursorResult(id, 调用序号) 可区分备份恢复（前 13 次）与默认光标重建（其后）。
+        function makeRestoreEnv(cfg) {
+            const state = {
+                spiCalls: [],
+                spiOk: cfg.spiOk !== false,
+                spiBroadcastOk: cfg.spiBroadcastOk !== false,
+                setCursorCalls: 0
+            }
             const user32 = {
                 func: (sig) => {
-                    if (/SystemParametersInfoW/.test(sig)) return () => state.spiOk ? 1 : 0
-                    if (/SetSystemCursor/.test(sig)) return () => true
+                    if (/SystemParametersInfoW/.test(sig)) return (action, param, pv, flags) => {
+                        state.spiCalls.push(flags)
+                        return flags === 0 ? (state.spiOk ? 1 : 0) : (state.spiBroadcastOk ? 1 : 0)
+                    }
+                    if (/SetSystemCursor/.test(sig)) return (handle, id) => {
+                        state.setCursorCalls++
+                        return typeof cfg.cursorResult === 'function'
+                            ? cfg.cursorResult(id, state.setCursorCalls, state) : true
+                    }
+                    if (/LoadCursorW|CopyImage|CreateCursor/.test(sig)) return () => 1
                     return () => 1
                 }
             }
-            return {
-                state,
-                koffi: {load: () => user32, struct: () => {}}
-            }
-        }
-        const savedPlatform = process.platform
-        Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
-        let mc = null
-        let hiddenOk = false
-        try {
-            withMocks({koffi: k.koffi}, () => {
+            const savedPlatform = process.platform
+            Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
+            let mc = null
+            let hiddenOk = false
+            withMocks({koffi: {load: () => user32, struct: () => {}}}, () => {
                 delete require.cache[require.resolve('./cursor')]
                 mc = require('./cursor')
                 // ensureBackend 在 hide() 内首次 require koffi，必须在 mock 作用域内触发
                 hiddenOk = mc.hide()
             })
-            ok(hiddenOk === true, '隐藏成功（光标方案重载失败不影响隐藏）')
-            ok(mc.show() === false, '方案重载失败时 show() 如实返回 false')
-            ok(/方案重载失败/.test(mc.getError() || ''), '重载失败原因写入 getError 供追踪面板查看')
-            ok(mc.isHidden() === false, '恢复失败也清空隐藏状态，避免后续 hide 被幂等挡住')
-        } finally {
-            if (mc && mc.isAutoHiding()) mc.stopAutoHide()
-            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
-            delete require.cache[require.resolve('./cursor')]
-            require('./cursor')
+            return {
+                state, cfg, mc, hiddenOk,
+                close() {
+                    if (mc && mc.isAutoHiding()) mc.stopAutoHide()
+                    Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                    delete require.cache[require.resolve('./cursor')]
+                    require('./cursor')
+                }
+            }
+        }
+
+        // 用户实际报错场景：13/13 备份恢复成功，但 SPI 写注册表失败 —— 不得再误报
+        {
+            const e = makeRestoreEnv({spiOk: false, spiBroadcastOk: false})
+            try {
+                ok(e.hiddenOk === true, '隐藏阶段不受方案重载配置影响')
+                const before = e.state.setCursorCalls
+                ok(e.mc.show() === true, '13/13 备份恢复成功时，方案重载失败不再误报恢复失败')
+                ok(e.mc.getError() === null, 'getError 清空，不再出现"备份句柄失效或方案重载失败"')
+                ok(e.state.setCursorCalls - before === 13, '13 个备份句柄全部逐个恢复')
+                ok(e.state.spiCalls.length === 2 && e.state.spiCalls.every(f => !(f & 0x01)),
+                    'SPI 重载不写注册表（flags 不含 SPIF_UPDATEINIFILE）')
+                ok(e.state.spiCalls[0] === 0x02 && e.state.spiCalls[1] === 0,
+                    '广播失败后用 flags=0 裸重载兜底')
+            } finally { e.close() }
+        }
+
+        // 备份句柄全部失效：广播重载失败、裸重载成功即恢复
+        {
+            const e = makeRestoreEnv({
+                cursorResult: (id, n) => n <= 13 ? true : false,
+                spiBroadcastOk: false, spiOk: true
+            })
+            try {
+                ok(e.mc.show() === true, '备份句柄全部失效时，裸重载兜底成功即恢复')
+            } finally { e.close() }
+        }
+
+        // 备份部分失效 + 方案重载失败：默认光标重建补齐失败项
+        {
+            const e = makeRestoreEnv({
+                spiOk: false, spiBroadcastOk: false,
+                cursorResult: (id, n) => n <= 13 ? true : (n <= 26 ? (id % 2 === 0) : true)
+            })
+            try {
+                ok(e.mc.show() === true, '失败项被默认光标重建补齐后视为恢复成功')
+                ok(e.state.setCursorCalls > 13, '重建阶段再次调用 SetSystemCursor 写回默认光标')
+            } finally { e.close() }
+        }
+
+        // 三重兜底全失败才报错，且错误信息区分阶段；失败后仍可重试
+        {
+            const e = makeRestoreEnv({
+                cursorResult: (id, n) => n <= 13 ? true : false,
+                spiOk: false, spiBroadcastOk: false
+            })
+            try {
+                ok(e.mc.show() === false, '备份、方案重载、默认光标重建全失败时 show 如实返回 false')
+                const err = e.mc.getError() || ''
+                ok(/备份恢复 0\/13/.test(err) && /默认光标重建 0\/13/.test(err),
+                    '错误信息给出各阶段具体数量，不再笼统归咎备份句柄', err)
+                ok(e.mc.isHidden() === false, '恢复失败也清空隐藏状态，避免后续 hide 被幂等挡住')
+                e.cfg.cursorResult = () => true
+                e.state.spiOk = true
+                e.state.spiBroadcastOk = true
+                ok(e.mc.show() === true, '上次失败后 hidden=false 仍会重试恢复，不早退')
+                ok(e.mc.getError() === null, '重试成功后错误清空')
+            } finally { e.close() }
+        }
+
+        // 幂等：无待恢复状态且上次成功时不重复广播系统设置变更
+        {
+            const e = makeRestoreEnv({})
+            try {
+                ok(e.mc.show() === true, '正常恢复成功')
+                const calls = e.state.spiCalls.length
+                ok(e.mc.show() === true && e.state.spiCalls.length === calls,
+                    '重复 show 不广播系统设置变更')
+            } finally { e.close() }
         }
     }
 
@@ -659,7 +813,7 @@ async function runSuite() {
     // ========== F8. macOS 点击/滚轮事件坐标跟随当前光标（不再钉死左上角） ==========
     console.log('\n[F8] macOS 鼠标事件坐标')
     {
-        const state = {pos: {x: 0, y: 0}, mouseLocs: [], posts: 0}
+        const state = {pos: {x: 0, y: 0}, mouseLocs: [], posts: 0, eventReads: 0}
         const cg = {
             func: (sig) => {
                 if (/CGWarpMouseCursorPosition/.test(sig))
@@ -670,9 +824,11 @@ async function runSuite() {
                         return {event: 'mouse'}
                     }
                 if (/CGEventCreateKeyboardEvent/.test(sig)) return () => ({event: 'key'})
-                if (/CGEventCreate\(/.test(sig)) return () => ({event: 'empty'})
+                // 事件位置故意返回过期值 (1,1)：正确实现不应读取它，
+                // 点击/滚轮必须用 warp 时同步写入的 lastPos
+                if (/CGEventCreate\(/.test(sig)) return () => { state.eventReads++; return {event: 'empty'} }
                 if (/CGEventGetLocation/.test(sig))
-                    return () => ({x: state.pos.x, y: state.pos.y})
+                    return () => { state.eventReads++; return {x: 1, y: 1} }
                 if (/CGEventSetIntegerValueField/.test(sig)) return () => {}
                 if (/CGEventPost/.test(sig)) return () => { state.posts++ }
                 return () => 1
@@ -709,6 +865,57 @@ async function runSuite() {
                 ok(state.mouseLocs.length === 3 && state.mouseLocs[2].x === 960 && state.mouseLocs[2].y === 360,
                     'macOS 滚轮事件坐标跟随当前光标，不再滚到左上角', JSON.stringify(state.mouseLocs[2]))
                 ok(state.posts === 3, '三个鼠标事件全部投递到系统', `posts=${state.posts}`)
+                ok(state.eventReads === 0,
+                    '点击/滚轮坐标取自 warp 目标，不读可能过期的事件位置', `eventReads=${state.eventReads}`)
+                p.destroy()
+            })
+        } finally {
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+            delete require.cache[require.resolve('./input')]
+        }
+    }
+
+    // ========== F9. macOS warp 失败必须可见 ==========
+    console.log('\n[F9] macOS 光标定位失败可见性')
+    {
+        const savedPlatform = process.platform
+        const logCalls = []
+        const fakeLogger = {
+            error: (...a) => logCalls.push(a),
+            debug: () => {}, info: () => {}, success: () => {}, warn: () => {}
+        }
+        const cg = {
+            func: (sig) => {
+                if (/CGWarpMouseCursorPosition/.test(sig)) return () => -1 // 模拟无辅助功能权限
+                if (/CGEventCreateMouseEvent/.test(sig)) return () => ({event: 'mouse'})
+                if (/CGEventCreateKeyboardEvent/.test(sig)) return () => ({event: 'key'})
+                if (/CGEventSetIntegerValueField/.test(sig)) return () => {}
+                if (/CGEventPost/.test(sig)) return () => {}
+                return () => 1
+            }
+        }
+        const fakeKoffi = {
+            load: (name) => name === 'CoreFoundation' ? {func: () => () => {}} : cg,
+            struct: () => {}
+        }
+        Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+        try {
+            withMocks({
+                'electron': {screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}, scaleFactor: 1})}},
+                koffi: fakeKoffi,
+                './logger': fakeLogger
+            }, () => {
+                delete require.cache[require.resolve('./input')]
+                const IP = require('./input').InputPlayer
+                const p = new IP()
+                ok(p.play({t: 'move', qx: 32768, qy: 21845}) === true,
+                    'warp 失败不阻断播放流程，后续事件仍可注入')
+                for (let i = 0; i < 10; i++) p.play({t: 'move', qx: 100 + i, qy: 200})
+                ok(logCalls.length >= 1, 'warp 失败写入日志，追踪面板能看到定位失败')
+                ok(logCalls[0][0] === 'INPUT' && /光标定位失败/.test(logCalls[0][1]),
+                    '错误分类为 INPUT，原因明确指向光标定位', JSON.stringify(logCalls[0] && logCalls[0][1]))
+                ok(logCalls.filter(c => /光标定位失败/.test(c[1])).length === 1,
+                    '连续失败只记一次，不刷屏')
                 p.destroy()
             })
         } finally {
@@ -976,7 +1183,11 @@ async function runSuite() {
                 videoEl._rect = {left: 0, top: 0, width: w, height: h}
                 winHandlers.resize() // 触发 updateViewport 重算黑边
             },
-            fireWin(type) { if (winHandlers[type]) winHandlers[type]() },
+            fireWin(type, extra = {}) {
+                if (winHandlers[type]) {
+                    winHandlers[type]({preventDefault() {}, clientX: 640, clientY: 360, button: 0, ...extra})
+                }
+            },
             setMeta(w, h) { videoEl.videoWidth = w; videoEl.videoHeight = h; if (videoHandlers.loadedmetadata) videoHandlers.loadedmetadata() },
             messages: downMsgs,
             destroy() { sandbox.monitorDestroy() }
@@ -1047,6 +1258,31 @@ async function runSuite() {
         ok(cap2.messages.length === n + 1 && cap2.messages[n].t === 'move', '尾随节流窗口内只发最新一次移动')
         ok(cap2.messages[n].qx > 30000, '尾随节流发送的是末次坐标而非首次', `qx=${cap2.messages[n].qx}`)
         cap2.destroy()
+    }
+
+    // 鼠标按键卡死：mouseup 必须挂在 window，视频外释放也要抬起；
+    // 上一次 up 丢失时下一次按下前先补发 up，否则被控端按钮永久按下导致后续点击全失效。
+    {
+        const capUp = makeCapture()
+        capUp.setRect(1280, 720)
+        capUp.fireDown(640, 360)
+        ok(capUp.messages.length === 1 && capUp.messages[0].t === 'down', '首次按下发送 down')
+        capUp.fireWin('mouseup', {button: 0, clientX: 2000, clientY: 900})
+        const up = capUp.messages[capUp.messages.length - 1]
+        ok(up.t === 'up' && up.b === 0, '鼠标移出视频后在 window 释放仍能抬起按钮')
+        ok(up.qx === undefined && up.qy === undefined,
+            'up 不带坐标，避免视频外释放被 clamp 到边缘后光标跳到角落')
+        capUp.destroy()
+
+        const capLost = makeCapture()
+        capLost.setRect(1280, 720)
+        capLost.fireDown(640, 360)
+        capLost.fireDown(600, 300)  // 不释放，模拟 up 丢失
+        const tail = capLost.messages.slice(-2)
+        ok(tail[0].t === 'up' && tail[0].b === 0 && tail[1].t === 'down',
+            '上一次 up 丢失时，下一次按下先补发 up 再 down（点击不再卡死）',
+            tail.map(x => x.t).join('/'))
+        capLost.destroy()
     }
 
     // D. 端到端闭环：monitor.js 真实量化输出 → input.js 真实映射
@@ -1150,8 +1386,8 @@ async function runSuite() {
                 '不再混用有序与 maxRetransmits（卡死式配置已移除）')
             ok(/frameRate: \{ideal: 30, max: 30\}/.test(rtcCode),
                 '屏幕采集帧率限制为 30fps 降低编码压力')
-            ok(/width: \{ideal: 2560\}[\s\S]*?height: \{ideal: 1440\}/.test(rtcCode),
-                '屏幕采集声明理想分辨率 2560×1440，避免低分辨率源')
+            ok(/width: \{ideal: 3840\}[\s\S]*?height: \{ideal: 2160\}/.test(rtcCode),
+                '屏幕采集请求原生 4K（3840×2160），不再把 4K/Retina 屏降采样到 2560×1440')
         }
 
         // 屏幕共享编码质量：applyVideoQuality 真实逻辑
@@ -1168,9 +1404,11 @@ async function runSuite() {
             ok(applied.length === 1 && applied[0].degradationPreference === 'maintain-resolution',
                 '弱网降帧不降分辨率')
             const enc = applied[0].encodings[0]
-            ok(enc.maxBitrate === 10000000 && enc.minBitrate === 2000000,
-                '码率上限 10Mbps / 下限 2Mbps 保证屏幕清晰度')
-            ok(enc.scaleResolutionDownBy === 1, '禁止二次降采样')
+            ok(enc.maxBitrate === 30000000,
+                '码率上限提升到 30Mbps，局域网 4K 屏幕文字细节不再被 10Mbps 压糊',
+                `maxBitrate=${enc.maxBitrate}`)
+            ok(enc.minBitrate === 0, '取消 2Mbps 强制下限，弱网时码率能随带宽下调避免拥塞更糊')
+            ok(enc.scaleResolutionDownBy === 1, '禁止二次降采样，保住源分辨率')
             ok(enc.maxFramerate === 30, '编码帧率与采集一致 30fps')
         }
         {
@@ -1182,8 +1420,8 @@ async function runSuite() {
                 setParameters: (p) => { applied.push(p); return Promise.resolve() }
             })
             ok(applied.length === 1 && applied[0].encodings.length === 1 &&
-                applied[0].encodings[0].maxBitrate === 10000000,
-                '无 encodings 时自动补齐仍正确设置码率')
+                applied[0].encodings[0].maxBitrate === 30000000,
+                '无 encodings 时自动补齐仍正确设置 30Mbps 码率')
         }
         {
             const r = makeRtc()
@@ -1258,22 +1496,26 @@ async function runSuite() {
             vm.runInContext(rtcCode, sandbox)
             await sandbox.handleRemoteOffer('N', 'a:1', 's',
                 {sdp: {type: 'offer', sdp: 'y'}, candidates: []})
-            ok(capturedConstraints && capturedConstraints.video.width.ideal === 2560 &&
-                capturedConstraints.video.height.ideal === 1440 &&
+            ok(capturedConstraints && capturedConstraints.video.width.ideal === 3840 &&
+                capturedConstraints.video.height.ideal === 2160 &&
                 capturedConstraints.video.frameRate.ideal === 30,
-                '完整链路：采集分辨率 2560×1440 + 30fps 约束生效')
+                '完整链路：采集请求原生 4K + 30fps 约束生效')
             ok(videoTrack.contentHint === 'detail', '完整链路：采集轨道设 contentHint=detail')
-            ok(appliedParams && appliedParams.encodings[0].maxBitrate === 10000000 &&
+            ok(appliedParams && appliedParams.encodings[0].maxBitrate === 30000000 &&
+                appliedParams.encodings[0].minBitrate === 0 &&
                 appliedParams.degradationPreference === 'maintain-resolution',
-                '完整链路：10Mbps 码率与保分辨率参数真正下发到 sender')
+                '完整链路：30Mbps 上限 / 0 下限 / 保分辨率参数真正下发到 sender')
         }
 
         // 配置
         {
             const r = makeRtc()
             const cfg = r.sandbox.rtcConfig()
-            ok(cfg.iceServers[0].urls.includes('stun:'), 'RTC 配置含 STUN 服务器')
-            ok(cfg.iceCandidatePoolSize === 2 && cfg.bundlePolicy === 'max-bundle', '候选池与 bundle 策略正确')
+            ok(Array.isArray(cfg.iceServers) && cfg.iceServers.length === 0,
+                '不配置公网 STUN，杜绝 bridge100 虚拟网卡 binding 超时刷屏')
+            ok(cfg.iceCandidatePoolSize === 0,
+                '候选池为 0，避免预创建时反复触发虚拟网卡 STUN 探测')
+            ok(cfg.bundlePolicy === 'max-bundle', 'bundle 策略正确（单条传输通道）')
         }
 
         // 心跳消费
@@ -1350,6 +1592,50 @@ async function runSuite() {
             const result = await p
             ok(result.candidates.length === 1, '静默定时器到点即结束收集')
             ok(![...r.timers.values()].some(t => t.ms === 1200), '收集结束后兜底定时器已清理')
+        }
+
+        // ICE 候选过滤：bridge100 虚拟网卡不可达地址不得发给对端
+        {
+            const r = makeRtc()
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:1 1 udp 2 192.168.164.214 5000 typ host'}) === true,
+                '局域网物理网卡私网候选保留')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:2 1 udp 2 240e:404:3100:fc43::1 5001 typ host'}) === true,
+                '公网 IPv6 host 候选保留')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:3 1 udp 2 36.112.178.184 6000 typ srflx'}) === true,
+                'srflx 公网候选保留')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:4 1 udp 2 192.168.252.7 53000 typ host'}) === true,
+                '192.168.252.x 是合法私网段，不能一刀切（可能对端就在此网段）')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:5 1 udp 2 fda2:9868:dafa::1 53536 typ host'}) === false,
+                'ULA IPv6（fda2: bridge100）不可公网路由，过滤')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:6 1 udp 2 fe80::1 53000 typ host'}) === false,
+                'link-local IPv6 过滤')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:7 1 udp 2 169.254.3.4 53000 typ host'}) === false,
+                'link-local IPv4 过滤')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:8 1 udp 2 127.0.0.1 53000 typ host'}) === false,
+                'loopback IPv4 过滤')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:9 1 udp 2 ::1 53000 typ host'}) === false,
+                'loopback IPv6 过滤')
+            ok(r.sandbox.isUsableCandidate({candidate: 'candidate:10 1 udp 2 [fda2:9868::1] 53000 typ host'}) === false,
+                '带方括号的 ULA IPv6 同样过滤')
+            ok(r.sandbox.isUsableCandidate({address: 'fda2:9868:dafa::1'}) === false,
+                '无 candidate 字符串但有 address 时按 address 过滤')
+            ok(r.sandbox.isUsableCandidate({c: '1'}) === true,
+                '无法解析地址的候选保守保留，避免误杀')
+        }
+        {
+            const r = makeRtc()
+            // 收集时实时过滤：虚拟网卡候选不进入结果，也不重置静默计时器
+            const peer = {onicecandidate: null, localDescription: {sdp: 'z'}}
+            const p = r.sandbox.waitAllIceComplete(peer)
+            peer.onicecandidate({candidate: {candidate: 'candidate:1 1 udp 2 fda2:9868::1 1 typ host'}})
+            peer.onicecandidate({candidate: {candidate: 'candidate:2 1 udp 2 192.168.164.214 5000 typ host'}})
+            ok([...r.timers.values()].some(t => t.ms === 1200), '虚拟网卡候选不重置静默计时器')
+            peer.onicecandidate({candidate: null})
+            const result = await p
+            ok(result.candidates.length === 1 && result.candidates[0].candidate.includes('192.168.164.214'),
+                '只有物理网卡候选发给对端', JSON.stringify(result.candidates))
+            ok(r.logs.some(l => l[2].includes('过滤虚拟网卡 1 个')),
+                '过滤数量写进追踪日志便于定位', JSON.stringify(r.logs))
         }
 
         // 数据通道发送：仅 open 状态发送
@@ -1434,6 +1720,39 @@ async function runSuite() {
                 '被控断开先停注入再关连接')
             ok(html.indexOf('monitorDestroy()') < html.indexOf('rtcPcClose()'),
                 '主控断开先发释放再关连接')
+        }
+
+        // 断开通道关闭：标准 RTCPeerConnection 无 dataChannels，必须关模块持有的四条通道
+        {
+            const r = makeRtc()
+            const closed = []
+            const chans = ['dc', 'dcMove', 'dc_', 'dcMove_'].map(label => ({
+                label, readyState: 'open', close: () => closed.push(label), send: () => {}
+            }))
+            r.setDc(chans[0])
+            r.setDcMove(chans[1])
+            r.setDc2(chans[2])
+            r.sandbox.__dcMove2 = chans[3]
+            vm.runInContext('dcMove_ = __dcMove2', r.sandbox)
+            await r.sandbox.peerClose({getSenders: () => [], getReceivers: () => [], close: () => {}})
+            ok(closed.length === 4 && chans.every(c => closed.includes(c.label)),
+                '断开时四条数据通道全部显式关闭，不再依赖不存在的 peer.dataChannels',
+                JSON.stringify(closed))
+            ok(!/peer\.dataChannels/.test(rtcCode),
+                '断开代码不再读取标准不存在的 peer.dataChannels 属性')
+        }
+
+        // 选屏失败、建连异常都必须清理，否则控制失败后遮罩卡死且点断开无效
+        ok(/屏幕采集失败：[\s\S]{0,400}disconnectControlled\(\)/.test(rtcCode),
+            '屏幕采集失败时统一清理被控状态并通知对端')
+        {
+            const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+            const disc = html.slice(html.indexOf('function disconnectControlled()'), html.indexOf('function controlNode('))
+            ok(/classList\.contains\('show'\)/.test(disc),
+                '被控断开有幂等保护，避免重复 stopInput 与重复 bye')
+            const view = html.slice(html.indexOf('function viewOtherNode('), html.indexOf('function disconnectWatch()'))
+            ok(/startRtc\([\s\S]{0,300}?\)\.catch\(/.test(view),
+                '发起连接异常被捕获并清理，不再静默失败导致无法断开')
         }
     }
 
@@ -1614,7 +1933,8 @@ async function runSuite() {
                 setTimeout: (ms) => { emitter.timeouts.push(ms) },
                 destroy: () => {},
                 write: () => true,
-                end: () => {}
+                end: () => {},
+                drain: () => {}
             }
             return emitter
         }
@@ -1699,13 +2019,14 @@ async function runSuite() {
             await new Promise(r => setTimeout(r, 20)) // 等 readStream 真正打开过再清理
             fs.unlinkSync(tmpFile)
 
-            // 上传空闲超时按体积放宽：小文件 30 分钟起，大文件每分钟/100MB 递增
+            // 上传超时改为进度看门狗：不再对 req 设固定 socket 空闲超时，
+            // 避免大文件在背压/写盘等待期被误判为"文件上传超时"。
             const reqRec = requests.filter(r => r.type === 'UPLOAD').slice(-1)[0]
-            ok(reqRec && reqRec.req.timeouts[0] === 1800000,
-                '小文件上传超时至少 30 分钟（不再固定 5 分钟）',
-                reqRec ? String(reqRec.req.timeouts[0]) : '无')
+            ok(reqRec && reqRec.req.timeouts.length === 0,
+                '不设固定 socket 超时，杜绝慢速持续传输被误判超时',
+                reqRec ? JSON.stringify(reqRec.req.timeouts) : '无')
 
-            // 稀疏文件模拟 250MB：超时 = 30 分钟 + 2 分钟 = 1920000ms
+            // 大文件（250MB 稀疏）同样路径，验证进度看门狗不按体积设死超时
             const sparseFile = path.join(require('node:os').tmpdir(), 'mwfh-sparse-250m.bin')
             const reqCountBefore = requests.length
             fs.writeFileSync(sparseFile, '')
@@ -1714,10 +2035,24 @@ async function runSuite() {
                 await http.sendPostFile('s', url, sparseFile, {name: 'N'})
             } catch { /* 非 200 被拒属预期 */ }
             const bigRec = requests.slice(reqCountBefore).find(r => r.type === 'UPLOAD')
-            ok(bigRec && bigRec.req.timeouts[0] === 1920000,
-                '250MB 文件超时按体积放宽到 32 分钟',
-                bigRec ? String(bigRec.req.timeouts[0]) : '无')
+            ok(bigRec && bigRec.req.timeouts.length === 0,
+                '250MB 文件同样不设固定超时，靠进度续期',
+                bigRec ? JSON.stringify(bigRec.req.timeouts) : '无')
             fs.unlinkSync(sparseFile)
+
+            // 源码级：进度看门狗必须 unref、data/drain 事件续期、超时只在零进度时触发
+            const httpSrc = fs.readFileSync(path.join(__dirname, 'http.js'), 'utf8')
+            ok(/UPLOAD_STALL_MS\s*=\s*10\s*\*\s*60\s*\*\s*1000/.test(httpSrc),
+                '连续 10 分钟零进度才判超时')
+            ok(/UPLOAD_CHECK_MS\s*=\s*30\s*\*\s*1000/.test(httpSrc),
+                '每 30 秒检查一次进度')
+            ok(/stallTimer\.unref\(\)/.test(httpSrc), '看门狗 unref，不阻止进程退出')
+            ok(/stream\.on\('data',\s*chunk\s*=>\s*noteProgress\(chunk\.length\)\)/.test(httpSrc),
+                '文件数据块推进时续期')
+            ok(/req\.on\('drain',\s*\(\)\s*=>\s*noteProgress\(0\)\)/.test(httpSrc),
+                'socket 可写（对端在消费）时续期')
+            ok(/Date\.now\(\)\s*-\s*lastProgressAt\s*>=\s*UPLOAD_STALL_MS/.test(httpSrc),
+                '只有距上次进度超过阈值才判超时')
 
             // 服务端鉴权：直接调用捕获的 server handler
             withMocks({'node:http': fakeHttp}, () => {
@@ -2164,6 +2499,71 @@ async function runSuite() {
         } finally {
             delete require.cache[require.resolve('./http')]
             try { fs.unlinkSync(mockFileM5) } catch (e) { /* 已清理 */ }
+        }
+    }
+
+    // ========== M6. 上传进度看门狗不误判慢速传输 ==========
+    // 大文件在背压/慢速写盘时 socket 长期无活动，旧的固定空闲超时会误判"文件上传超时"。
+    // 新机制按进度续期：只要在传就永不超时；只有连续 10 分钟零进度才失败。
+    console.log('\n[M6] 上传进度看门狗（慢速传输不误判）')
+    {
+        const ctx = require('./context')
+        const ModuleSaveM6 = Module._load
+        const tmpDirM6 = require('node:os').tmpdir()
+        const savedDbM6 = ctx.db
+        const savedArgsM6 = ctx.args
+        const savedWinM6 = ctx.win
+        const recvDirM6 = path.join(tmpDirM6, 'mwfh-stall-recv-' + Date.now())
+        const srcFileM6 = path.join(tmpDirM6, 'mwfh-stall-src.bin')
+        let realHttpM6 = null
+        try {
+            fs.mkdirSync(recvDirM6, {recursive: true})
+            fs.writeFileSync(srcFileM6, Buffer.alloc(2 * 1024 * 1024, 11))
+            ctx.db = {
+                data: {secret: '', nodeName: 'S', traces: [], saveFolderPath: recvDirM6, nodes: []},
+                write: async () => {}
+            }
+            ctx.args = {port: '5296'}
+            ctx.win = null
+            const fakeElectronM6 = {
+                ipcMain: {on: () => {}},
+                BrowserWindow: function () { return {webContents: {on: () => {}}} }
+            }
+            Module._load = function (r, p, i) {
+                if (r === 'electron' || r === 'electron/renderer') return fakeElectronM6
+                return ModuleSaveM6.call(this, r, p, i)
+            }
+            withMocks({}, () => {
+                delete require.cache[require.resolve('./http')]
+                realHttpM6 = require('./http')
+                realHttpM6.start()
+            })
+            await new Promise(r => setTimeout(r, 150))
+
+            let result = null
+            let err = ''
+            try {
+                result = await realHttpM6.sendPostFile('', 'http://127.0.0.1:5296/', srcFileM6, {name: 'N'})
+            } catch (e) { err = e.message }
+            ok(!err && result && result.code === 200,
+                '2MB 文件在进度看门狗下正常送达（无超时误判）', err || JSON.stringify(result))
+            ok(!err.includes('文件上传超时'), '没有误报文件上传超时', err || '无错误')
+
+            // 服务端落盘文件字节一致
+            const saved = fs.readFileSync(path.join(recvDirM6, 'mwfh-stall-src.bin'))
+            ok(saved.length === 2 * 1024 * 1024 && saved[0] === 11 && saved[saved.length - 1] === 11,
+                '接收端字节完整，进度续期不丢数据')
+        } finally {
+            if (realHttpM6 && realHttpM6.server && realHttpM6.server.close) {
+                try { realHttpM6.server.close() } catch (e) { /* 已关闭 */ }
+            }
+            Module._load = ModuleSaveM6
+            ctx.db = savedDbM6
+            ctx.args = savedArgsM6
+            ctx.win = savedWinM6
+            delete require.cache[require.resolve('./http')]
+            try { fs.unlinkSync(srcFileM6) } catch (e) { /* 已清理 */ }
+            try { fs.rmSync(recvDirM6, {recursive: true, force: true}) } catch (e) { /* 已清理 */ }
         }
     }
 

@@ -1186,8 +1186,13 @@
                 video.style.width = '100%'
             })
         }, 50)
-        // 建立 WebRTC 连接
-        startRtc(nodeObj, document.getElementById('remoteWatchVideo'))
+        // 建立 WebRTC 连接。async 内部异常若无人 catch 会变成未处理的 Promise
+        // rejection，控制台被静默后追踪面板也看不到，表现为"控制失败且无法断开"。
+        startRtc(nodeObj, document.getElementById('remoteWatchVideo')).catch(err => {
+            AppLog.error('RTC', '发起连接失败：' + err.message)
+            // 清理遮罩、键鼠监听与连接状态，让用户可以重新发起
+            if (typeof disconnectWatch === 'function') disconnectWatch()
+        })
     }
 
     /** 断开观看连接（我看别人） */
@@ -1225,6 +1230,9 @@
     /** 断开被控连接（主动踢掉对方） */
     function disconnectControlled() {
         const mask = document.getElementById('controlledScreenMask')
+        // 心跳超时、ICE 终态、对方 bye、手动点击可能同时触发断开。
+        // 没有幂等保护会重复 stopInput/rtcPc_Close，造成重复日志、重复 bye 与状态错乱。
+        if (!mask.classList.contains('show')) return
         mask.classList.remove('show')
         pushLog('系统', '已断开远程控制连接', 'log-succ')
         // 释放所有按键并停止注入器，避免断开后按键卡死

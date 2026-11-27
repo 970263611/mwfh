@@ -121,14 +121,43 @@ function heartbeatNotifyPeer() {
 }
 
 /**
+ * 候选是否可用于通信。
+ * macOS 上 Docker/VMware 会创建 bridge100 等虚拟网卡，WebRTC 对其私网地址
+ * （192.168.252.x）与 ULA IPv6（fda2:…）发 STUN binding 只会超时刷屏；
+ * 更严重的是这些不可达候选会被发给对端，ICE 可能选中虚拟网卡链路，
+ * 视频能通但数据通道半通 —— 表现为控制失效、被控端收不到注入所以鼠标不隐藏。
+ * 统一过滤：loopback、link-local、ULA 一律丢弃，只保留物理网卡地址与公网地址。
+ * @param {RTCIceCandidate} cand
+ */
+function isUsableCandidate(cand) {
+    if (!cand) return false
+    const line = (typeof cand.candidate === 'string' ? cand.candidate : '') || ''
+    // 候选格式：candidate:<foundation> <comp> <proto> <prio> <addr> <port> typ <type>
+    // 部分浏览器提供 candidate.address，优先取它以适配无 candidate 字符串的 mock。
+    const addr = (typeof cand.address === 'string' && cand.address) ? cand.address
+        : (line.split(/\s+/)[4] || '')
+    if (!addr) return true
+    const ip = addr.replace(/^\[|\]$/g, '')
+    // loopback：127.0.0.0/8、::1
+    if (/^127\./.test(ip) || ip === '::1') return false
+    // link-local：169.254.0.0/16、fe80::/10
+    if (/^169\.254\./.test(ip) || /^fe[89ab]/i.test(ip)) return false
+    // 唯一本地地址 ULA：fc00::/7（fda2:… 即此类），公网不可路由
+    if (/^f[cd]/i.test(ip)) return false
+    return true
+}
+
+/**
  * 等待 ICE 候选收集完成
- * 收到候选后静默 200ms 即结束（无需死等 null），最长 1200ms 兜底
+ * 收到候选后静默 200ms 即结束（无需死等 null），最长 1200ms 兜底。
+ * 收集时就地过滤虚拟网卡候选，避免不可达地址发给对端导致选错链路。
  * @param {RTCPeerConnection} peer
  * @returns {Promise<{sdp: RTCSessionDescription, candidates: RTCIceCandidate[]}>}
  */
 function waitAllIceComplete(peer) {
     return new Promise((resolve) => {
         const allCandidates = []
+        let dropped = 0
         let finished = false
         let quietTimer = null
 
@@ -139,7 +168,7 @@ function waitAllIceComplete(peer) {
             if (quietTimer) clearTimeout(quietTimer)
             peer.onicecandidate = null
             if (reason) AppLog.warn('RTC', reason)
-            else AppLog.info('RTC', `ICE 候选收集完成（${allCandidates.length} 个）`)
+            else AppLog.info('RTC', `ICE 候选收集完成（${allCandidates.length} 个${dropped ? `，过滤虚拟网卡 ${dropped} 个` : ''}）`)
             resolve({sdp: peer.localDescription, candidates: allCandidates})
         }
 
@@ -148,6 +177,10 @@ function waitAllIceComplete(peer) {
 
         peer.onicecandidate = (e) => {
             if (e.candidate) {
+                if (!isUsableCandidate(e.candidate)) {
+                    dropped++
+                    return
+                }
                 allCandidates.push(e.candidate)
                 // 候选静默即认为收集完毕，缩短建连等待
                 if (quietTimer) clearTimeout(quietTimer)
@@ -162,12 +195,19 @@ function waitAllIceComplete(peer) {
 
 // ========== 发起方（主控端，观看对方屏幕） ==========
 
-/** 统一的 RTC 配置：预建候选池 + 单条传输通道，缩短建连时间 */
+/**
+ * 统一的 RTC 配置。
+ * 不使用公网 STUN：项目节点通过局域网 HTTP 发现，公网走 getPublicIPv6 直连，
+ * 两者靠 host 候选即可建连。配 STUN 反而会让 Chromium 对每个网卡
+ * （含 Docker/VMware 的 bridge100 虚拟网卡）发 binding 请求，
+ * 在私网/ULA 地址上必然超时刷 ERROR 日志，且拖慢候选收集。
+ * 候选池降为 0，避免建连前预创建时反复触发上述探测。
+ */
 function rtcConfig() {
     return {
-        iceServers: [{urls: 'stun:stun.l.google.com:19302'}],
+        iceServers: [],
         iceTransportPolicy: 'all',
-        iceCandidatePoolSize: 2,
+        iceCandidatePoolSize: 0,
         bundlePolicy: 'max-bundle'
     }
 }
@@ -276,9 +316,11 @@ async function handleRemoteAnswer(screen, {sdp, candidates}) {
  * 屏幕共享编码质量：默认 WebRTC 按"运动视频"编码且带宽估计保守，
  * 会自适应降分辨率 + 压低码率，屏幕上文字被压糊。这里强制：
  * - contentHint='detail'：编码器优先保细节（文字/线条），而非帧率
- * - maxBitrate 10Mbps、minBitrate 2Mbps：给屏幕内容足够码率
+ * - maxBitrate 30Mbps：4K 屏幕内容（文字/线条）在局域网需要远高于视频的码率，
+ *   10Mbps 上限会把细节压糊；上限只是天花板，带宽不足时带宽估计仍会自动下调
+ * - minBitrate 0：不强制 2Mbps 下限，弱网时低下限会避免"码率下不去→拥塞→更糊"的恶性循环
  * - degradationPreference='maintain-resolution'：弱网降帧不降分辨率
- * - scaleResolutionDownBy=1：禁止二次降采样
+ * - scaleResolutionDownBy=1：禁止二次降采样，保住源分辨率
  * 失败只记日志，绝不影响建连。
  * @param {MediaStreamTrack} track
  * @param {RTCRtpSender} sender
@@ -296,12 +338,16 @@ function applyVideoQuality(track, sender) {
         if (!params.encodings || !params.encodings.length) params.encodings = [{}]
         params.degradationPreference = 'maintain-resolution'
         for (const enc of params.encodings) {
-            enc.maxBitrate = 10000000
-            enc.minBitrate = 2000000
+            enc.maxBitrate = 30000000
+            // 不设 minBitrate：Chrome 默认 0，强制下限只会让弱网拥塞时码率下不去。
+            // 若 getParameters 返回了旧的 2Mbps 下限，显式清零，避免沿用糊画面的配置。
+            enc.minBitrate = 0
             enc.scaleResolutionDownBy = 1
             enc.maxFramerate = 30
         }
-        sender.setParameters(params).catch(err => {
+        sender.setParameters(params).then(() => {
+            AppLog.success('RTC', '屏幕编码已优化：30Mbps 上限 / 保分辨率 / 30fps')
+        }).catch(err => {
             AppLog.warn('RTC', '视频编码参数未生效：' + err.message)
         })
     } catch (e) {
@@ -353,11 +399,14 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     // 2. 获取屏幕视频流并添加到 PeerConnection
     let localStream
     try {
+        // 不把分辨率钉死在 2560×1440：4K 屏与 Retina 屏会被主动降采样到该尺寸，
+        // 源画面先糊，局域网码率再高也救不回来。ideal 请求原生 4K，
+        // 屏幕本身更小则浏览器按实际分辨率给，不强制放大。
         localStream = await navigator.mediaDevices.getDisplayMedia({
             video: {
                 frameRate: {ideal: 30, max: 30},
-                width: {ideal: 2560},
-                height: {ideal: 1440}
+                width: {ideal: 3840},
+                height: {ideal: 2160}
             },
             audio: false
         })
@@ -366,7 +415,10 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
             if (track.kind === 'video') applyVideoQuality(track, sender)
         }
     } catch (err) {
-        AppLog.error('RTC', err.message)
+        AppLog.error('RTC', '屏幕采集失败：' + err.message)
+        // enterControlledMode 已显示被控遮罩、prepareInput 已预热注入器。
+        // 直接 return 会让界面永久卡在"正在被控制"且点断开无效 —— 必须统一清理。
+        if (typeof disconnectControlled === 'function') disconnectControlled()
         return
     }
 
@@ -404,11 +456,12 @@ async function peerClose(peer) {
     if (!peer) return
 
     try {
-        // 关闭所有数据通道
-        const dcList = peer.dataChannels ? [...peer.dataChannels] : []
-        for (const dc of dcList) {
+        // 标准 RTCPeerConnection 没有 dataChannels 属性（Electron/Chromium 也没有），
+        // 旧代码从这里取列表永远是空数组，通道只能等 peer.close() 被动关闭。
+        // 改为关闭模块持有的全部四条通道引用，保证断开后对端不再收到任何消息。
+        for (const ch of [dc, dcMove, dc_, dcMove_]) {
             try {
-                if (dc.readyState !== 'closed') dc.close()
+                if (ch && ch.readyState !== 'closed') ch.close()
             } catch (e) {
             }
         }

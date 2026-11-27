@@ -74,8 +74,15 @@ function parseGetParams(req) {
 
 // ========== 服务端 ==========
 
-/** 上传超时保护：默认 5 分钟会掐断几百兆文件，这里按大小动态放宽 */
-const UPLOAD_MIN_TIMEOUT = 30 * 60 * 1000   // 至少 30 分钟
+/**
+ * 上传超时保护：不用固定 socket 空闲超时。
+ * Node 的 req.setTimeout 计时器在大文件背压、服务端写盘等待期间可能误判，
+ * 几百兆文件持续在传却因"看起来空闲"被掐断。改为进度看门狗：
+ * 每 UPLOAD_CHECK_MS 检查一次，只有连续 UPLOAD_STALL_MS 无任何字节推进才判失败。
+ * 持续慢速传输（哪怕几十 KB/s）永远不超时。
+ */
+const UPLOAD_STALL_MS = 10 * 60 * 1000   // 连续 10 分钟零进度才判超时
+const UPLOAD_CHECK_MS = 30 * 1000        // 每 30 秒检查一次进度
 
 const server = http.createServer((req, res) => {
     if (!authorized(req)) {
@@ -282,6 +289,26 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         let req = null
         let stream = null
         let settled = false
+        let uploaded = 0            // 已推送字节数（含 multipart 头尾）
+        let lastProgressAt = Date.now()
+        let stallTimer = null
+
+        // 进度看门狗：有字节推进就重置计时基准，只有长时间零进度才判超时。
+        const armStallWatch = () => {
+            if (stallTimer) clearInterval(stallTimer)
+            stallTimer = setInterval(() => {
+                if (settled) return
+                if (Date.now() - lastProgressAt >= UPLOAD_STALL_MS) {
+                    finish(new Error(`文件上传超时：连续 10 分钟无传输进度（已发送 ${formatBytes(uploaded)}）`))
+                }
+            }, UPLOAD_CHECK_MS)
+            // 看门狗不能阻止进程退出；活跃连接本身持有 socket 句柄
+            if (stallTimer && typeof stallTimer.unref === 'function') stallTimer.unref()
+        }
+        const noteProgress = (bytes) => {
+            uploaded += bytes
+            lastProgressAt = Date.now()
+        }
 
         const stopStream = () => {
             if (!stream) return
@@ -304,6 +331,10 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         const finish = (err, result) => {
             if (settled) return
             settled = true
+            if (stallTimer) {
+                clearInterval(stallTimer)
+                stallTimer = null
+            }
             stopStream()
             if (err) {
                 const wrapped = friendly(err)
@@ -345,28 +376,31 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
 
         req.on('error', err => finish(err))
         req.on('close', () => finish(new Error('连接被对方中断：请求未完成')))
-        // 大文件按体积放宽空闲超时：至少 30 分钟，每 100MB 再放宽 1 分钟，
-        // 避免弱网下几百兆文件因 socket 长时间无活动被掐断。
-        const timeout = UPLOAD_MIN_TIMEOUT + Math.floor(fileSize / (100 * 1024 * 1024)) * 60000
-        req.setTimeout(timeout, () => finish(new Error('文件上传超时')))
+
+        // 用进度看门狗替代固定 socket 空闲超时：大文件持续在传就不会被掐断。
+        armStallWatch()
+        req.on('drain', () => noteProgress(0))   // socket 可写 = 对端在消费，续期
 
         try {
             Object.entries(extraFields).forEach(([k, v]) => {
-                req.write(`--${boundary}\r\n`)
-                req.write(`Content-Disposition: form-data; name="${k}"\r\n\r\n`)
-                req.write(`${String(v)}\r\n`)
+                const head = `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${String(v)}\r\n`
+                noteProgress(Buffer.byteLength(head))
+                req.write(head)
             })
 
-            req.write(`--${boundary}\r\n`)
-            req.write(`Content-Disposition: form-data; name="${fieldName}"; filename="${encodeURIComponent(fileName)}"\r\n`)
-            req.write('Content-Type: application/octet-stream\r\n\r\n')
+            const fileHead = `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; filename="${encodeURIComponent(fileName)}"\r\nContent-Type: application/octet-stream\r\n\r\n`
+            noteProgress(Buffer.byteLength(fileHead))
+            req.write(fileHead)
 
             stream = fs.createReadStream(filePath)
             stream.on('error', err => finish(new Error('读取文件失败：' + err.message)))
+            // 每个数据块推进都续期：慢速持续传输不判超时，真正卡死才超时。
+            stream.on('data', chunk => noteProgress(chunk.length))
             stream.pipe(req, {end: false})
             // req.end(data) 把尾部作为最后一块数据写入，严格排在所有 pipe 数据之后
             stream.on('end', () => {
                 if (settled) return
+                noteProgress(0)
                 try { req.end(`\r\n--${boundary}--\r\n`) }
                 catch (err) { finish(err) }
             })

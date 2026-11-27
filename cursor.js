@@ -20,8 +20,9 @@
  *
  * Windows 关键点：SetSystemCursor 会销毁传入的句柄，原光标必须先复制出独立句柄；
  * CopyImage 的 LR_COPYRETURNORG(4) 只返回系统共享句柄，替换后失效，必须传 0。
- * show() 额外调用 SystemParametersInfo(SPI_SETCURSORS) 从注册表方案整体重载，
- * 保证任何时刻本地一动鼠标，光标必定恢复，不依赖进程内备份句柄。
+ * show() 先逐个恢复备份句柄，再调用 SystemParametersInfo(SPI_SETCURSORS) 从注册表
+ * 方案整体重载兜底（只广播变更、不写注册表，避免受管环境写权限失败），
+ * 两条路任一条成功即视为恢复成功，不再因方案重载失败误报。
  */
 
 const logger = require('./logger')
@@ -33,11 +34,13 @@ let initError = null      // 初始化错误（库缺失等）
 let opError = null        // 最近一次 hide/show 的操作错误
 let autoTimer = null      // 动态显隐轮询定时器
 let injectSuppressUntil = 0 // 注入抑制窗口截止时刻（窗口内不信任系统空闲时间）
+let lastInjectAt = 0      // 最后一次远端注入时刻，用于识别被注入刷新的系统 idleMs
 
 const POLL_MS = 200       // 检测周期 200ms
 const ACTIVE_MS = 800     // 800ms 内有本地物理输入视为"正在活动"
 const IDLE_HIDE_MS = 3000 // 静止超过 3 秒自动隐藏
 const INJECT_WINDOW_MS = 600 // 注入停止后继续抑制的时长
+const INJECT_IDLE_TOLERANCE = 250 // 系统最后输入时刻晚于最后注入时刻超过此值才认定为本地物理输入
 
 /** 创建 Windows 后端：SetSystemCursor 全局隐藏 + GetLastInputInfo 判断本地活动 */
 function createWinBackend() {
@@ -59,9 +62,11 @@ function createWinBackend() {
     const GetLastInputInfo = user32.func('bool GetLastInputInfo(LASTINPUTINFO* plii)')
     const GetTickCount = kernel32.func('uint32 GetTickCount()')
 
-    // SPI_SETCURSORS=0x0057：从 HKCU\Control Panel\Cursors 方案整体重载系统光标
+    // SPI_SETCURSORS=0x0057：从 HKCU\Control Panel\Cursors 方案整体重载系统光标。
+    // 只广播 SPIF_SENDCHANGE，不传 SPIF_UPDATEINIFILE —— 后者会把当前方案写回
+    // 注册表，在受管策略、远程桌面会话、非管理员环境会返回 FALSE，造成
+    // "13 个备份句柄失效或方案重载失败" 的误报；重载本身只读注册表，无需写权限。
     const SPI_SETCURSORS = 0x0057
-    const SPIF_UPDATEINIFILE = 0x01
     const SPIF_SENDCHANGE = 0x02
 
     // 覆盖全部系统光标形态，避免输入框(IBeam)、等待(Wait)、边缘缩放等场景露出箭头
@@ -99,18 +104,62 @@ function createWinBackend() {
             return ok
         },
         show: () => {
-            let ok = true
+            // 幂等：没有待恢复备份且上次恢复无错误时直接返回，
+            // 避免每次断连都广播一次系统设置变更。恢复失败过则必须重试。
+            if (!saved.length && !winError) return true
+
+            // 备份句柄由 SetSystemCursor 销毁，只能使用一次；逐个恢复并统计结果。
+            // 任一备份失效就把它记下来，交给方案重载或默认光标重建兜底，
+            // 不再因为单个句柄失败就判整个恢复失败。
+            const failures = []
+            let restored = 0
             for (const {id, backup} of saved) {
-                if (!SetSystemCursor(backup, id)) ok = false
+                try {
+                    if (SetSystemCursor(backup, id)) restored++
+                    else failures.push(id)
+                } catch (e) {
+                    failures.push(id)
+                }
             }
-            const count = saved.length
+            const backupCount = saved.length
             saved = []
-            // 从注册表方案整体重载，兜底备份句柄失效或跨进程残留的透明状态。
-            const reloaded = SystemParametersInfoW(
-                SPI_SETCURSORS, 0, null, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+
+            // 方案重载：兜底备份句柄失效或跨进程残留的透明状态。
+            // 先只广播变更（不写注册表），受管环境仍失败则用 flags=0 裸重载。
+            let reloaded = false
+            try {
+                reloaded = !!SystemParametersInfoW(SPI_SETCURSORS, 0, null, SPIF_SENDCHANGE)
+            } catch (e) { /* 下面裸重载再试 */ }
+            if (!reloaded) {
+                try {
+                    reloaded = !!SystemParametersInfoW(SPI_SETCURSORS, 0, null, 0)
+                } catch (e) { /* 交由默认光标重建兜底 */ }
+            }
+
+            // 双重兜底：备份失效且方案重载也失败时，重新加载系统默认光标逐个写回，
+            // 防止部分光标仍是透明状态。
+            let rebuilt = 0
+            if (failures.length && !reloaded) {
+                for (const id of failures) {
+                    try {
+                        const origin = LoadCursorW(null, id)
+                        if (!origin) continue
+                        const fresh = CopyImage(origin, 2, 0, 0, 0)
+                        if (!fresh) continue
+                        if (SetSystemCursor(fresh, id)) rebuilt++
+                    } catch (e) { /* 尽力而为 */ }
+                }
+            }
+
+            // OR 判定：备份全恢复、方案重载成功、失败项被全部重建，任一路成功即已恢复。
+            // 旧逻辑把两条路做成 AND：13/13 备份恢复成功但 SPI 写注册表失败仍报恢复失败，
+            // 这正是用户看到的错误来源。
+            const ok = backupCount === 0 || restored === backupCount ||
+                reloaded || restored + rebuilt === backupCount
+            winError = ok ? null : (
+                `系统光标恢复失败：备份恢复 ${restored}/${backupCount}，` +
+                `方案重载失败，默认光标重建 ${rebuilt}/${failures.length}`
             )
-            if (!reloaded) ok = false
-            winError = ok ? null : `系统光标恢复失败：${count} 个备份句柄失效或方案重载失败`
             opError = winError
             return ok
         },
@@ -262,26 +311,39 @@ function ensureBackend() {
     return backend
 }
 
-/** 隐藏光标（幂等）；成功 true，失败 false */
-function hide() {
+/**
+ * 强制调用后端隐藏，忽略 hidden 幂等标志。
+ *
+ * macOS 在 CGEventPost(HID) 注入鼠标事件后会把光标自动显示出来，
+ * 而本模块的 hidden 仍是 true，普通 hide() 直接返回就不再调用
+ * CGDisplayHideCursor —— 表现为被控端指针一直可见。
+ * 被控期间每次注入都必须真正重隐一次，不能信任幂等标志。
+ */
+function forceHide() {
     const b = ensureBackend()
     if (!b) return false
-    if (hidden) return true
     opError = null
-    if (!b.hide()) return false
-    hidden = true
-    return true
+    const ok = b.hide()
+    hidden = ok
+    return ok
+}
+
+/** 隐藏光标（幂等）；成功 true，失败 false */
+function hide() {
+    if (hidden) return true
+    return forceHide()
 }
 
 /** 显示/恢复光标（幂等）；成功 true，失败 false */
 function show() {
     const b = ensureBackend()
     if (!b) return false
-    if (!hidden) return true
     opError = null
+    // 不能因 hidden=false 就跳过后端恢复：上次 show 失败时本模块已把 hidden 清掉，
+    // 若这里早退，断开被控时 stopAutoHide() 就再也不会重试，光标永久卡在透明态。
+    // 后端的幂等判断负责跳过无待恢复状态的重复调用。
     const ok = b.show()
-    // saved 句柄已在后端释放，无论部分恢复是否成功都必须清状态，
-    // 否则后续 hide() 会被 hidden=true 挡住，光标卡在异常态。
+    // 无论部分恢复是否成功都必须清状态，否则后续 hide() 会被 hidden=true 挡住。
     hidden = false
     return ok
 }
@@ -300,21 +362,32 @@ function show() {
  */
 function noteInjectedInput() {
     const b = ensureBackend()
-    if (!b || typeof b.idleMs !== 'function') return
-    injectSuppressUntil = Date.now() + INJECT_WINDOW_MS
-    // 被控模式下，只要有远端注入就立刻隐藏（hide 幂等，高频调用无额外开销）
-    if (autoTimer && !hidden) hide()
+    if (!b) return
+    const now = Date.now()
+    lastInjectAt = now
+    injectSuppressUntil = now + INJECT_WINDOW_MS
+    // 每次注入都强制重隐：macOS 的 CGEventPost 会自动显示光标，hidden 标志不可信。
+    // 不依赖 autoTimer —— 即使动态显隐启动失败，被控期间也必须看不到本机指针。
+    forceHide()
 }
 
 /** 取对动态显隐可见的空闲时长：注入活跃期返回静止态，避免注入刷新时间戳冒出光标 */
 function effectiveIdleMs(b) {
     if (!b || typeof b.idleMs !== 'function') return 0
+    const now = Date.now()
     // 注入窗口内系统时间戳已被注入刷新，直接返回静止态，保证保持隐藏
-    if (Date.now() < injectSuppressUntil) return IDLE_HIDE_MS
-    // 窗口外读真实空闲时间：注入前采样的 injectIdleFloor 已过期，不能再钳制，
-    // 否则本地物理移动后 idleMs 归零仍被旧基准抬高，光标无法显示、无法接管。
+    if (now < injectSuppressUntil) return IDLE_HIDE_MS
     let ms = 0
     try { ms = b.idleMs() } catch (e) { return 0 }
+    // 关键：mouse_event / CGEventPost(HID) / XTest 都会刷新系统"最后输入时间"。
+    // 注入停止后系统 idleMs 被重置为 0，600ms 抑制窗口一过，idleMs 恰好落在
+    // 600~800ms 区间被判为"本地活动"，光标自动冒出来；3 秒后静止又隐藏，
+    // 表现为显隐反复闪烁。判定方法：系统最后输入时刻 = now - ms。
+    // 若它并未晚于最后一次注入时刻（含容差），说明最后输入来自注入而非
+    // 本地物理操作，继续视为静止；只有本地真实动过鼠标才恢复真实 idleMs。
+    if (lastInjectAt > 0 && now - ms <= lastInjectAt + INJECT_IDLE_TOLERANCE) {
+        return IDLE_HIDE_MS
+    }
     return ms
 }
 
@@ -326,16 +399,17 @@ function startAutoHide() {
     if (autoTimer) return true
     const b = ensureBackend()
     if (!b) return false
-    // 进入被控时若本地鼠标正在活动则先不隐藏，等静止后自然隐藏，避免闪烁
+    // 进入被控时若本地正在操作则先不隐藏，避免本机光标突然消失；
+    // 控制端一旦开始注入，noteInjectedInput 会立刻 forceHide 接管。
     const idle = typeof b.idleMs === 'function' ? effectiveIdleMs(b) : IDLE_HIDE_MS
-    if (idle >= ACTIVE_MS) hide()
+    if (idle >= ACTIVE_MS) forceHide()
     autoTimer = setInterval(() => {
         try {
             const ms = effectiveIdleMs(b)
             if (ms < ACTIVE_MS) {
                 if (hidden) show()           // 本地一动鼠标 → 立即显示
             } else if (ms >= IDLE_HIDE_MS) {
-                if (!hidden) hide()          // 本地静止超时 → 自动隐藏
+                forceHide()                  // 静止超时 → 强制重隐（系统可能已自动显示）
             }
         } catch (e) {
             /* 单次检测失败不能中断定时器，下一轮继续 */
@@ -369,6 +443,6 @@ function getError() {
 }
 
 module.exports = {
-    hide, show, isHidden, getError,
+    hide, forceHide, show, isHidden, getError,
     startAutoHide, stopAutoHide, isAutoHiding, noteInjectedInput
 }
