@@ -14,6 +14,18 @@ const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
 const LOSSY_TYPES = new Set(['move', 'wheel'])
 
+// ========== 视频低延迟与自适应码率 ==========
+// 控制消息走 SCTP 小包，视频走 RTP 大帧：键鼠跟手但画面滞后数秒，
+// 几乎都是编码产出速率高于实际带宽/解码能力，帧堆在发送队列所致。
+// 桌面内容（文字/线条）压缩率高，4K 屏 20Mbps 已足够清晰；原先 30Mbps
+// 上限会让编码器按远超局域网实际吞吐的速率产出，队列持续积压。
+const VIDEO_BITRATE_MAX = 20000000
+const VIDEO_BITRATE_MIN = 1500000
+const VIDEO_ADAPT_INTERVAL = 2000
+// 画面静止时编码输出本就很少，不能据此判定带宽不足
+const VIDEO_IDLE_KBPS = 500
+let bitrateTimer = null
+
 // ========== 连接保活与掉线检测 ==========
 // 数据通道每 1 秒互发心跳；连续 3 秒收不到即判定对方掉线，
 // 替代单纯依赖 ICE 状态变化（异常退出时往往要十几秒甚至更久才感知）。
@@ -286,6 +298,17 @@ async function startRtc(node, videoDom) {
     const remoteStream = new MediaStream()
     pc.ontrack = (e) => {
         AppLog.success('RTC', '收到远端轨道：' + e.track.kind)
+        if (e.track.kind === 'video') {
+            // 实时远程控制：抖动时宁可丢帧也不要缓冲积压。Chromium 默认 jitter
+            // buffer 会缓冲并在抖动时持续放大，与控制小包分属两条链路，
+            // 表现就是"键鼠操作跟手，画面却滞后几秒"。playoutDelayHint=0
+            // 让接收端渲染最新到达的帧，过期帧直接丢弃。
+            try {
+                if ('playoutDelayHint' in e.track) e.track.playoutDelayHint = 0
+            } catch (err) {
+                AppLog.warn('RTC', '设置低延迟播放失败：' + err.message)
+            }
+        }
         remoteStream.addTrack(e.track)
         videoDom.srcObject = remoteStream
         videoDom.play().catch(err => AppLog.error('RTC', '播放异常：' + err.message))
@@ -323,14 +346,14 @@ async function handleRemoteAnswer(screen, {sdp, candidates}) {
 // ========== 应答方（被控端，被对方观看） ==========
 
 /**
- * 屏幕共享编码质量：默认 WebRTC 按"运动视频"编码且带宽估计保守，
- * 会自适应降分辨率 + 压低码率，屏幕上文字被压糊。这里强制：
- * - contentHint='detail'：编码器优先保细节（文字/线条），而非帧率
- * - maxBitrate 30Mbps：4K 屏幕内容（文字/线条）在局域网需要远高于视频的码率，
- *   10Mbps 上限会把细节压糊；上限只是天花板，带宽不足时带宽估计仍会自动下调
- * - minBitrate 0：不强制 2Mbps 下限，弱网时低下限会避免"码率下不去→拥塞→更糊"的恶性循环
- * - degradationPreference='maintain-resolution'：弱网降帧不降分辨率
- * - scaleResolutionDownBy=1：禁止二次降采样，保住源分辨率
+ * 屏幕共享编码质量：在清晰与低延迟之间取平衡。
+ * - contentHint='detail'：编码器优先保细节（文字/线条），不被当运动视频压糊
+ * - maxBitrate 20Mbps：上限而非固定值。30Mbps 会让编码器按远超局域网实际吞吐的
+ *   速率产出，帧堆积在发送队列 → 画面滞后数秒；20Mbps 对 4K 桌面内容仍足够清晰
+ * - minBitrate 0：不强制下限，弱网时码率能随带宽下调，避免拥塞恶化
+ * - degradationPreference='balanced'：弱网同时降分辨率与帧率。原先的
+ *   maintain-resolution 死守分辨率，每帧体积大、编码慢，正是延迟累积的主因
+ * - scaleResolutionDownBy=1：初始不二次降采样，弱网时由 balanced 策略动态下调
  * 失败只记日志，绝不影响建连。
  * @param {MediaStreamTrack} track
  * @param {RTCRtpSender} sender
@@ -346,22 +369,125 @@ function applyVideoQuality(track, sender) {
             typeof sender.setParameters !== 'function') return
         const params = sender.getParameters()
         if (!params.encodings || !params.encodings.length) params.encodings = [{}]
-        params.degradationPreference = 'maintain-resolution'
+        params.degradationPreference = 'balanced'
         for (const enc of params.encodings) {
-            enc.maxBitrate = 30000000
-            // 不设 minBitrate：Chrome 默认 0，强制下限只会让弱网拥塞时码率下不去。
-            // 若 getParameters 返回了旧的 2Mbps 下限，显式清零，避免沿用糊画面的配置。
+            enc.maxBitrate = VIDEO_BITRATE_MAX
             enc.minBitrate = 0
             enc.scaleResolutionDownBy = 1
             enc.maxFramerate = 30
         }
         sender.setParameters(params).then(() => {
-            AppLog.success('RTC', '屏幕编码已优化：30Mbps 上限 / 保分辨率 / 30fps')
+            AppLog.success('RTC', '屏幕编码已优化：20Mbps 上限 / 均衡降级 / 30fps')
         }).catch(err => {
             AppLog.warn('RTC', '视频编码参数未生效：' + err.message)
         })
     } catch (e) {
         AppLog.warn('RTC', '设置视频编码参数失败：' + e.message)
+    }
+}
+
+/** 把新码率上限写入 sender 编码参数，失败只记日志不影响画面 */
+function setSenderMaxBitrate(sender, bps) {
+    if (!sender || typeof sender.getParameters !== 'function' ||
+        typeof sender.setParameters !== 'function') return
+    try {
+        const params = sender.getParameters()
+        if (!params.encodings || !params.encodings.length) params.encodings = [{}]
+        for (const enc of params.encodings) enc.maxBitrate = bps
+        sender.setParameters(params).catch(err => {
+            AppLog.warn('RTC', '自适应码率下发失败：' + err.message)
+        })
+    } catch (e) {
+        AppLog.warn('RTC', '自适应码率调整失败：' + e.message)
+    }
+}
+
+/**
+ * 基于实测发送速率与 RTT 动态收敛码率，消除发送队列积压造成的画面延迟。
+ *
+ * WebRTC 自带带宽估计只控制 pacer 发包节奏，不会主动下调应用设置的 maxBitrate：
+ * 目标码率远超可用带宽时，编码帧持续堆在发送队列，端到端延迟不断增大，
+ * 而控制消息走独立的 SCTP 通道依然跟手 —— 这正是"操作不卡、画面滞后很久"的成因。
+ * 每 2 秒读取 getStats 累计发送字节估算实际吞吐，连续偏低则下调上限，
+ * 带宽富余且 RTT 低时再逐步升回，兼顾流畅与清晰。
+ *
+ * @param {RTCRtpSender} sender 视频发送器
+ * @param {RTCPeerConnection} peer 用于读取 getStats
+ */
+function startBitrateAdaptation(sender, peer) {
+    stopBitrateAdaptation()
+    if (!sender || !peer || typeof peer.getStats !== 'function') return
+    let lastBytes = 0
+    let lastAt = 0
+    let lowRounds = 0
+    let highRounds = 0
+    let currentMax = VIDEO_BITRATE_MAX
+    let busy = false
+
+    bitrateTimer = setInterval(async () => {
+        if (busy) return
+        busy = true
+        try {
+            const stats = await peer.getStats()
+            let bytesSent = 0
+            let rtt = 0
+            if (stats && typeof stats.forEach === 'function') {
+                stats.forEach(r => {
+                    if (r.type === 'outbound-rtp' &&
+                        (r.kind === 'video' || r.mediaType === 'video') && !r.isRemote) {
+                        bytesSent = r.bytesSent || 0
+                    }
+                    if (r.type === 'candidate-pair' &&
+                        (r.selected || r.nominated) && r.state === 'succeeded') {
+                        rtt = r.currentRoundTripTime || 0
+                    }
+                })
+            }
+            const now = Date.now()
+            if (lastAt && bytesSent >= lastBytes) {
+                const seconds = (now - lastAt) / 1000
+                const kbps = seconds > 0 ? (bytesSent - lastBytes) * 8 / seconds / 1000 : 0
+                // 画面静止时编码输出本来就少，不能据此误判带宽不足
+                if (kbps >= VIDEO_IDLE_KBPS) {
+                    const targetKbps = currentMax / 1000
+                    if (kbps < targetKbps * 0.7 || rtt > 0.2) {
+                        lowRounds++
+                        highRounds = 0
+                    } else if (kbps > targetKbps * 0.95 && rtt < 0.1) {
+                        highRounds++
+                        lowRounds = 0
+                    } else {
+                        lowRounds = 0
+                        highRounds = 0
+                    }
+                    if (lowRounds >= 2) {
+                        currentMax = Math.max(VIDEO_BITRATE_MIN, Math.round(currentMax * 0.7))
+                        setSenderMaxBitrate(sender, currentMax)
+                        lowRounds = 0
+                        AppLog.warn('RTC', `画面延迟自适应：码率降至 ${(currentMax / 1000000).toFixed(1)}Mbps`)
+                    } else if (highRounds >= 4) {
+                        currentMax = Math.min(VIDEO_BITRATE_MAX, Math.round(currentMax * 1.2))
+                        setSenderMaxBitrate(sender, currentMax)
+                        highRounds = 0
+                        AppLog.info('RTC', `带宽恢复：码率升至 ${(currentMax / 1000000).toFixed(1)}Mbps`)
+                    }
+                }
+            }
+            lastBytes = bytesSent
+            lastAt = now
+        } catch (e) {
+            // getStats 偶发失败不影响画面，下一轮重试
+        } finally {
+            busy = false
+        }
+    }, VIDEO_ADAPT_INTERVAL)
+}
+
+/** 停止码率自适应定时器（断开连接时必须调用，避免定时器泄漏） */
+function stopBitrateAdaptation() {
+    if (bitrateTimer) {
+        clearInterval(bitrateTimer)
+        bitrateTimer = null
     }
 }
 
@@ -424,7 +550,10 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
         })
         for (const track of localStream.getTracks()) {
             const sender = pc_.addTrack(track, localStream)
-            if (track.kind === 'video') applyVideoQuality(track, sender)
+            if (track.kind === 'video') {
+                applyVideoQuality(track, sender)
+                startBitrateAdaptation(sender, pc_)
+            }
         }
     } catch (err) {
         AppLog.error('RTC', '屏幕采集失败：' + err.message)
@@ -449,14 +578,25 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
 /** 发起方关闭连接 */
 function rtcPcClose() {
     heartbeatNotifyPeer()
-    peerClose(pc, 'watch').then(() => window.ea.unmaximize())
+    const closingSession = sessionSeq
+    peerClose(pc, 'watch').then(() => {
+        if (closingSession !== sessionSeq) return
+        window.ea.unmaximize()
+    })
 }
 
 /** 应答方关闭连接 */
 async function rtcPc_Close() {
     heartbeatNotifyPeer()
-    // finally 而非 then：确保无论关闭过程是否异常，窗口与光标都能回到正常态
-    peerClose(pc_, 'controlled').finally(() => window.ea.restore())
+    const closingSession = sessionSeq
+    // finally 而非 then：确保无论关闭过程是否异常，窗口与光标都能回到正常态。
+    // 代次校验：peerClose 是异步的，若期间新会话已经建立并预热了注入器，
+    // 迟到的 restore 会调用 input.destroy() 把新 player 清掉 —— 第二次控制
+    // 就出现"收到鼠标事件但注入器未就绪"。只在仍是同一会话时才恢复。
+    peerClose(pc_, 'controlled').finally(() => {
+        if (closingSession !== sessionSeq) return
+        window.ea.restore()
+    })
 }
 
 /**
@@ -467,6 +607,8 @@ async function rtcPc_Close() {
  */
 async function peerClose(peer, side) {
     if (!peer) return
+    // 停止码率自适应：连接关闭后 getStats 会持续报错，且定时器必须回收
+    stopBitrateAdaptation()
 
     try {
         // 先解绑事件回调：peer.close() 触发的 closed 终态是异步投递的，

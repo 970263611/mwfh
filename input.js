@@ -485,14 +485,20 @@ function start() {
 let lastNoPlayerLog = 0
 function playInput(evt) {
     if (!player) {
-        // 旧代码静默丢弃：第二次控制时若注入器未就绪，追踪面板一片空白，
-        // 只能靠猜。限流写日志，既可见又不刷屏。
-        const now = Date.now()
-        if (now - lastNoPlayerLog >= 5000) {
-            lastNoPlayerLog = now
-            logger.warn('INPUT', '收到键鼠事件但注入器未就绪，事件被丢弃')
+        // 第二次控制时注入器可能被上一轮 stopInput/restore 的异步收尾清掉，
+        // 而 prepareInput 的预热要么没到、要么更早到达被后者覆盖。
+        // 收到真实键鼠事件即证明当前处于被控注入期，立即重建注入器，
+        // 不再把事件静默丢弃 —— 这正是"第一次能用、第二次完全失效"的根因。
+        start()
+        if (!player) {
+            // 重建失败（FFI 初始化异常）时限流上报，避免每个事件刷屏
+            const now = Date.now()
+            if (now - lastNoPlayerLog >= 5000) {
+                lastNoPlayerLog = now
+                logger.warn('INPUT', '收到键鼠事件但注入器未就绪，事件被丢弃')
+            }
+            return
         }
-        return
     }
     player.play(evt)
 }

@@ -965,6 +965,52 @@ async function runSuite() {
         }
     }
 
+    // ========== F10. 注入器未就绪懒启动（第二次控制失效） ==========
+    console.log('\n[F10] 注入器未就绪懒启动（第二次控制）')
+    {
+        // 第二次控制时上一轮 stopInput 的异步收尾把 player 清掉，
+        // 收到真实鼠标事件必须自动重建，不能再静默丢弃。
+        // 用 logger 记录 success/error 次数验证重建真实发生。
+        const logRecords = []
+        const fakeLogger = {
+            success: (scope, msg) => logRecords.push(['success', scope, msg]),
+            info: () => {}, warn: () => {}, error: (scope, msg) => logRecords.push(['error', scope, msg]),
+            debug: () => {}
+        }
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'linux', configurable: true})
+        let inp = null
+        try {
+            withMocks({
+                'electron': {screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}, scaleFactor: 1})}},
+                koffi: {load: () => ({func: () => () => 1}), struct: () => {}},
+                './logger': fakeLogger
+            }, () => {
+                delete require.cache[require.resolve('./input')]
+                inp = require('./input')
+                // 未就绪时收到事件：懒启动应真实构造并写成功日志
+                inp.playInput({t: 'down', b: 0, qx: 32768, qy: 21845, s: 1})
+                const readyLogs = logRecords.filter(r => r[0] === 'success' && /键鼠注入已就绪/.test(r[2]))
+                ok(readyLogs.length === 1,
+                    '未就绪时收到事件自动重建注入器（第二次控制不再失效）',
+                    JSON.stringify(logRecords.map(r => r[2])))
+                // 再次收到事件不应重复重建
+                inp.playInput({t: 'up', b: 0, s: 2})
+                ok(readyLogs.length === 1, '注入器就绪后复用，不重复构造')
+
+                // 销毁后下一轮事件再次懒启动
+                inp.destroy()
+                inp.playInput({t: 'move', qx: 100, qy: 100, s: 3})
+                ok(logRecords.filter(r => r[0] === 'success' && /键鼠注入已就绪/.test(r[2])).length === 2,
+                    '销毁后新一轮事件仍能懒启动（多次断开重连可用）')
+            })
+        } finally {
+            if (inp) inp.destroy()
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+            delete require.cache[require.resolve('./input')]
+        }
+    }
+
     // B. 被控端量化→像素映射（input.js 真实模块）
     console.log('\n[G] 被控端坐标映射（input.js）')
     const positions = []
@@ -1401,14 +1447,14 @@ async function runSuite() {
             }
             r.sandbox.applyVideoQuality(track, sender)
             ok(track.contentHint === 'detail', '视频轨道 contentHint=detail 优先保文字细节')
-            ok(applied.length === 1 && applied[0].degradationPreference === 'maintain-resolution',
-                '弱网降帧不降分辨率')
+            ok(applied.length === 1 && applied[0].degradationPreference === 'balanced',
+                '弱网均衡降级（同时降分辨率与帧率），避免大帧在发送队列积压')
             const enc = applied[0].encodings[0]
-            ok(enc.maxBitrate === 30000000,
-                '码率上限提升到 30Mbps，局域网 4K 屏幕文字细节不再被 10Mbps 压糊',
+            ok(enc.maxBitrate === 20000000,
+                '码率上限降到 20Mbps，产出速率不再远超实际带宽造成画面延迟',
                 `maxBitrate=${enc.maxBitrate}`)
             ok(enc.minBitrate === 0, '取消 2Mbps 强制下限，弱网时码率能随带宽下调避免拥塞更糊')
-            ok(enc.scaleResolutionDownBy === 1, '禁止二次降采样，保住源分辨率')
+            ok(enc.scaleResolutionDownBy === 1, '初始不二次降采样，弱网由 balanced 策略动态下调')
             ok(enc.maxFramerate === 30, '编码帧率与采集一致 30fps')
         }
         {
@@ -1420,8 +1466,8 @@ async function runSuite() {
                 setParameters: (p) => { applied.push(p); return Promise.resolve() }
             })
             ok(applied.length === 1 && applied[0].encodings.length === 1 &&
-                applied[0].encodings[0].maxBitrate === 30000000,
-                '无 encodings 时自动补齐仍正确设置 30Mbps 码率')
+                applied[0].encodings[0].maxBitrate === 20000000,
+                '无 encodings 时自动补齐仍正确设置 20Mbps 码率')
         }
         {
             const r = makeRtc()
@@ -1501,10 +1547,93 @@ async function runSuite() {
                 capturedConstraints.video.frameRate.ideal === 30,
                 '完整链路：采集请求原生 4K + 30fps 约束生效')
             ok(videoTrack.contentHint === 'detail', '完整链路：采集轨道设 contentHint=detail')
-            ok(appliedParams && appliedParams.encodings[0].maxBitrate === 30000000 &&
+            ok(appliedParams && appliedParams.encodings[0].maxBitrate === 20000000 &&
                 appliedParams.encodings[0].minBitrate === 0 &&
-                appliedParams.degradationPreference === 'maintain-resolution',
-                '完整链路：30Mbps 上限 / 0 下限 / 保分辨率参数真正下发到 sender')
+                appliedParams.degradationPreference === 'balanced',
+                '完整链路：20Mbps 上限 / 0 下限 / 均衡降级参数真正下发到 sender')
+        }
+
+        // 低延迟播放与自适应码率
+        {
+            // 接收端：远端视频轨道 playoutDelayHint=0，避免 jitter buffer 积压
+            const r = makeRtc()
+            let peer = null
+            r.sandbox.MediaStream = function () { this.addTrack = () => {} }
+            r.sandbox.window.ea.viewOtherNode = () => {}
+            r.sandbox.RTCPeerConnection = function () {
+                peer = {
+                    createDataChannel: () => ({readyState: 'connecting', send(){}}),
+                    addTransceiver: () => {},
+                    createOffer: async () => ({type: 'offer', sdp: 'x'}),
+                    setLocalDescription: async () => {
+                        process.nextTick(() => {
+                            if (peer.onicecandidate) peer.onicecandidate({candidate: null})
+                        })
+                    },
+                    localDescription: {type: 'offer', sdp: 'x'},
+                    getSenders: () => [], getReceivers: () => [], close(){}
+                }
+                return peer
+            }
+            const videoDom = {srcObject: null, play: () => Promise.resolve()}
+            const remoteTrack = {kind: 'video', playoutDelayHint: 5}
+            await r.sandbox.startRtc({name: 'n', addr: 'a:1', secret: 's'}, videoDom)
+            peer.ontrack({track: remoteTrack})
+            peer.ontrack({track: {kind: 'audio'}})
+            ok(remoteTrack.playoutDelayHint === 0,
+                '远端视频轨道 playoutDelayHint=0，抖动时丢帧不积压')
+            ok(videoDom.srcObject !== null, '低延迟设置后远端轨道仍正常播放')
+            ok(/playoutDelayHint = 0/.test(rtcCode), '接收端低延迟播放代码就位')
+        }
+        {
+            // 自适应码率：实测吞吐偏低时降码率；静止画面不误判；定时器可回收
+            const r = makeRtc()
+            const applied = []
+            const sender = {
+                getParameters: () => ({encodings: [{maxBitrate: 20000000}]}),
+                setParameters: (p) => {
+                    applied.push(p.encodings[0].maxBitrate)
+                    return Promise.resolve()
+                }
+            }
+            let nowMs = 1000
+            let bytesSent = 0
+            r.sandbox.Date = {now: () => nowMs}
+            const peer = {
+                getStats: async () => {
+                    const m = new Map()
+                    m.set('out', {type: 'outbound-rtp', kind: 'video', bytesSent})
+                    m.set('pair', {type: 'candidate-pair', selected: true,
+                        state: 'succeeded', currentRoundTripTime: 0})
+                    return m
+                }
+            }
+            r.sandbox.startBitrateAdaptation(sender, peer)
+            ok(r.timers.size === 1, '自适应码率只创建一个定时器')
+            const fn = r.timers.get([...r.timers.keys()][0]).fn
+            const runRound = async (bytes, ms = 2000) => {
+                bytesSent += bytes
+                nowMs += ms
+                await fn()
+                await new Promise(resolve => setImmediate(resolve))
+            }
+            // 静止画面输出极少，不能据此误判带宽不足
+            await runRound(1000)
+            await runRound(1000)
+            await runRound(1000)
+            ok(applied.length === 0, '画面静止时码率不被误降')
+            // 实测 5Mbps 远低于 20Mbps 目标：连续两轮后下调至 14Mbps
+            await runRound(1250000)
+            await runRound(1250000)
+            await runRound(1250000)
+            ok(applied.length === 1 && applied[0] === 14000000,
+                '吞吐持续偏低时自动降码率，消除发送队列积压',
+                `applied=${JSON.stringify(applied)}`)
+            ok(r.logs.some(l => l[0] === 'warn' && l[2].includes('码率降至')),
+                '降码率只写追踪日志，不打印 console')
+            r.sandbox.stopBitrateAdaptation()
+            ok(r.timers.size === 0, '停止自适应后定时器被回收')
+            ok(/stopBitrateAdaptation\(\)/.test(rtcCode), '断开连接时停止码率自适应')
         }
 
         // 配置
@@ -1810,8 +1939,10 @@ async function runSuite() {
             ok(/rtcCallback\(async[\s\S]{0,400}?try \{[\s\S]{0,400}?disconnectWatch\(\)/.test(html),
                 '收到 answer 的异步回调有异常兜底并清理主控状态')
             const inputCode = fs.readFileSync(path.join(__dirname, 'input.js'), 'utf8')
-            ok(/function playInput[\s\S]{0,300}?logger\.warn\('INPUT', '收到键鼠事件但注入器未就绪/.test(inputCode),
-                '注入器未就绪时写限流日志，不再静默丢弃事件')
+            ok(/function playInput[\s\S]{0,200}?if \(!player\)[\s\S]{0,200}?start\(\)/.test(inputCode),
+                '注入器未就绪时自动重建，第二次控制不再静默丢弃事件')
+            ok(/if \(!player\) \{[\s\S]{0,400}?logger\.warn\('INPUT', '收到键鼠事件但注入器未就绪/.test(inputCode),
+                '重建失败时限流上报初始化异常，不再静默')
         }
     }
 
@@ -1867,8 +1998,8 @@ async function runSuite() {
             ok(/ipcMain\.on\('stopInput'[\s\S]*?cursor\.stopAutoHide\(\)/.test(sysCode),
                 'stopInput 断开兜底停止动态显隐')
             const rtcCloseCode = fs.readFileSync(path.join(__dirname, 'webrtc.js'), 'utf8')
-            ok(/peerClose\(pc_,\s*'controlled'\)\.finally\(\(\) => window\.ea\.restore\(\)\)/.test(rtcCloseCode),
-                '被控关闭用 finally 确保恢复窗口与光标')
+            ok(/peerClose\(pc_,\s*'controlled'\)\.finally\(\(\) => \{[\s\S]{0,200}?closingSession !== sessionSeq[\s\S]{0,100}?window\.ea\.restore\(\)/.test(rtcCloseCode),
+                '被控关闭用 finally 恢复窗口，且会话已切换时不误清新注入器')
             ok(['get-nodes', 'get-traces', 'get-node-name', 'get-my-secret', 'get-public-ipv6', 'copy-text'].every(k => invokeHandlers[k]), '关键双向 IPC 全部注册（含系统剪贴板）')
             const psCmd = '$env:PATH -split \';\' | Select-Object -First 3\r\nGet-ChildItem "C:\\Program Files"'
             ok(await invokeHandlers['copy-text'](null, psCmd) === true, 'copy-text 写入成功')
