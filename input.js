@@ -482,8 +482,19 @@ function start() {
 }
 
 /** 播放输入事件 */
+let lastNoPlayerLog = 0
 function playInput(evt) {
-    if (player) player.play(evt)
+    if (!player) {
+        // 旧代码静默丢弃：第二次控制时若注入器未就绪，追踪面板一片空白，
+        // 只能靠猜。限流写日志，既可见又不刷屏。
+        const now = Date.now()
+        if (now - lastNoPlayerLog >= 5000) {
+            lastNoPlayerLog = now
+            logger.warn('INPUT', '收到键鼠事件但注入器未就绪，事件被丢弃')
+        }
+        return
+    }
+    player.play(evt)
 }
 
 /** 停止注入器 */

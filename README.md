@@ -92,6 +92,8 @@ macOS 的按钮/滚轮事件坐标取**当前光标真实位置**（`CGEventCrea
 
 建连侧：ICE 静默 200ms / 最长 1200ms 结束收集；不配置公网 STUN（节点走局域网 HTTP 发现、公网走 IPv6 直连，两者靠 host 候选即可），避免 Docker/VMware 的 bridge100 虚拟网卡在私网/ULA 地址上 STUN binding 超时刷屏；候选池为 0 不预建。收集时过滤 loopback、link-local、ULA IPv6（`fda2:` 等）候选，只把物理网卡与公网地址发给对端，杜绝 ICE 选中虚拟网卡链路导致「视频通但控制失效、鼠标不隐藏」；过滤数量写进追踪日志。被控端收到请求即预热注入器并显示提示，不等系统选屏弹窗；心跳检测周期 200ms、超时 2000ms。
 
+重连侧：每次新建 PeerConnection 递增会话代次，关闭时先解绑 `oniceconnectionstatechange` 等全部事件回调再关连接。`peer.close()` 触发的 `closed` 终态是异步投递的，若留着旧监听，事件会在新会话建连后才到达并无条件调用 `disconnectWatch/disconnectControlled`——表现就是「第一次控制能用，断开后再控制就失效」。代次校验与事件解绑双重拦截；关闭后清空 `pc/dc/dcMove`（或 `pc_/dc_/dcMove_`）引用，心跳与 `bye` 不再碰旧通道。注入器未就绪时事件不再静默丢弃，写限流日志到追踪面板。
+
 ## 打包
 
 ```bash
@@ -118,13 +120,13 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS \
 单一测试入口 `test.js`，纯 Node 运行，无需 GUI、无需额外参数：
 
 ```bash
-node test.js                    # 全部自动化断言（344 项）
+node test.js                    # 全部自动化断言（353 项）
 node test.js cursor check       # 诊断光标后端是否可用
 node test.js cursor watch 15    # 隐藏光标 15 秒供肉眼验证，到时自动恢复
 node test.js cursor status      # 查询光标当前状态
 ```
 
-自动化断言按模块分组，共 344 项：
+自动化断言按模块分组，共 353 项：
 
 - **A 参数解析**：`--key=value` / `--key value` / 无值开关 / 畸形参数
 - **B 工具函数**：地址补协议头、`getMac()`
@@ -143,7 +145,7 @@ node test.js cursor status      # 查询光标当前状态
 - **G 被控端映射**：16bit 量化到像素、越界 clamp、无插值队列、单调序号去重防位置回退、鼠标按键/滚轮/键盘映射、未知键码忽略、三端共用滚轮方向换算（向下滚→负向、限幅、抖动过滤、非法值兜底）；Windows DPI 缩放按物理像素映射（后端 `GetSystemMetrics` 优先，无该接口时按 `scaleFactor` 回退）、macOS Retina 用逻辑点不乘 `scaleFactor`；跨通道乱序回归——高序号移动先到时可靠通道点击/键盘仍被播放，同时过期移动仍被丢弃
 - **H 主控端归一化**：无黑边 / 上下黑边 / 左右黑边 / 边界 clamp、尾随节流只发末次坐标、滚轮/移动/键盘采集、修饰键掩码、重复键忽略、失焦 `releaseAll`、元数据重算；`mouseup` 挂在 window 上，视频外释放也能抬起，up 不带坐标避免跳到边缘，下一次按下前补发丢失的 up 防止按钮卡死
 - **I 端到端闭环**：主控归一化输出直接喂给被控映射，六个场景像素精确命中
-- **J WebRTC**：RTC 配置（无公网 STUN / 候选池 0）、心跳消息消费、握手宽限、`bye` 即时断开、防重入、ICE 收集与 200ms 静默 / 1200ms 兜底、虚拟网卡候选过滤（ULA/link-local/loopback 排除、物理网卡与公网候选保留、实时过滤不重置计时器、过滤数量写日志）、注入器预热早于选屏、双通道分流（点击/按键走可靠控制通道、移动/滚轮走不可靠通道、未就绪退回）、30fps 帧率限制、屏幕共享编码质量（`contentHint=detail`、30Mbps 上限 / 0 下限、`maintain-resolution` 保分辨率、禁二次降采样、接口缺失/参数被拒安全降级、下发成功写追踪日志）、完整 `handleRemoteOffer` 链路采集约束与参数下发、数据通道 open 状态、断开时显式关闭模块持有的全部四条通道（不依赖标准不存在的 `peer.dataChannels`）、选屏失败统一清理被控状态、建连异常被捕获并清理、被控断开幂等保护
+- **J WebRTC**：RTC 配置（无公网 STUN / 候选池 0）、心跳消息消费、握手宽限、`bye` 即时断开、防重入、ICE 收集与 200ms 静默 / 1200ms 兜底、虚拟网卡候选过滤（ULA/link-local/loopback 排除、物理网卡与公网候选保留、实时过滤不重置计时器、过滤数量写日志）、注入器预热早于选屏、双通道分流（点击/按键走可靠控制通道、移动/滚轮走不可靠通道、未就绪退回）、30fps 帧率限制、屏幕共享编码质量（`contentHint=detail`、30Mbps 上限 / 0 下限、`maintain-resolution` 保分辨率、禁二次降采样、接口缺失/参数被拒安全降级、下发成功写追踪日志）、完整 `handleRemoteOffer` 链路采集约束与参数下发、数据通道 open 状态、断开时显式关闭模块持有的全部四条通道（不依赖标准不存在的 `peer.dataChannels`）、选屏失败统一清理被控状态、建连异常被捕获并清理、被控断开幂等保护、会话代次校验（旧 peer 延迟 `closed` 事件不误杀第二次会话）、关闭前解绑全部 peer 事件回调并清空模块引用（心跳/bye 不再碰旧通道）、offer/answer 异步回调异常兜底、注入器未就绪时限流日志
 - **O 完整消息流**：采集对象 → DataChannel JSON 序列化 → 心跳过滤 → IPC 解析 → 注入落点全链路一致；跨序列化序号去重；断开时释放所有按住的键鼠
 - **K IPC 装配**：关键处理器注册（含 `prepareInput/stopInput/monitorInput`）、`monitorInput` 注入前先记空闲基准、`copy-text` 走主进程系统剪贴板原样写入 PowerShell 指令且写入异常如实返回 false、`minimize` 启动动态显隐、`restore`/`stopInput` 兜底停止并恢复光标、被控关闭用 `finally` 保证恢复窗口与光标、节点增删改、追踪日志增删、配置读写
 - **L 窗口控制**：`minimize/restore/maximize/unmaximize/showWindow/toggleWindow`、无窗口安全返回

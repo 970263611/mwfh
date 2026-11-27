@@ -1754,6 +1754,65 @@ async function runSuite() {
             ok(/startRtc\([\s\S]{0,300}?\)\.catch\(/.test(view),
                 '发起连接异常被捕获并清理，不再静默失败导致无法断开')
         }
+
+        // 第二次控制失效：旧 peer 的 closed 终态是异步投递的，若在新会话建连后才到达，
+        // 旧回调会无条件调 disconnectWatch/disconnectControlled 把新会话关掉。
+        {
+            const r = makeRtc()
+            let oldFired = 0
+            let newFired = 0
+            const oldPeer = {iceConnectionState: 'closed', connectionState: 'closed'}
+            r.sandbox.watchPeerState(oldPeer, () => oldFired++)
+            vm.runInContext('sessionSeq++', r.sandbox)
+            const newPeer = {iceConnectionState: 'closed', connectionState: 'closed'}
+            r.sandbox.watchPeerState(newPeer, () => newFired++)
+            oldPeer.oniceconnectionstatechange()
+            ok(oldFired === 0, '旧会话延迟 closed 事件不触发断开（第二次控制不被误杀）')
+            newPeer.oniceconnectionstatechange()
+            ok(newFired === 1, '当前会话终态事件仍能正常触发断开')
+        }
+        {
+            const r = makeRtc()
+            const closedLabels = []
+            const mk = (label) => ({
+                label,
+                readyState: 'open',
+                close() { this.readyState = 'closed'; closedLabels.push(label) },
+                send: () => {}
+            })
+            const ctrl = mk('mwfh-ctrl')
+            const move = mk('mwfh-move')
+            r.setDc(ctrl)
+            r.setDcMove(move)
+            const peer = {
+                onicecandidate: () => {}, ondatachannel: () => {}, ontrack: () => {},
+                oniceconnectionstatechange: () => {}, onconnectionstatechange: () => {},
+                onicegatheringstatechange: () => {}, onnegotiationneeded: () => {},
+                getSenders: () => [], getReceivers: () => [], close: () => {}
+            }
+            r.sandbox.__oldPeer = peer
+            vm.runInContext('pc = __oldPeer', r.sandbox)
+            await r.sandbox.peerClose(peer, 'watch')
+            ok(peer.oniceconnectionstatechange === null && peer.ondatachannel === null &&
+                peer.ontrack === null && peer.onicecandidate === null,
+                '关闭前解绑 peer 全部事件回调，杜绝延迟事件污染新会话')
+            ok(closedLabels.length === 2, '关闭时主控两条通道被显式关闭')
+            ok(vm.runInContext('pc === null && dc === null && dcMove === null', r.sandbox) === true,
+                '关闭后主控引用清空，心跳与 bye 不再碰旧通道')
+        }
+        ok(/sessionSeq\+\+[\s\S]{0,120}?pc = new RTCPeerConnection/.test(rtcCode) &&
+            /sessionSeq\+\+[\s\S]{0,120}?pc_ = new RTCPeerConnection/.test(rtcCode),
+            '每次新建会话递增代次并重置防重入标志')
+        {
+            const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+            ok(/rtcRecv\(async[\s\S]{0,400}?try \{[\s\S]{0,400}?disconnectControlled\(\)/.test(html),
+                '收到 offer 的异步回调有异常兜底并清理被控状态')
+            ok(/rtcCallback\(async[\s\S]{0,400}?try \{[\s\S]{0,400}?disconnectWatch\(\)/.test(html),
+                '收到 answer 的异步回调有异常兜底并清理主控状态')
+            const inputCode = fs.readFileSync(path.join(__dirname, 'input.js'), 'utf8')
+            ok(/function playInput[\s\S]{0,300}?logger\.warn\('INPUT', '收到键鼠事件但注入器未就绪/.test(inputCode),
+                '注入器未就绪时写限流日志，不再静默丢弃事件')
+        }
     }
 
     // ========== K. 华为 IPC 装配与节点管理 ==========
@@ -1808,7 +1867,7 @@ async function runSuite() {
             ok(/ipcMain\.on\('stopInput'[\s\S]*?cursor\.stopAutoHide\(\)/.test(sysCode),
                 'stopInput 断开兜底停止动态显隐')
             const rtcCloseCode = fs.readFileSync(path.join(__dirname, 'webrtc.js'), 'utf8')
-            ok(/peerClose\(pc_\)\.finally\(\(\) => window\.ea\.restore\(\)\)/.test(rtcCloseCode),
+            ok(/peerClose\(pc_,\s*'controlled'\)\.finally\(\(\) => window\.ea\.restore\(\)\)/.test(rtcCloseCode),
                 '被控关闭用 finally 确保恢复窗口与光标')
             ok(['get-nodes', 'get-traces', 'get-node-name', 'get-my-secret', 'get-public-ipv6', 'copy-text'].every(k => invokeHandlers[k]), '关键双向 IPC 全部注册（含系统剪贴板）')
             const psCmd = '$env:PATH -split \';\' | Select-Object -First 3\r\nGet-ChildItem "C:\\Program Files"'

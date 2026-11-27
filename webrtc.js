@@ -3,6 +3,11 @@ let pc, dc, dcMove
 // 应答方 PeerConnection 和 DataChannel
 let pc_, dc_, dcMove_
 
+// 会话代次：每次新建 PeerConnection 递增。旧 peer 的 closed/failed 终态事件
+// 是异步投递的，若延迟到新会话建连后才到达，其 watchPeerState 回调会误把
+// 新会话断开 —— 表现为"第一次控制能用，断开后再控制就失效"。
+let sessionSeq = 0
+
 // 双通道：控制事件（点击/键盘/心跳/释放）必须可靠有序；
 // 高频移动/滚轮过期即丢，走无序不可靠通道，避免弱网丢包堵住 SCTP 缓冲区。
 const CH_CTRL = 'mwfh-ctrl'
@@ -218,12 +223,15 @@ function rtcConfig() {
  * 避免刚连上就被瞬时状态误判断开。应用层心跳负责真正的掉线感知。
  */
 function watchPeerState(peer, onDisconnect) {
+    const mySession = sessionSeq
     let notified = false
     let disconnectTimer = null
 
     const fire = () => {
         if (notified) return
         notified = true
+        // 已断开的旧会话延迟事件不得影响当前会话
+        if (mySession !== sessionSeq) return
         if (hbRole) heartbeatStop()
         onDisconnect()
     }
@@ -253,6 +261,8 @@ function watchPeerState(peer, onDisconnect) {
  * @param {HTMLVideoElement} videoDom - 视频播放元素
  */
 async function startRtc(node, videoDom) {
+    sessionSeq++
+    hbClosing = false
     pc = new RTCPeerConnection(rtcConfig())
     watchPeerState(pc, () => disconnectWatch())
 
@@ -367,6 +377,8 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     if (window.ea && typeof window.ea.prepareInput === 'function') window.ea.prepareInput()
     enterControlledMode(name)
 
+    sessionSeq++
+    hbClosing = false
     pc_ = new RTCPeerConnection(rtcConfig())
     watchPeerState(pc_, () => disconnectControlled())
 
@@ -437,25 +449,37 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
 /** 发起方关闭连接 */
 function rtcPcClose() {
     heartbeatNotifyPeer()
-    peerClose(pc).then(() => window.ea.unmaximize())
+    peerClose(pc, 'watch').then(() => window.ea.unmaximize())
 }
 
 /** 应答方关闭连接 */
 async function rtcPc_Close() {
     heartbeatNotifyPeer()
     // finally 而非 then：确保无论关闭过程是否异常，窗口与光标都能回到正常态
-    peerClose(pc_).finally(() => window.ea.restore())
+    peerClose(pc_, 'controlled').finally(() => window.ea.restore())
 }
 
 /**
  * 分层异步关闭 PeerConnection，避免 DtlsTransport 报错
  * 顺序：关数据通道 → 停媒体轨道 → 关连接
  * @param {RTCPeerConnection|null} peer
+ * @param {'watch'|'controlled'} [side] - 主动断开时指定，避免清空另一侧的引用
  */
-async function peerClose(peer) {
+async function peerClose(peer, side) {
     if (!peer) return
 
     try {
+        // 先解绑事件回调：peer.close() 触发的 closed 终态是异步投递的，
+        // 若留着 watchPeerState 的监听，事件可能在下一次会话建连后才到达，
+        // 旧回调无条件执行 disconnectWatch/disconnectControlled，把新会话断开。
+        for (const key of [
+            'onicecandidate', 'ondatachannel', 'ontrack',
+            'oniceconnectionstatechange', 'onconnectionstatechange',
+            'onicegatheringstatechange', 'onnegotiationneeded'
+        ]) {
+            try { peer[key] = null } catch (e) { /* 只读属性忽略 */ }
+        }
+
         // 标准 RTCPeerConnection 没有 dataChannels 属性（Electron/Chromium 也没有），
         // 旧代码从这里取列表永远是空数组，通道只能等 peer.close() 被动关闭。
         // 改为关闭模块持有的全部四条通道引用，保证断开后对端不再收到任何消息。
@@ -487,6 +511,19 @@ async function peerClose(peer) {
         peer.close()
     } catch (err) {
         AppLog.error('RTC', `关闭异常：${err.message}`)
+    } finally {
+        // 清掉本会话全部引用：心跳发送、bye 通知、下次关闭都不再碰旧通道。
+        // 不区分 side 时按 peer 身份判断，兼容测试与内部直接调用。
+        if (side === 'watch' || (!side && peer === pc)) {
+            pc = null
+            dc = null
+            dcMove = null
+        }
+        if (side === 'controlled' || (!side && peer === pc_)) {
+            pc_ = null
+            dc_ = null
+            dcMove_ = null
+        }
     }
 }
 

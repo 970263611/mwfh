@@ -903,14 +903,25 @@
 
     /** 主进程推送 RTC offer（被控端收到对方请求） */
     window.ea.rtcRecv(async (payload) => {
-        const rtc = JSON.parse(payload)
-        await handleRemoteOffer(rtc.name, rtc.addr, rtc.secret, JSON.parse(rtc.data))
+        try {
+            const rtc = JSON.parse(payload)
+            await handleRemoteOffer(rtc.name, rtc.addr, rtc.secret, JSON.parse(rtc.data))
+        } catch (err) {
+            AppLog.error('RTC', '处理远程连接请求失败：' + err.message)
+            // 不清状态会卡在被控遮罩且注入器不释放，第二次连接直接失效
+            if (typeof disconnectControlled === 'function') disconnectControlled()
+        }
     })
 
     /** 主进程推送 RTC answer（发起方收到对方应答） */
     window.ea.rtcCallback(async (payload) => {
-        const rtc = JSON.parse(payload)
-        await handleRemoteAnswer(rtc.screen, JSON.parse(rtc.data))
+        try {
+            const rtc = JSON.parse(payload)
+            await handleRemoteAnswer(rtc.screen, JSON.parse(rtc.data))
+        } catch (err) {
+            AppLog.error('RTC', '处理对方应答失败：' + err.message)
+            if (typeof disconnectWatch === 'function') disconnectWatch()
+        }
     })
 
     /** 主进程通知 RTC 退出 */
