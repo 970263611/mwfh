@@ -32,12 +32,12 @@ let hidden = false        // 光标是否已被本模块隐藏
 let initError = null      // 初始化错误（库缺失等）
 let opError = null        // 最近一次 hide/show 的操作错误
 let autoTimer = null      // 动态显隐轮询定时器
-let injectIdleFloor = 0   // 注入前记录的本地空闲时长（毫秒）
-let injectSuppressUntil = 0 // 注入时间基准被刷新后的抑制截止时刻
+let injectSuppressUntil = 0 // 注入抑制窗口截止时刻（窗口内不信任系统空闲时间）
 
 const POLL_MS = 200       // 检测周期 200ms
 const ACTIVE_MS = 800     // 800ms 内有本地物理输入视为"正在活动"
 const IDLE_HIDE_MS = 3000 // 静止超过 3 秒自动隐藏
+const INJECT_WINDOW_MS = 600 // 注入停止后继续抑制的时长
 
 /** 创建 Windows 后端：SetSystemCursor 全局隐藏 + GetLastInputInfo 判断本地活动 */
 function createWinBackend() {
@@ -287,30 +287,34 @@ function show() {
 }
 
 /**
- * 远端键鼠注入前调用：记录本地真实空闲基准并开启抑制窗口。
+ * 远端键鼠注入前调用：开启抑制窗口，并在被控模式下强制隐藏光标。
  *
- * Windows 的 mouse_event/keybd_event、Linux 的 XTest 会刷新系统"最后输入时间"，
- * 若不抑制，动态显隐会把远端注入误判为"本地用户动了鼠标"而把光标露出来。
- * 抑制窗口内把 idleMs 钳制到注入前基准，注入停下 600ms 后自动恢复真实检测，
- * 本地用户随时可以动鼠标接管。
+ * Windows 的 mouse_event/keybd_event、macOS 的 CGEventPost(HID)、Linux 的 XTest
+ * 都会刷新系统"最后输入时间"。注入期间 idleMs 完全不可信，不能用来判断本地活动：
+ * 一旦进入被控瞬间本地刚动过鼠标（idle 很小），旧逻辑会把这个小值冻结成基准，
+ * 整个注入期间都判定为"本地活动"，光标永远不隐藏 —— 这正是
+ * "Windows 控制 Mac 时指针一直可见"的根因。
+ *
+ * 正确语义：注入活跃期＝远端正在控制＝强制隐藏；注入停止 600ms 后恢复真实
+ * idle 检测，本地用户物理动鼠标即可显示并接管。
  */
 function noteInjectedInput() {
     const b = ensureBackend()
     if (!b || typeof b.idleMs !== 'function') return
-    const now = Date.now()
-    // 窗口内系统时间戳已被上一次注入刷新，重读只会得到小值，必须保留首次基准
-    if (now >= injectSuppressUntil) {
-        try { injectIdleFloor = b.idleMs() } catch (e) { injectIdleFloor = IDLE_HIDE_MS }
-    }
-    injectSuppressUntil = now + 600
+    injectSuppressUntil = Date.now() + INJECT_WINDOW_MS
+    // 被控模式下，只要有远端注入就立刻隐藏（hide 幂等，高频调用无额外开销）
+    if (autoTimer && !hidden) hide()
 }
 
-/** 取对动态显隐可见的空闲时长：注入窗口内钳制到注入前基准 */
+/** 取对动态显隐可见的空闲时长：注入活跃期返回静止态，避免注入刷新时间戳冒出光标 */
 function effectiveIdleMs(b) {
     if (!b || typeof b.idleMs !== 'function') return 0
+    // 注入窗口内系统时间戳已被注入刷新，直接返回静止态，保证保持隐藏
+    if (Date.now() < injectSuppressUntil) return IDLE_HIDE_MS
+    // 窗口外读真实空闲时间：注入前采样的 injectIdleFloor 已过期，不能再钳制，
+    // 否则本地物理移动后 idleMs 归零仍被旧基准抬高，光标无法显示、无法接管。
     let ms = 0
     try { ms = b.idleMs() } catch (e) { return 0 }
-    if (Date.now() < injectSuppressUntil && ms < injectIdleFloor) return injectIdleFloor
     return ms
 }
 

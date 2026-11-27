@@ -531,6 +531,47 @@ async function runSuite() {
                 ok(e.mc.isHidden() === true, '连续注入期间光标持续隐藏')
             } finally { e.close() }
         }
+
+        // 注入开始时本地刚活动（idle 极小）仍须隐藏 —— Windows 控 Mac 指针一直可见的根因
+        {
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick // 本地刚动过鼠标，idle≈0
+            const e = autoEnv('win32', k.koffi)
+            try {
+                e.mc.startAutoHide()
+                ok(e.mc.isHidden() === false, '进入被控瞬间本地刚活动，不立即隐藏（避免闪烁）')
+                e.mc.noteInjectedInput()
+                ok(e.mc.isHidden() === true, '首个远端注入事件立即隐藏光标，不受刚活动的小 idle 影响')
+                k.state.lastInput = k.state.tick // 模拟注入把系统时间戳刷成"刚活动"
+                for (let i = 0; i < 5; i++) {
+                    e.mc.noteInjectedInput()
+                    e.tick()
+                }
+                ok(e.mc.isHidden() === true, '持续注入期间始终保持隐藏，不再冻结小基准误判为本地活动')
+            } finally { e.close() }
+        }
+
+        // 注入停止 600ms 后恢复真实检测：本地物理移动应显示（本地可随时接管）
+        {
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick - 5000
+            const e = autoEnv('win32', k.koffi)
+            const savedNow = Date.now
+            let fakeNow = 100000
+            Date.now = () => fakeNow
+            try {
+                e.mc.startAutoHide()
+                ok(e.mc.isHidden() === true, '注入前静止已隐藏')
+                e.mc.noteInjectedInput()
+                fakeNow += 700 // 超过 600ms 抑制窗口
+                k.state.lastInput = k.state.tick // 本地物理移动
+                e.tick()
+                ok(e.mc.isHidden() === false, '注入停止且本地物理移动后恢复显示，可随时接管')
+            } finally {
+                Date.now = savedNow
+                e.close()
+            }
+        }
     }
 
     // ========== F7. IPC 注入前记录空闲基准 ==========
@@ -612,6 +653,67 @@ async function runSuite() {
             Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
             delete require.cache[require.resolve('./cursor')]
             require('./cursor')
+        }
+    }
+
+    // ========== F8. macOS 点击/滚轮事件坐标跟随当前光标（不再钉死左上角） ==========
+    console.log('\n[F8] macOS 鼠标事件坐标')
+    {
+        const state = {pos: {x: 0, y: 0}, mouseLocs: [], posts: 0}
+        const cg = {
+            func: (sig) => {
+                if (/CGWarpMouseCursorPosition/.test(sig))
+                    return (p) => { state.pos = {x: p.x, y: p.y}; return 0 }
+                if (/CGEventCreateMouseEvent/.test(sig))
+                    return (src, type, loc, btn) => {
+                        state.mouseLocs.push({x: loc.x, y: loc.y, type, btn})
+                        return {event: 'mouse'}
+                    }
+                if (/CGEventCreateKeyboardEvent/.test(sig)) return () => ({event: 'key'})
+                if (/CGEventCreate\(/.test(sig)) return () => ({event: 'empty'})
+                if (/CGEventGetLocation/.test(sig))
+                    return () => ({x: state.pos.x, y: state.pos.y})
+                if (/CGEventSetIntegerValueField/.test(sig)) return () => {}
+                if (/CGEventPost/.test(sig)) return () => { state.posts++ }
+                return () => 1
+            }
+        }
+        const cf = {func: () => () => {}}
+        const fakeKoffi = {
+            load: (name) => name === 'CoreFoundation' ? cf : cg,
+            struct: () => {}
+        }
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+        try {
+            // createBackend() 在构造 InputPlayer 时才 require('koffi')，mock 必须覆盖构造与 play
+            withMocks({
+                'electron': {screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}, scaleFactor: 1})}},
+                koffi: fakeKoffi
+            }, () => {
+                delete require.cache[require.resolve('./input')]
+                const IP = require('./input').InputPlayer
+                const p = new IP()
+                // 先移动到目标点，再点击：点击事件坐标必须等于移动后的光标位置
+                p.play({t: 'move', qx: 32768, qy: 21845}) // → (960, 360)
+                ok(state.pos.x === 960 && state.pos.y === 360, 'macOS 后端 warp 到目标像素位置',
+                    JSON.stringify(state.pos))
+                p.play({t: 'down', b: 0})
+                ok(state.mouseLocs.length === 1 && state.mouseLocs[0].x === 960 && state.mouseLocs[0].y === 360,
+                    'macOS 点击事件坐标跟随当前光标，不再钉在 (0,0)', JSON.stringify(state.mouseLocs[0]))
+                p.play({t: 'up', b: 0})
+                ok(state.mouseLocs.length === 2 && state.mouseLocs[1].x === 960 && state.mouseLocs[1].y === 360,
+                    'macOS 抬起事件坐标同样跟随当前光标')
+                // 滚轮事件也必须用当前光标位置，否则滚的是左上角窗口
+                p.play({t: 'wheel', dy: 120})
+                ok(state.mouseLocs.length === 3 && state.mouseLocs[2].x === 960 && state.mouseLocs[2].y === 360,
+                    'macOS 滚轮事件坐标跟随当前光标，不再滚到左上角', JSON.stringify(state.mouseLocs[2]))
+                ok(state.posts === 3, '三个鼠标事件全部投递到系统', `posts=${state.posts}`)
+                p.destroy()
+            })
+        } finally {
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+            delete require.cache[require.resolve('./input')]
         }
     }
 
@@ -739,6 +841,41 @@ async function runSuite() {
     ok(positions.length - seqBefore === 1 && last().x === Math.round(q(0.1) * 1920 / QMAX),
         '重复与乱序序号被丢弃，位置不回退', `新增${positions.length - seqBefore}次，x=${last().x}`)
 
+    // 跨通道乱序回归（Mac 控 Windows「开始能操作、之后完全失效」根因）：
+    // move 走无序不可靠通道，down/up/kd/ku 走可靠有序通道，两条通道序号共用但到达顺序不保证。
+    // 高频移动先把 lastSeq 推高后，在途的控制事件不能因序号较小被丢弃。
+    {
+        const crossPos = []
+        const crossEv = []
+        const crossP = new InputPlayer({
+            move: (x, y) => crossPos.push({x, y}),
+            button: (b, d) => crossEv.push([d ? 'down' : 'up', b]),
+            wheel: (dy) => crossEv.push(['wheel', dy]),
+            key: (c, d) => { crossEv.push([d ? 'kd' : 'ku', c]); return true }
+        })
+        // Move 通道先到一大批高序号移动
+        crossP.play({t: 'move', qx: q(0.8), qy: q(0.8), s: 500})
+        crossP.play({t: 'move', qx: q(0.9), qy: q(0.9), s: 501})
+        // 可靠通道在途的低序号控制事件（被高序号 move 抢先）
+        crossP.play({t: 'down', b: 0, qx: q(0.3), qy: q(0.3), s: 498})
+        crossP.play({t: 'up', b: 0, qx: q(0.3), qy: q(0.3), s: 499})
+        crossP.play({t: 'kd', c: 'KeyA', s: 496})
+        crossP.play({t: 'ku', c: 'KeyA', s: 497})
+        ok(crossEv.some(e => e[0] === 'down' && e[1] === 0) &&
+           crossEv.some(e => e[0] === 'up' && e[1] === 0),
+            '高序号移动先到后，可靠通道点击仍被播放（不再被误判过期）', JSON.stringify(crossEv))
+        ok(crossEv.some(e => e[0] === 'kd' && e[1] === 'KeyA') &&
+           crossEv.some(e => e[0] === 'ku' && e[1] === 'KeyA'),
+            '高序号移动先到后，可靠通道键盘仍被播放', JSON.stringify(crossEv))
+        // 控制事件只允许推进序号上限，后到的旧 move 仍被挡住，光标不回退
+        const posCount = crossPos.length
+        crossP.play({t: 'move', qx: q(0.1), qy: q(0.1), s: 499})
+        ok(crossPos.length === posCount,
+            '过期移动事件仍被丢弃（控制事件推进序号上限，位置不回退）',
+            `新增${crossPos.length - posCount}次`)
+        crossP.destroy()
+    }
+
     // Windows 150% 缩放：后端提供物理像素尺寸时必须优先采用，避免 SetCursorPos 按比例偏移
     {
         const winPos = []
@@ -754,6 +891,28 @@ async function runSuite() {
             JSON.stringify(winPos[0]))
         p.destroy()
     }
+    // macOS Retina：CGWarpMouseCursorPosition 用逻辑点，不能乘 scaleFactor；
+    // 屏幕物理尺寸大于对端不会造成坐标错位（量化坐标按画面比例映射到逻辑点）
+    {
+        const macPos = []
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+        try {
+            const macBackend = {
+                move: (x, y) => macPos.push({x, y}),
+                button: () => {}, wheel: () => {}, key: () => true
+            }
+            const pm = new InputPlayer(macBackend, {size: {width: 1512, height: 982}, scaleFactor: 2})
+            pm.play({t: 'move', qx: q(0.5), qy: q(0.5)})
+            ok(macPos[0].x === 756 && macPos[0].y === 491,
+                'macOS Retina 用逻辑点映射（1512x982 中点=756,491，不乘 scaleFactor）',
+                JSON.stringify(macPos[0]))
+            pm.destroy()
+        } finally {
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+        }
+    }
+
     // 后端无 screenSize 时按平台 scaleFactor 回退（Linux XTest 物理像素路径）
     {
         const pos2 = []
@@ -1872,6 +2031,139 @@ async function runSuite() {
             delete require.cache[require.resolve('./http')]
             try { fs.unlinkSync(srcFile) } catch (e) { /* 已清理 */ }
             try { fs.rmSync(recvDir, {recursive: true, force: true}) } catch (e) { /* 已清理 */ }
+        }
+    }
+
+    // ========== M5. 文件传输 EPIPE 与提前失败恢复 ==========
+    // 接收端落盘失败必须回传带原因的 500（而不是 RST 让对方只看到 write EPIPE），
+    // 发送端收到任意响应立即停掉文件流；socket 意外断开时 EPIPE 转成可读原因。
+    console.log('\n[M5] 文件传输 EPIPE 与提前失败恢复')
+    {
+        const ctx = require('./context')
+        const logger = require('./logger')
+        const ModuleSaveM5 = Module._load
+        const tmpDirM5 = require('node:os').tmpdir()
+        const savedDbM5 = ctx.db
+        const savedArgsM5 = ctx.args
+        const savedWinM5 = ctx.win
+        const recvDirM5 = path.join(tmpDirM5, 'mwfh-epipe-recv-' + Date.now())
+        const srcFileM5 = path.join(tmpDirM5, 'mwfh-epipe-blocked.bin')
+        let realHttpM5 = null
+        try {
+            fs.mkdirSync(recvDirM5, {recursive: true})
+            // 接收目录里预置同名目录，createWriteStream 必然失败，触发 savePostFile 的 fail()
+            fs.mkdirSync(path.join(recvDirM5, 'mwfh-epipe-blocked.bin'))
+            fs.writeFileSync(srcFileM5, Buffer.alloc(4 * 1024 * 1024, 7))
+
+            ctx.args = {port: 5294}
+            ctx.db = {
+                data: {secret: '', nodeName: 'S', traces: [], saveFolderPath: recvDirM5, nodes: []},
+                write: async () => {}
+            }
+            ctx.win = {webContents: {send: () => {}}, isDestroyed: () => false}
+            const fakeElectronM5 = {
+                ipcMain: {on: () => {}, handle: () => {}},
+                screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}})},
+                app: {getPath: () => '/tmp'},
+                dialog: {}, shell: {}, clipboard: {writeText: () => {}},
+                nativeImage: {}, BrowserWindow: function () {}, Tray: function () {},
+                Menu: {setApplicationMenu: () => {}, buildFromTemplate: () => ({})},
+                desktopCapturer: {getSources: async () => []},
+                session: {defaultSession: {setDisplayMediaRequestHandler: () => {}}}
+            }
+            Module._load = function (r, p, i) {
+                if (r === 'electron' || r === 'electron/renderer') return fakeElectronM5
+                return ModuleSaveM5.call(this, r, p, i)
+            }
+            try {
+                delete require.cache[require.resolve('./http')]
+                realHttpM5 = require('./http')
+                logger.bindDb()
+                realHttpM5.start()
+            } finally {
+                Module._load = ModuleSaveM5
+            }
+            await new Promise(r => setTimeout(r, 200))
+
+            let errMsg = ''
+            try {
+                await realHttpM5.sendPostFile('', 'http://127.0.0.1:5294/', srcFileM5, {name: 'N'})
+            } catch (e) { errMsg = e.message }
+
+            ok(errMsg.includes('500'), '服务端落盘失败时客户端收到 500 而非 write EPIPE', errMsg)
+            ok(!/write EPIPE|ECONNRESET/i.test(errMsg), '失败原因不含裸 EPIPE', errMsg)
+            ok(errMsg.includes('文件传输错误：500（'), '500 带服务端真实失败原因', errMsg)
+            ok(ctx.db.data.traces.some(t => (t.msg || '').includes('文件接收失败')),
+                '接收端记录文件接收失败日志')
+        } finally {
+            if (realHttpM5 && realHttpM5.server && realHttpM5.server.close) {
+                try { realHttpM5.server.close() } catch (e) { /* 已关闭 */ }
+            }
+            ctx.db = savedDbM5
+            ctx.args = savedArgsM5
+            ctx.win = savedWinM5
+            delete require.cache[require.resolve('./http')]
+            try { fs.unlinkSync(srcFileM5) } catch (e) { /* 已清理 */ }
+            try { fs.rmSync(recvDirM5, {recursive: true, force: true}) } catch (e) { /* 已清理 */ }
+        }
+
+        // socket 意外断开：EPIPE 必须转可读原因，并立即销毁文件流停止继续写入
+        const realFsM5 = require('node:fs')
+        let streamDestroyed = false
+        const trackedFsM5 = {
+            ...realFsM5,
+            createReadStream: (p) => {
+                const s = realFsM5.createReadStream(p)
+                const orig = s.destroy.bind(s)
+                s.destroy = (...args) => { streamDestroyed = true; return orig(...args) }
+                return s
+            }
+        }
+        const tinyEmitter = () => {
+            const h = {}
+            const add = (k, f) => { (h[k] || (h[k] = [])).push(f) }
+            const drop = (k, f) => { if (h[k]) h[k] = h[k].filter(x => x !== f) }
+            return {
+                on: add,
+                once: add,
+                removeListener: drop,
+                off: drop,
+                listenerCount: (k) => h[k] ? h[k].length : 0,
+                emit: (k, ...a) => { (h[k] || []).slice().forEach(f => f(...a)) },
+                setTimeout: () => {},
+                destroy: () => {},
+                write: () => true,
+                end: () => {},
+                unpipe: () => {}
+            }
+        }
+        let capturedReq = null
+        const fakeHttpM5 = {
+            createServer: () => ({on: () => {}, listen: () => {}, close: () => {}}),
+            get: () => {},
+            request: () => { capturedReq = tinyEmitter(); return capturedReq }
+        }
+        let mockedHttp = null
+        withMocks({'node:http': fakeHttpM5, 'node:fs': trackedFsM5}, () => {
+            delete require.cache[require.resolve('./http')]
+            mockedHttp = require('./http')
+        })
+        const mockFileM5 = path.join(tmpDirM5, 'mwfh-epipe-mock.txt')
+        try {
+            fs.writeFileSync(mockFileM5, 'hello')
+            let errMsg = ''
+            const pending = mockedHttp.sendPostFile('s', 'http://127.0.0.1:5294/', mockFileM5, {name: 'N'})
+                .catch(e => { errMsg = e.message })
+            await new Promise(r => setImmediate(r))
+            ok(capturedReq !== null, 'mock 请求已构造')
+            capturedReq.emit('error', Object.assign(new Error('write EPIPE'), {code: 'EPIPE'}))
+            await pending
+            ok(errMsg.includes('连接被对方中断'), 'EPIPE 转为可读原因', errMsg)
+            ok(!errMsg.includes('EPIPE'), '错误文案不含裸 EPIPE', errMsg)
+            ok(streamDestroyed, 'socket 断开后文件流被销毁，不再继续写入')
+        } finally {
+            delete require.cache[require.resolve('./http')]
+            try { fs.unlinkSync(mockFileM5) } catch (e) { /* 已清理 */ }
         }
     }
 

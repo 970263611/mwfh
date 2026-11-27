@@ -113,8 +113,9 @@ const server = http.createServer((req, res) => {
             res.end(JSON.stringify({code: 200}))
         }).catch(err => {
             logger.error('HTTP', '文件接收失败', err)
-            res.writeHead(500)
-            res.end(JSON.stringify({code: 500, msg: err.message}))
+            // 解析过程中可能已部分写出响应头，重复 writeHead 会抛错并让连接直接断开
+            if (!res.headersSent) res.writeHead(500)
+            if (!res.writableEnded) res.end(JSON.stringify({code: 500, msg: err.message}))
         })
         return
     }
@@ -276,7 +277,44 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         let fileSize = 0
         try { fileSize = fs.statSync(filePath).size } catch { /* 交给 createReadStream 报错 */ }
 
-        const req = http.request({
+        // 单一收尾入口：任何失败路径都先停掉文件流再结束请求。
+        // 旧实现只 reject，文件流仍继续 pipe 写入已关闭的 socket，日志里就是 write EPIPE。
+        let req = null
+        let stream = null
+        let settled = false
+
+        const stopStream = () => {
+            if (!stream) return
+            const s = stream
+            stream = null
+            try { s.unpipe(req) } catch { /* 流可能已关闭 */ }
+            try { s.destroy() } catch { /* 流可能已关闭 */ }
+        }
+
+        const friendly = err => {
+            if (!err) return new Error('未知传输错误')
+            if (err instanceof Error &&
+                (err.code === 'EPIPE' || err.code === 'ECONNRESET' ||
+                 err.code === 'ERR_STREAM_DESTROYED' || /EPIPE|ECONNRESET/.test(err.message))) {
+                return new Error('连接被对方中断：对方可能已关闭程序或网络断开')
+            }
+            return err instanceof Error ? err : new Error(String(err))
+        }
+
+        const finish = (err, result) => {
+            if (settled) return
+            settled = true
+            stopStream()
+            if (err) {
+                const wrapped = friendly(err)
+                if (req) { try { req.destroy() } catch { /* 已关闭 */ } }
+                reject(wrapped)
+            } else {
+                resolve(result)
+            }
+        }
+
+        req = http.request({
             ...options,
             port: options.port || 80,
             method: 'POST',
@@ -285,51 +323,56 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
                 'Mwfh-Secret': md5('Hua' + secret + timeKey(new Date()))
             }
         }, res => {
+            // 服务端已给出响应：无论 200 还是错误，都不该继续推送文件体。
+            // 大文件场景服务端提前失败时 socket 会被 RST，继续 write 必然 EPIPE。
+            stopStream()
             let raw = ''
             res.setEncoding('utf8')
             res.on('data', chunk => raw += chunk)
             res.on('end', () => {
                 if (res.statusCode !== 200) {
-                    reject(new Error('文件传输错误：' + res.statusCode))
+                    let msg = ''
+                    try { msg = (JSON.parse(raw) || {}).msg || '' } catch { /* 非 JSON 响应 */ }
+                    finish(new Error('文件传输错误：' + res.statusCode + (msg ? `（${msg}）` : '')))
                     return
                 }
-                try {
-                    resolve(JSON.parse(raw))
-                } catch {
-                    resolve(raw)
-                }
+                try { finish(null, JSON.parse(raw)) }
+                catch { finish(null, raw) }
             })
+            res.on('aborted', () => finish(new Error('连接被对方中断：响应未完成')))
+            res.on('close', () => finish(new Error('连接被对方中断：响应未完成')))
         })
 
-        req.on('error', reject)
+        req.on('error', err => finish(err))
+        req.on('close', () => finish(new Error('连接被对方中断：请求未完成')))
         // 大文件按体积放宽空闲超时：至少 30 分钟，每 100MB 再放宽 1 分钟，
         // 避免弱网下几百兆文件因 socket 长时间无活动被掐断。
         const timeout = UPLOAD_MIN_TIMEOUT + Math.floor(fileSize / (100 * 1024 * 1024)) * 60000
-        req.setTimeout(timeout, () => {
-            req.destroy()
-            reject(new Error('文件上传超时'))
-        })
+        req.setTimeout(timeout, () => finish(new Error('文件上传超时')))
 
-        Object.entries(extraFields).forEach(([k, v]) => {
+        try {
+            Object.entries(extraFields).forEach(([k, v]) => {
+                req.write(`--${boundary}\r\n`)
+                req.write(`Content-Disposition: form-data; name="${k}"\r\n\r\n`)
+                req.write(`${String(v)}\r\n`)
+            })
+
             req.write(`--${boundary}\r\n`)
-            req.write(`Content-Disposition: form-data; name="${k}"\r\n\r\n`)
-            req.write(`${String(v)}\r\n`)
-        })
+            req.write(`Content-Disposition: form-data; name="${fieldName}"; filename="${encodeURIComponent(fileName)}"\r\n`)
+            req.write('Content-Type: application/octet-stream\r\n\r\n')
 
-        req.write(`--${boundary}\r\n`)
-        req.write(`Content-Disposition: form-data; name="${fieldName}"; filename="${encodeURIComponent(fileName)}"\r\n`)
-        req.write('Content-Type: application/octet-stream\r\n\r\n')
-
-        const stream = fs.createReadStream(filePath)
-        stream.pipe(req, {end: false})
-        stream.on('end', () => {
-            req.write(`\r\n--${boundary}--\r\n`)
-            req.end()
-        })
-        stream.on('error', err => {
-            req.destroy()
-            reject(err)
-        })
+            stream = fs.createReadStream(filePath)
+            stream.on('error', err => finish(new Error('读取文件失败：' + err.message)))
+            stream.pipe(req, {end: false})
+            // req.end(data) 把尾部作为最后一块数据写入，严格排在所有 pipe 数据之后
+            stream.on('end', () => {
+                if (settled) return
+                try { req.end(`\r\n--${boundary}--\r\n`) }
+                catch (err) { finish(err) }
+            })
+        } catch (err) {
+            finish(err)
+        }
     })
 }
 
@@ -368,17 +411,28 @@ function savePostFile(req, saveDir) {
         const fail = err => {
             if (settled) return
             settled = true
-            req.pause()
-            if (writeStream) writeStream.destroy()
+            // 必须继续消费剩余请求体：pause 会让数据堆在 socket 里，
+            // Node 在响应结束后直接 RST 连接，发送端只看到 write EPIPE
+            // 而收不到带原因的 500 响应。
+            try { req.resume() } catch { /* 请求可能已结束 */ }
+            if (writeStream) {
+                try { writeStream.destroy() } catch { /* 已关闭 */ }
+                writeStream = null
+            }
             reject(err)
         }
 
         /** 串行写盘，避免 write 返回 false 后丢数据 */
         const writeChunk = buf => {
             if (!buf.length || !writeStream) return
-            writeQueue = writeQueue.then(() => new Promise((done, bad) => {
+            writeQueue = writeQueue.then(() => new Promise((done) => {
                 if (settled) return done()
-                writeStream.write(buf, err => err ? bad(err) : done())
+                writeStream.write(buf, err => {
+                    // 写盘失败必须就地收尾：让 writeQueue 变成无人接管的 rejected Promise
+                    // 会产生未捕获异常，主进程崩溃后对端只看到 write EPIPE。
+                    if (err) fail(err)
+                    done()
+                })
             }))
         }
 
@@ -463,23 +517,29 @@ function savePostFile(req, saveDir) {
 
         req.on('data', chunk => {
             if (settled) return
-            carry = Buffer.concat([carry, chunk])
-            consume()
+            try {
+                carry = Buffer.concat([carry, chunk])
+                consume()
+            } catch (err) { fail(err) }
         })
         req.on('end', () => {
             if (settled) return
-            // 正常请求以 --boundary-- 结束（phase=done）；异常截断时兜底收尾已写内容
-            if (!fileResult) return fail(new Error('未解析到上传文件'))
-            const done = () => {
-                if (settled) return
-                settled = true
-                resolve({...fileResult, fields})
-            }
-            const close = () => {
-                if (writeStream) writeStream.end(done)
-                else done()
-            }
-            writeQueue.then(close, fail)
+            try {
+                // 正常请求以 --boundary-- 结束（phase=done）；异常截断时兜底收尾已写内容
+                if (!fileResult) return fail(new Error('未解析到上传文件'))
+                const done = () => {
+                    if (settled) return
+                    settled = true
+                    resolve({...fileResult, fields})
+                }
+                const close = () => {
+                    try {
+                        if (writeStream) writeStream.end(done)
+                        else done()
+                    } catch (err) { fail(err) }
+                }
+                writeQueue.then(close, fail)
+            } catch (err) { fail(err) }
         })
         req.on('error', fail)
         req.on('aborted', () => fail(new Error('文件接收被中断')))

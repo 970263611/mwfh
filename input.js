@@ -181,6 +181,8 @@ function createMacBackend(koffi) {
     const warp = cg.func('int CGWarpMouseCursorPosition(CGPoint point)')
     const createMouse = cg.func('void* CGEventCreateMouseEvent(void* source, uint32 type, CGPoint loc, uint32 button)')
     const createKey = cg.func('void* CGEventCreateKeyboardEvent(void* source, uint16 key, bool down)')
+    const createEvent = cg.func('void* CGEventCreate(void* source)')
+    const getLocation = cg.func('CGPoint CGEventGetLocation(void* event)')
     const setField = cg.func('void CGEventSetIntegerValueField(void* event, int field, int64 value)')
     const post = cg.func('void CGEventPost(uint32 tap, void* event)')
     const release = cf.func('void CFRelease(void* obj)')
@@ -190,25 +192,48 @@ function createMacBackend(koffi) {
     const SCROLL_WHEEL = 22, OTHER_DOWN = 25, OTHER_UP = 26
     const kCGScrollWheelEventDeltaAxis1 = 9
 
+    // CGEventCreateMouseEvent 的 loc 参数决定按钮/滚轮落在哪个坐标。
+    // 此前固定传 {x:0,y:0}，把每次点击都钉在屏幕左上角：
+    // 光标虽然 warp 到了目标位置，点击却始终发生在左上角 ——
+    // 表现为"指针位置对了但点击完全失效"。改为读取系统当前光标真实位置。
+    let lastPos = {x: 0, y: 0}
+    const currentPos = () => {
+        const ev = createEvent(null)
+        if (!ev) return lastPos
+        try {
+            const p = getLocation(ev)
+            if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+                lastPos = {x: p.x, y: p.y}
+            }
+        } catch (e) {
+            /* 读取失败时沿用最后一次 warp 的位置 */
+        }
+        release(ev)
+        return lastPos
+    }
+
     const postEvent = (event) => {
         post(kCGHIDEventTap, event)
         release(event)
     }
 
     return {
-        move: (x, y) => warp({x, y}) === 0,
+        move: (x, y) => {
+            lastPos = {x, y}
+            return warp({x, y}) === 0
+        },
         button: (btn, down) => {
             let type, button
             if (btn === 2) { type = down ? RIGHT_DOWN : RIGHT_UP; button = 1 }
             else if (btn === 1) { type = down ? OTHER_DOWN : OTHER_UP; button = 2 }
             else { type = down ? LEFT_DOWN : LEFT_UP; button = 0 }
-            const ev = createMouse(null, type, {x: 0, y: 0}, button)
+            const ev = createMouse(null, type, currentPos(), button)
             if (ev) postEvent(ev)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
             if (steps === 0) return
-            const ev = createMouse(null, SCROLL_WHEEL, {x: 0, y: 0}, 0)
+            const ev = createMouse(null, SCROLL_WHEEL, currentPos(), 0)
             if (!ev) return
             setField(ev, kCGScrollWheelEventDeltaAxis1, steps)
             postEvent(ev)
@@ -341,13 +366,23 @@ class InputPlayer {
         }
     }
 
-    /** 播放单个事件；seq 单调过滤，防止重复/乱序导致位置回退 */
+    /** 播放单个事件；仅移动通道事件做 seq 过滤，防止重复/乱序导致位置回退 */
     play(evt) {
         if (!evt || typeof evt !== 'object' || !evt.t) return false
-        // releaseAll 是安全关键事件，即使序号重复也必须执行，否则按键可能卡死
-        if (evt.t !== 'releaseAll' && typeof evt.s === 'number') {
-            if (evt.s <= this.lastSeq) return false
-            this.lastSeq = evt.s
+        // 双通道共用主控端递增序号，但两条通道到达顺序不保证一致：
+        // move/wheel 走无序不可靠通道，down/up/kd/ku 走可靠有序通道。
+        // 高频移动时大量 move 先把 lastSeq 推高，在途的 down/up/kd/ku
+        // 就会因序号较小被误判为"过期"而丢弃 —— 表现为刚开始能点击，
+        // 之后点击与按键全部失效。
+        // 修正：移动事件过期仍丢弃；控制事件即使序号落后也必须执行，
+        // 但只允许它推进序号上限，防止后到的旧 move 把光标拉回原位。
+        if (typeof evt.s === 'number' && evt.t !== 'releaseAll') {
+            if (evt.t === 'move' || evt.t === 'wheel') {
+                if (evt.s <= this.lastSeq) return false
+                this.lastSeq = evt.s
+            } else if (evt.s > this.lastSeq) {
+                this.lastSeq = evt.s
+            }
         }
         try {
             switch (evt.t) {
