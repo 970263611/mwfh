@@ -52,9 +52,12 @@ function createWinBackend() {
     const SystemParametersInfoW = user32.func(
         'bool SystemParametersInfoW(uint32 uiAction, uint32 uiParam, void* pvParam, uint32 fuWinIni)'
     )
+    // 结构体必须先注册：koffi 在 func() 声明阶段就解析类型名，
+    // 若 LASTINPUTINFO 尚未注册会抛 "Unknown or invalid type name"，
+    // 导致整个 Windows 后端初始化失败，表现为 hide/show 全部无效。
+    koffi.struct('LASTINPUTINFO', {cbSize: 'uint32', dwTime: 'uint32'})
     const GetLastInputInfo = user32.func('bool GetLastInputInfo(LASTINPUTINFO* plii)')
     const GetTickCount = kernel32.func('uint32 GetTickCount()')
-    koffi.struct('LASTINPUTINFO', {cbSize: 'uint32', dwTime: 'uint32'})
 
     // SPI_SETCURSORS=0x0057：从 HKCU\Control Panel\Cursors 方案整体重载系统光标
     const SPI_SETCURSORS = 0x0057
@@ -117,10 +120,16 @@ function createWinBackend() {
          * 因此能可靠区分"本地用户动鼠标"与"远端控制端动鼠标"。
          */
         idleMs: () => {
-            const info = {cbSize: 8, dwTime: 0}
+            // LASTINPUTINFO = 两个 DWORD：cbSize + dwTime，共 8 字节。
+            // 必须传真实内存缓冲区：koffi 对结构体指针参数拒绝普通 JS 对象
+            // （"Unexpected Object value, expected pointer"），会抛错被 effectiveIdleMs
+            // 吞掉并返回 0，导致动态显隐误判为本地活动、光标永远不隐藏。
+            const info = Buffer.alloc(8)
+            info.writeUInt32LE(8, 0)   // cbSize = sizeof(LASTINPUTINFO)
             if (!GetLastInputInfo(info)) return 0
+            const dwTime = info.readUInt32LE(4)
             // GetTickCount 与 dwTime 都是 32 位毫秒，差值用无符号处理回绕
-            return (GetTickCount() - info.dwTime) >>> 0
+            return (GetTickCount() - dwTime) >>> 0
         },
         getError: () => winError
     }

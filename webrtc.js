@@ -273,6 +273,43 @@ async function handleRemoteAnswer(screen, {sdp, candidates}) {
 // ========== 应答方（被控端，被对方观看） ==========
 
 /**
+ * 屏幕共享编码质量：默认 WebRTC 按"运动视频"编码且带宽估计保守，
+ * 会自适应降分辨率 + 压低码率，屏幕上文字被压糊。这里强制：
+ * - contentHint='detail'：编码器优先保细节（文字/线条），而非帧率
+ * - maxBitrate 10Mbps、minBitrate 2Mbps：给屏幕内容足够码率
+ * - degradationPreference='maintain-resolution'：弱网降帧不降分辨率
+ * - scaleResolutionDownBy=1：禁止二次降采样
+ * 失败只记日志，绝不影响建连。
+ * @param {MediaStreamTrack} track
+ * @param {RTCRtpSender} sender
+ */
+function applyVideoQuality(track, sender) {
+    try {
+        if (track && 'contentHint' in track) track.contentHint = 'detail'
+    } catch (e) {
+        AppLog.warn('RTC', '设置屏幕内容提示失败：' + e.message)
+    }
+    try {
+        if (!sender || typeof sender.getParameters !== 'function' ||
+            typeof sender.setParameters !== 'function') return
+        const params = sender.getParameters()
+        if (!params.encodings || !params.encodings.length) params.encodings = [{}]
+        params.degradationPreference = 'maintain-resolution'
+        for (const enc of params.encodings) {
+            enc.maxBitrate = 10000000
+            enc.minBitrate = 2000000
+            enc.scaleResolutionDownBy = 1
+            enc.maxFramerate = 30
+        }
+        sender.setParameters(params).catch(err => {
+            AppLog.warn('RTC', '视频编码参数未生效：' + err.message)
+        })
+    } catch (e) {
+        AppLog.warn('RTC', '设置视频编码参数失败：' + e.message)
+    }
+}
+
+/**
  * 应答方处理收到的 offer
  * @param {string} name - 对方节点名称
  * @param {string} addr - 对方地址
@@ -318,12 +355,15 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     try {
         localStream = await navigator.mediaDevices.getDisplayMedia({
             video: {
-                frameRate: {ideal: 30, max: 30}
+                frameRate: {ideal: 30, max: 30},
+                width: {ideal: 2560},
+                height: {ideal: 1440}
             },
             audio: false
         })
         for (const track of localStream.getTracks()) {
-            pc_.addTrack(track, localStream)
+            const sender = pc_.addTrack(track, localStream)
+            if (track.kind === 'video') applyVideoQuality(track, sender)
         }
     } catch (err) {
         AppLog.error('RTC', err.message)

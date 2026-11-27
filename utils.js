@@ -42,4 +42,19 @@ function normalizeAddr(addr) {
     return /^https?:\/\//i.test(addr) ? addr : 'http://' + addr
 }
 
-module.exports = {getMac, normalizeAddr}
+/**
+ * 字节数转可读大小（中文单位）
+ * @param {number} bytes
+ * @returns {string} 如 "1.2 MB"、"512 B"
+ */
+function formatBytes(bytes) {
+    const n = Number(bytes)
+    if (!Number.isFinite(n) || n < 0) return '0 B'
+    if (n < 1024) return `${n} B`
+    const units = ['KB', 'MB', 'GB', 'TB']
+    let value = n / 1024, i = 0
+    while (value >= 1024 && i < units.length - 1) { value /= 1024; i++ }
+    return `${value.toFixed(1)} ${units[i]}`
+}
+
+module.exports = {getMac, normalizeAddr, formatBytes}

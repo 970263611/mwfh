@@ -1333,7 +1333,8 @@
 
     /** 发送文字消息 */
     function sendText() {
-        const text = document.getElementById('msgInput').value.trim()
+        const raw = document.getElementById('msgInput').value
+        const text = raw.replace(/^\s+|\s+$/g, '') // 只去首尾空白，PowerShell 指令内容原样传输
         if (!text) return pushLog('系统', '请输入文字内容', 'log-err')
         window.ea.sendT(text)
         pushLog('本地', '发送文本：' + text, 'log-succ')
@@ -1420,12 +1421,29 @@
      * 复制日志中的文字内容
      * @param {number} index - 日志索引
      */
-    function copyLogText(index) {
+    async function copyLogText(index) {
         const text = logData[index].msg.slice(9)  // 去掉前缀 "接收到新文字信息："
-        navigator.clipboard.writeText(text).then(() => {
-        }).catch(err => {
-            pushLog('系统', '复制失败：' + err, 'log-err')
-        })
+        // 首选主进程系统剪贴板：file:// 页面下 navigator.clipboard 常因非安全上下文被拒
+        if (window.ea && typeof window.ea.copyText === 'function') {
+            try {
+                if (await window.ea.copyText(text)) {
+                    pushLog('系统', '已复制到剪贴板', 'log-succ')
+                    return
+                }
+            } catch (err) {
+                pushLog('系统', '主进程复制失败，尝试页面复制：' + err.message, 'log-warn')
+            }
+        }
+        // 兜底：仅在主进程通道不可用时使用
+        try {
+            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+                throw new Error('当前环境不支持剪贴板 API')
+            }
+            await navigator.clipboard.writeText(text)
+            pushLog('系统', '已复制到剪贴板', 'log-succ')
+        } catch (err) {
+            pushLog('系统', '复制失败：' + (err && err.message ? err.message : err), 'log-err')
+        }
     }
 
     /**

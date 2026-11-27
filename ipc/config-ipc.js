@@ -5,7 +5,7 @@
 const fs = require('node:fs')
 const os = require('os')
 const path = require('node:path')
-const {app, dialog, shell, ipcMain} = require('electron')
+const {app, dialog, shell, ipcMain, clipboard} = require('electron')
 
 const ctx = require('../context')
 const logger = require('../logger')
@@ -78,6 +78,18 @@ function register() {
     })
 
     ipcMain.handle('get-traces', async () => ctx.db.data.traces)
+
+    // 走主进程系统剪贴板：渲染层 file:// 下 navigator.clipboard 非安全上下文，
+    // 窗口失焦或系统策略会抛 NotAllowedError，复制 PowerShell 指令时直接失败。
+    ipcMain.handle('copy-text', async (event, text) => {
+        try {
+            clipboard.writeText(String(text == null ? '' : text))
+            return true
+        } catch (err) {
+            logger.error('CONFIG', '复制文字到剪贴板失败', err)
+            return false
+        }
+    })
 
     ipcMain.handle('select-files', async () => {
         const {canceled, filePaths} = await dialog.showOpenDialog({

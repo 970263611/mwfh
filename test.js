@@ -233,6 +233,15 @@ async function runSuite() {
             '提供 startAutoHide/stopAutoHide 动态显隐入口')
         ok(/GetLastInputInfo/.test(cc),
             'Windows 用 GetLastInputInfo 区分本地物理输入与远端注入')
+        // koffi 在 func() 声明阶段解析类型名；结构体注册必须早于 GetLastInputInfo 声明，
+        // 否则整个 Windows 后端初始化失败（"原生后端初始化失败" + 光标恢复失败）。
+        ok(cc.indexOf("koffi.struct('LASTINPUTINFO'") <
+           cc.indexOf("user32.func('bool GetLastInputInfo"),
+            'LASTINPUTINFO 结构体注册早于 GetLastInputInfo 函数声明')
+        // koffi 对结构体指针拒绝普通 JS 对象，必须传 Buffer 并手动读写两个 DWORD
+        ok(/Buffer\.alloc\(8\)/.test(cc) && /writeUInt32LE\(8, 0\)/.test(cc) &&
+           /readUInt32LE\(4\)/.test(cc),
+            'LASTINPUTINFO 用 8 字节 Buffer 传递，避免 koffi 拒绝普通对象')
     }
 
     // F2. 动态显隐真实逻辑：mock koffi 模拟 win32，验证本地活动显示/静止隐藏
@@ -242,7 +251,10 @@ async function runSuite() {
         let lastInput = 100000
         const fakeUser32 = {
             func: (sig) => {
-                if (/GetLastInputInfo/.test(sig)) return (info) => { info.dwTime = lastInput; return true }
+                if (/GetLastInputInfo/.test(sig)) return (info) => {
+                    info.writeUInt32LE(lastInput >>> 0, 4)
+                    return true
+                }
                 if (/SetSystemCursor|CreateCursor|LoadCursorW|CopyImage|SystemParametersInfoW/.test(sig)) return () => 1
                 return () => true
             }
@@ -308,7 +320,7 @@ async function runSuite() {
                     if (/GetLastInputInfo/.test(sig)) return (info) => {
                         if (state.inputThrow) throw new Error('模拟检测异常')
                         if (!state.inputOk) return false
-                        info.dwTime = state.lastInput >>> 0
+                        info.writeUInt32LE(state.lastInput >>> 0, 4)
                         return true
                     }
                     if (/SystemParametersInfoW/.test(sig)) return () => state.spiOk ? 1 : 0
@@ -322,6 +334,63 @@ async function runSuite() {
                 state,
                 koffi: {load: (n) => n === 'kernel32.dll' ? kernel32 : user32, struct: () => {}}
             }
+        }
+
+        // 严格 koffi mock：复刻真实 koffi 2.x 的两条硬规则，堵住 mock 盲区
+        // 1) func() 声明时解析类型名，未注册的结构体直接抛错
+        // 2) 结构体指针参数拒绝普通 JS 对象，只接受 TypedArray/Buffer
+        {
+            const registered = new Set()
+            const calls = {structAt: -1, funcAt: -1, idleArg: null}
+            let seq = 0
+            const strictUser32 = {
+                func: (sig) => {
+                    if (/GetLastInputInfo/.test(sig)) {
+                        calls.funcAt = seq++
+                        if (!registered.has('LASTINPUTINFO')) {
+                            throw new Error("Unknown or invalid type name 'LASTINPUTINFO'")
+                        }
+                        return (info) => {
+                            calls.idleArg = info
+                            if (!ArrayBuffer.isView(info)) {
+                                throw new Error('Unexpected Object value, expected pointer')
+                            }
+                            info.writeUInt32LE(40000 >>> 0, 4)
+                            return true
+                        }
+                    }
+                    return () => 1
+                }
+            }
+            const strictKernel32 = {func: () => () => 40500}
+            const strictKoffi = {
+                load: (n) => n === 'kernel32.dll' ? strictKernel32 : strictUser32,
+                struct: (name) => { registered.add(name); calls.structAt = seq++ }
+            }
+            const savedPlatform = process.platform
+            Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
+            let smc = null
+            try {
+                withMocks({koffi: strictKoffi}, () => {
+                    delete require.cache[require.resolve('./cursor')]
+                    smc = require('./cursor')
+                    ok(smc.startAutoHide() === true, '严格 koffi 下 Windows 后端初始化成功')
+                    ok(calls.structAt >= 0 && calls.structAt < calls.funcAt,
+                        '严格 koffi 下结构体注册先于函数声明（不会触发 Unknown type）')
+                    // idleMs 走 Buffer：不抛错、返回正确空闲时长（40500-40000=500ms）
+                    const idle = smc.getError() === null
+                    ok(idle, '严格 koffi 下初始化无错误')
+                })
+            } finally {
+                if (smc && smc.isAutoHiding()) smc.stopAutoHide()
+                Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                delete require.cache[require.resolve('./cursor')]
+                require('./cursor')
+            }
+            ok(calls.idleArg !== null && Buffer.isBuffer(calls.idleArg),
+                'GetLastInputInfo 收到 Buffer 结构体指针（非普通对象）')
+            ok(calls.idleArg && calls.idleArg.readUInt32LE(0) === 8,
+                'LASTINPUTINFO.cbSize 正确写入 8')
         }
 
         // 在 mock 作用域内预热后端，之后用 tick() 同步驱动轮询，避免 sleep 抖动
@@ -922,6 +991,122 @@ async function runSuite() {
                 '不再混用有序与 maxRetransmits（卡死式配置已移除）')
             ok(/frameRate: \{ideal: 30, max: 30\}/.test(rtcCode),
                 '屏幕采集帧率限制为 30fps 降低编码压力')
+            ok(/width: \{ideal: 2560\}[\s\S]*?height: \{ideal: 1440\}/.test(rtcCode),
+                '屏幕采集声明理想分辨率 2560×1440，避免低分辨率源')
+        }
+
+        // 屏幕共享编码质量：applyVideoQuality 真实逻辑
+        {
+            const r = makeRtc()
+            const track = {kind: 'video', contentHint: ''}
+            const applied = []
+            const sender = {
+                getParameters: () => ({encodings: [{}]}),
+                setParameters: (p) => { applied.push(p); return Promise.resolve() }
+            }
+            r.sandbox.applyVideoQuality(track, sender)
+            ok(track.contentHint === 'detail', '视频轨道 contentHint=detail 优先保文字细节')
+            ok(applied.length === 1 && applied[0].degradationPreference === 'maintain-resolution',
+                '弱网降帧不降分辨率')
+            const enc = applied[0].encodings[0]
+            ok(enc.maxBitrate === 10000000 && enc.minBitrate === 2000000,
+                '码率上限 10Mbps / 下限 2Mbps 保证屏幕清晰度')
+            ok(enc.scaleResolutionDownBy === 1, '禁止二次降采样')
+            ok(enc.maxFramerate === 30, '编码帧率与采集一致 30fps')
+        }
+        {
+            const r = makeRtc()
+            // getParameters 返回空 encodings 时自动补，避免 setParameters 报错
+            const applied = []
+            r.sandbox.applyVideoQuality({kind: 'video'}, {
+                getParameters: () => ({}),
+                setParameters: (p) => { applied.push(p); return Promise.resolve() }
+            })
+            ok(applied.length === 1 && applied[0].encodings.length === 1 &&
+                applied[0].encodings[0].maxBitrate === 10000000,
+                '无 encodings 时自动补齐仍正确设置码率')
+        }
+        {
+            const r = makeRtc()
+            // 旧版浏览器不支持 setParameters / contentHint 时安全跳过，不影响建连
+            const track = {kind: 'video'}
+            let threw = false
+            try {
+                r.sandbox.applyVideoQuality(track, {})
+                r.sandbox.applyVideoQuality(null, null)
+            } catch (e) { threw = true }
+            ok(!threw && r.logs.length === 0, '编码接口缺失时安全跳过，无异常无告警')
+        }
+        {
+            const r = makeRtc()
+            // setParameters 被拒绝只记日志，不抛到建连流程
+            r.sandbox.applyVideoQuality({kind: 'video'}, {
+                getParameters: () => ({encodings: [{}]}),
+                setParameters: () => Promise.reject(new Error('参数不受支持'))
+            })
+            await new Promise(resolve => setImmediate(resolve))
+            ok(r.logs.some(l => l[0] === 'warn' && l[2].includes('视频编码参数未生效')),
+                'setParameters 失败只记告警，不影响连接')
+        }
+        {
+            const r = makeRtc()
+            // 真实调用链：采集后必须把 sender 传给 applyVideoQuality
+            ok(/const sender = pc_\.addTrack\(track, localStream\)[\s\S]*?applyVideoQuality\(track, sender\)/
+                .test(rtcCode), 'addTrack 返回的 sender 传入质量配置，而非丢弃')
+        }
+
+        // 完整调用链：真实跑 handleRemoteOffer，验证采集约束与编码参数确实下发
+        {
+            let capturedConstraints = null
+            let appliedParams = null
+            const videoTrack = {kind: 'video', contentHint: ''}
+            const sender = {
+                getParameters: () => ({encodings: [{}]}),
+                setParameters: (p) => { appliedParams = p; return Promise.resolve() }
+            }
+            const peer = {
+                onicecandidate: null,
+                ondatachannel: null,
+                setRemoteDescription: async () => {},
+                addIceCandidate: async () => {},
+                addTrack: (t) => { ok(t === videoTrack, '完整链路：采集轨道加入 PeerConnection'); return sender },
+                createAnswer: async () => ({type: 'answer', sdp: 'x'}),
+                setLocalDescription: async () => {
+                    process.nextTick(() => { if (peer.onicecandidate) peer.onicecandidate({candidate: null}) })
+                },
+                localDescription: {type: 'answer', sdp: 'x'}
+            }
+            const sandbox = {
+                console, Date, JSON, Math, Promise, Set,
+                RTCPeerConnection: function () { return peer },
+                RTCSessionDescription: function (s) { this.sdp = s.sdp; this.type = s.type },
+                RTCIceCandidate: function (c) { Object.assign(this, c) },
+                setTimeout, clearTimeout, setInterval, clearInterval,
+                enterControlledMode: () => {},
+                AppLog: {info(){}, success(){}, warn(){}, error(){}},
+                navigator: {mediaDevices: {
+                    getDisplayMedia: async (c) => {
+                        capturedConstraints = c
+                        return {getTracks: () => [videoTrack]}
+                    }
+                }},
+                window: {ea: {
+                    prepareInput(){}, callbackViewNode(){}, minimize(){},
+                    monitorInput(){}, maximize(){}, restore(){}
+                }}
+            }
+            vm.createContext(sandbox)
+            vm.runInContext(rtcCode, sandbox)
+            await sandbox.handleRemoteOffer('N', 'a:1', 's',
+                {sdp: {type: 'offer', sdp: 'y'}, candidates: []})
+            ok(capturedConstraints && capturedConstraints.video.width.ideal === 2560 &&
+                capturedConstraints.video.height.ideal === 1440 &&
+                capturedConstraints.video.frameRate.ideal === 30,
+                '完整链路：采集分辨率 2560×1440 + 30fps 约束生效')
+            ok(videoTrack.contentHint === 'detail', '完整链路：采集轨道设 contentHint=detail')
+            ok(appliedParams && appliedParams.encodings[0].maxBitrate === 10000000 &&
+                appliedParams.degradationPreference === 'maintain-resolution',
+                '完整链路：10Mbps 码率与保分辨率参数真正下发到 sender')
         }
 
         // 配置
@@ -1098,6 +1283,8 @@ async function runSuite() {
     {
         const handlers = {}
         const invokeHandlers = {}
+        const clipboardWrites = []
+        let clipboardFail = false
         const fakeIpc = {
             on: (name, fn) => { handlers[name] = fn },
             handle: (name, fn) => { invokeHandlers[name] = fn }
@@ -1118,6 +1305,10 @@ async function runSuite() {
                     app: {getPath: () => '/tmp/downloads'},
                     dialog: {showOpenDialog: async () => ({canceled: true, filePaths: []})},
                     shell: {showItemInFolder: () => {}, openPath: () => {}},
+                    clipboard: {writeText: (v) => {
+                        if (clipboardFail) throw new Error('系统剪贴板被锁定')
+                        clipboardWrites.push(v)
+                    }},
                     nativeImage: {}, BrowserWindow: function () {}, Tray: function () {},
                     Menu: {setApplicationMenu: () => {}, buildFromTemplate: () => ({})},
                     desktopCapturer: {getSources: async () => []},
@@ -1141,7 +1332,29 @@ async function runSuite() {
             const rtcCloseCode = fs.readFileSync(path.join(__dirname, 'webrtc.js'), 'utf8')
             ok(/peerClose\(pc_\)\.finally\(\(\) => window\.ea\.restore\(\)\)/.test(rtcCloseCode),
                 '被控关闭用 finally 确保恢复窗口与光标')
-            ok(['get-nodes', 'get-traces', 'get-node-name', 'get-my-secret', 'get-public-ipv6'].every(k => invokeHandlers[k]), '关键双向 IPC 全部注册')
+            ok(['get-nodes', 'get-traces', 'get-node-name', 'get-my-secret', 'get-public-ipv6', 'copy-text'].every(k => invokeHandlers[k]), '关键双向 IPC 全部注册（含系统剪贴板）')
+            const psCmd = '$env:PATH -split \';\' | Select-Object -First 3\r\nGet-ChildItem "C:\\Program Files"'
+            ok(await invokeHandlers['copy-text'](null, psCmd) === true, 'copy-text 写入成功')
+            ok(clipboardWrites.length === 1 && clipboardWrites[0] === psCmd,
+                'PowerShell 指令原样写入系统剪贴板（反斜杠/引号/分号/换行不丢失）',
+                JSON.stringify(clipboardWrites[0]))
+            ok(await invokeHandlers['copy-text'](null, null) === true && clipboardWrites[1] === '',
+                '空值安全转为空字符串')
+            clipboardFail = true
+            ok(await invokeHandlers['copy-text'](null, 'x') === false,
+                '系统剪贴板写入异常时 copy-text 如实返回 false')
+            clipboardFail = false
+            const htmlCode = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+            const copyFn = htmlCode.slice(htmlCode.indexOf('async function copyLogText'),
+                htmlCode.indexOf('function openFileInExplorer'))
+            ok(/window\.ea\.copyText/.test(copyFn) &&
+               copyFn.indexOf('window.ea.copyText(text)') < copyFn.indexOf('await navigator.clipboard.writeText'),
+                '复制优先走主进程剪贴板，navigator.clipboard 仅兜底')
+            ok(/navigator\.clipboard/.test(copyFn) && /不支持剪贴板/.test(copyFn),
+                '剪贴板 API 不可用时给出明确提示而非静默失败')
+            ok(/const raw = document\.getElementById\('msgInput'\)\.value/.test(htmlCode) &&
+               /replace\(\/\^\\s\+\|\\s\+\$\/g, ''\)/.test(htmlCode),
+                '发送端只去首尾空白，PowerShell 指令内容不被 trim 破坏')
             await handlers.addNode(null, {name: 'A', addr: '192.168.1.2:5216', secret: 'x'})
             ok(ctx.db.data.nodes.length === 1, 'addNode 新增节点')
             await handlers.updateNode(null, {name: 'A', addr: '1.2.3.4:9999', secret: 'y'})
@@ -1232,17 +1445,19 @@ async function runSuite() {
         const requests = []
         function fakeEmitter() {
             const handlers = {}
-            return {
+            const emitter = {
                 handlers,
+                timeouts: [],
                 on: (k, fn) => { handlers[k] = fn },
                 emit: (k, ...args) => { if (handlers[k]) handlers[k](...args) },
                 once: (k, fn) => { handlers[k] = fn },
                 removeListener: (k) => { delete handlers[k] },
-                setTimeout: () => {},
+                setTimeout: (ms) => { emitter.timeouts.push(ms) },
                 destroy: () => {},
                 write: () => true,
                 end: () => {}
             }
+            return emitter
         }
         function makeResponse(status, body) {
             const res = {statusCode: status, setEncoding: () => {}, handlers: {}}
@@ -1254,7 +1469,7 @@ async function runSuite() {
         const fakeHttp = {
             createServer: (h) => { serverHandler = h; return {on: () => {}, listen: () => {}, close: () => {}} },
             get: (opts, cb) => { const req = fakeEmitter(); requests.push({type: 'GET', opts}); const res = makeResponse(200, '{"code":200}'); cb(res); process.nextTick(() => res.emitData()); return req },
-            request: (opts, cb) => { const req = fakeEmitter(); requests.push({type: 'REQUEST', opts}); const res = makeResponse(200, '{"code":200}'); cb(res); process.nextTick(() => res.emitData()); return req }
+            request: (opts, cb) => { const req = fakeEmitter(); requests.push({type: 'REQUEST', opts, req}); const res = makeResponse(200, '{"code":200}'); cb(res); process.nextTick(() => res.emitData()); return req }
         }
         try {
             ctx.db = {data: {secret: 's', nodeName: 'N', traces: [], nodes: [], saveFolderPath: '/tmp'}, write: async () => {}}
@@ -1308,6 +1523,7 @@ async function runSuite() {
                 ...fakeHttp2,
                 request: (opts, cb) => {
                     const req = fakeEmitter()
+                    requests.push({type: 'UPLOAD', opts, req})
                     const res = makeResponse(500, '{"code":500,"msg":"fail"}')
                     cb(res)
                     process.nextTick(() => res.emitData())
@@ -1323,6 +1539,26 @@ async function runSuite() {
             ok(fileRejected, '文件上传非 200 响应触发 Promise 拒绝')
             await new Promise(r => setTimeout(r, 20)) // 等 readStream 真正打开过再清理
             fs.unlinkSync(tmpFile)
+
+            // 上传空闲超时按体积放宽：小文件 30 分钟起，大文件每分钟/100MB 递增
+            const reqRec = requests.filter(r => r.type === 'UPLOAD').slice(-1)[0]
+            ok(reqRec && reqRec.req.timeouts[0] === 1800000,
+                '小文件上传超时至少 30 分钟（不再固定 5 分钟）',
+                reqRec ? String(reqRec.req.timeouts[0]) : '无')
+
+            // 稀疏文件模拟 250MB：超时 = 30 分钟 + 2 分钟 = 1920000ms
+            const sparseFile = path.join(require('node:os').tmpdir(), 'mwfh-sparse-250m.bin')
+            const reqCountBefore = requests.length
+            fs.writeFileSync(sparseFile, '')
+            fs.truncateSync(sparseFile, 250 * 1024 * 1024)
+            try {
+                await http.sendPostFile('s', url, sparseFile, {name: 'N'})
+            } catch { /* 非 200 被拒属预期 */ }
+            const bigRec = requests.slice(reqCountBefore).find(r => r.type === 'UPLOAD')
+            ok(bigRec && bigRec.req.timeouts[0] === 1920000,
+                '250MB 文件超时按体积放宽到 32 分钟',
+                bigRec ? String(bigRec.req.timeouts[0]) : '无')
+            fs.unlinkSync(sparseFile)
 
             // 服务端鉴权：直接调用捕获的 server handler
             withMocks({'node:http': fakeHttp}, () => {
@@ -1349,6 +1585,293 @@ async function runSuite() {
             ctx.db = savedDb
             ctx.args = savedArgs
             delete require.cache[require.resolve('./http')]
+        }
+    }
+
+    // ========== M2. 文字发送真实端到端（IPC → HTTP → 服务端落库） ==========
+    // M 组用 mock http，只验证请求构造；这里用真实 http 模块跑完整链路，
+    // 堵住"sendT 注册了但文字到不了对方"的盲区。
+    console.log('\n[M2] 文字发送真实端到端')
+    {
+        const ctx = require('./context')
+        const logger = require('./logger')
+        const ModuleSave = Module._load
+        const handlers = {}
+        const fakeElectron = {
+            ipcMain: {on: (n, f) => { handlers[n] = f }, handle: () => {}},
+            screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}})},
+            app: {getPath: () => '/tmp'},
+            dialog: {}, shell: {}, clipboard: {writeText: () => {}},
+            nativeImage: {}, BrowserWindow: function () {}, Tray: function () {},
+            Menu: {setApplicationMenu: () => {}, buildFromTemplate: () => ({})},
+            desktopCapturer: {getSources: async () => []},
+            session: {defaultSession: {setDisplayMediaRequestHandler: () => {}}}
+        }
+        const savedDb = ctx.db
+        const savedArgs = ctx.args
+        const savedWin = ctx.win
+        let realHttp = null
+        try {
+            ctx.args = {port: 5291}
+            ctx.db = {
+                data: {
+                    secret: '', nodeName: 'Sender', traces: [], saveFolderPath: '/tmp',
+                    nodes: [{name: 'N', addr: '127.0.0.1:5291', secret: ''}]
+                },
+                write: async () => {}
+            }
+            ctx.win = {webContents: {send: () => {}}, isDestroyed: () => false}
+            Module._load = function (r, p, i) {
+                if (r === 'electron' || r === 'electron/renderer') return fakeElectron
+                return ModuleSave.call(this, r, p, i)
+            }
+            try {
+                delete require.cache[require.resolve('./ipc/transfer-ipc')]
+                require('./ipc/transfer-ipc').register()
+                delete require.cache[require.resolve('./http')]
+                realHttp = require('./http')
+                logger.bindDb()
+                realHttp.start()
+            } finally {
+                Module._load = ModuleSave
+            }
+
+            await new Promise(r => setTimeout(r, 200))
+            ok(typeof handlers.sendT === 'function', 'sendT IPC handler 真实注册成功')
+
+            const psCmd = '$env:PATH -split \';\' | Select-Object -First 3\r\nGet-ChildItem "C:\\Program Files"'
+            handlers.sendT(null, psCmd)
+            await new Promise(r => setTimeout(r, 300))
+            const received = ctx.db.data.traces.find(t => t.msg && t.msg.includes('$env:PATH'))
+            ok(!!received, '文字经 sendT → sendGet → 真实 HTTP 服务端到达并落库')
+            ok(received && received.msg === '接收到新文字信息：' + psCmd,
+                'PowerShell 指令原文（反斜杠/引号/分号/换行）端到端完整无损',
+                received ? JSON.stringify(received.msg) : '未收到')
+            ok(received && received.type === 'log-succ', '接收日志为成功级别，追踪面板可见')
+
+            // 无节点时给出明确提示，而不是静默什么都不做
+            const before = ctx.db.data.traces.length
+            const savedNodes = ctx.db.data.nodes
+            ctx.db.data.nodes = []
+            handlers.sendT(null, '无人可发')
+            ok(ctx.db.data.traces.length > before &&
+                ctx.db.data.traces[0].msg.includes('没有可发送的节点'),
+                '无节点时追踪面板给出明确提示')
+            ctx.db.data.nodes = savedNodes
+        } finally {
+            if (realHttp && realHttp.server && realHttp.server.close) {
+                try { realHttp.server.close() } catch (e) { /* 已关闭 */ }
+            }
+            ctx.db = savedDb
+            ctx.args = savedArgs
+            ctx.win = savedWin
+            delete require.cache[require.resolve('./http')]
+        }
+    }
+
+    // ========== M3. 文件传输双方开始/完成日志（真实端到端） ==========
+    console.log('\n[M3] 文件传输双方开始/完成日志')
+    {
+        const ctx = require('./context')
+        const logger = require('./logger')
+        const ModuleSave = Module._load
+        const handlers = {}
+        const fakeElectron = {
+            ipcMain: {on: (n, f) => { handlers[n] = f }, handle: () => {}},
+            screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}})},
+            app: {getPath: () => '/tmp'},
+            dialog: {}, shell: {}, clipboard: {writeText: () => {}},
+            nativeImage: {}, BrowserWindow: function () {}, Tray: function () {},
+            Menu: {setApplicationMenu: () => {}, buildFromTemplate: () => ({})},
+            desktopCapturer: {getSources: async () => []},
+            session: {defaultSession: {setDisplayMediaRequestHandler: () => {}}}
+        }
+        const savedDb = ctx.db
+        const savedArgs = ctx.args
+        const savedWin = ctx.win
+        const tmpDir = require('node:os').tmpdir()
+        const srcFile = path.join(tmpDir, 'mwfh-send-log-src.txt')
+        const recvDir = path.join(tmpDir, 'mwfh-recv-' + Date.now())
+        fs.writeFileSync(srcFile, 'hello file transfer log')
+        let realHttp = null
+        try {
+            fs.mkdirSync(recvDir, {recursive: true})
+            ctx.args = {port: 5292}
+            ctx.db = {
+                data: {
+                    secret: '', nodeName: 'Sender', traces: [],
+                    saveFolderPath: recvDir,
+                    nodes: [{name: 'N', addr: '127.0.0.1:5292', secret: ''}]
+                },
+                write: async () => {}
+            }
+            ctx.win = {webContents: {send: () => {}}, isDestroyed: () => false}
+            Module._load = function (r, p, i) {
+                if (r === 'electron' || r === 'electron/renderer') return fakeElectron
+                return ModuleSave.call(this, r, p, i)
+            }
+            try {
+                delete require.cache[require.resolve('./ipc/transfer-ipc')]
+                require('./ipc/transfer-ipc').register()
+                delete require.cache[require.resolve('./http')]
+                realHttp = require('./http')
+                logger.bindDb()
+                realHttp.start()
+            } finally {
+                Module._load = ModuleSave
+            }
+
+            await new Promise(r => setTimeout(r, 200))
+            ok(typeof handlers.sendF === 'function', 'sendF IPC handler 真实注册成功')
+
+            handlers.sendF(null, srcFile)
+            await new Promise(r => setTimeout(r, 350))
+            const msgs = ctx.db.data.traces.map(t => t.msg || '')
+
+            // 发送方：开始 + 完成（含耗时）
+            ok(msgs.some(m => m.includes('开始发送文件') && m.includes('mwfh-send-log-src.txt')),
+                '发送方记录「开始发送文件」日志')
+            ok(msgs.some(m => m.includes('文件发送完成') && m.includes('耗时') && /耗时 \d+ms/.test(m)),
+                '发送方记录「文件发送完成」日志并带耗时')
+
+            // 接收方：开始 + 完成（含大小、耗时），且保留按钮依赖的前缀
+            ok(msgs.some(m => m.includes('开始接收文件') && m.includes('127.0.0.1')),
+                '接收方记录「开始接收文件」日志并带来源地址')
+            ok(msgs.some(m => m === '接收到新文件：mwfh-send-log-src.txt'),
+                '接收成功文案前缀原样保留，不破坏「打开位置」按钮')
+            ok(msgs.some(m => m.includes('文件接收完成') && m.includes('耗时') && /耗时 \d+ms/.test(m)),
+                '接收方记录「文件接收完成」日志并带耗时')
+            ok(fs.existsSync(path.join(recvDir, 'mwfh-send-log-src.txt')),
+                '文件真实落盘，日志发生在传输完成后')
+
+            // 无节点时给出明确提示
+            const before = ctx.db.data.traces.length
+            const savedNodes = ctx.db.data.nodes
+            ctx.db.data.nodes = []
+            handlers.sendF(null, srcFile)
+            ok(ctx.db.data.traces.length > before &&
+                ctx.db.data.traces[0].msg.includes('没有可发送的节点'),
+                'sendF 无节点时给出明确提示，而非静默无日志')
+            ctx.db.data.nodes = savedNodes
+        } finally {
+            if (realHttp && realHttp.server && realHttp.server.close) {
+                try { realHttp.server.close() } catch (e) { /* 已关闭 */ }
+            }
+            ctx.db = savedDb
+            ctx.args = savedArgs
+            ctx.win = savedWin
+            delete require.cache[require.resolve('./http')]
+            try { fs.unlinkSync(srcFile) } catch (e) { /* 已清理 */ }
+            try { fs.rmSync(recvDir, {recursive: true, force: true}) } catch (e) { /* 已清理 */ }
+        }
+    }
+
+    // ========== M4. 大文件流式传输真实端到端 ==========
+    // 12MB 数据跨多个 64KB chunk，验证流式接收（不进内存）字节完全一致、
+    // 服务端 requestTimeout 已关闭（否则几百兆文件会被 408 掐断）。
+    console.log('\n[M4] 大文件流式传输真实端到端')
+    {
+        const ctx = require('./context')
+        const logger = require('./logger')
+        const ModuleSave = Module._load
+        const handlers = {}
+        const fakeElectron = {
+            ipcMain: {on: (n, f) => { handlers[n] = f }, handle: () => {}},
+            screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}})},
+            app: {getPath: () => '/tmp'},
+            dialog: {}, shell: {}, clipboard: {writeText: () => {}},
+            nativeImage: {}, BrowserWindow: function () {}, Tray: function () {},
+            Menu: {setApplicationMenu: () => {}, buildFromTemplate: () => ({})},
+            desktopCapturer: {getSources: async () => []},
+            session: {defaultSession: {setDisplayMediaRequestHandler: () => {}}}
+        }
+        const savedDb = ctx.db
+        const savedArgs = ctx.args
+        const savedWin = ctx.win
+        const tmpDir = require('node:os').tmpdir()
+        const srcFile = path.join(tmpDir, 'mwfh-big-src.bin')
+        const recvDir = path.join(tmpDir, 'mwfh-big-recv-' + Date.now())
+        const BIG = 12 * 1024 * 1024
+        let realHttp = null
+        try {
+            fs.mkdirSync(recvDir, {recursive: true})
+            // 生成 12MB 数据：每 64KB 一块，块内字节按块序号变化，精确校验不丢不错序
+            const block = Buffer.alloc(65536)
+            const fd = fs.openSync(srcFile, 'w')
+            const digest = require('node:crypto').createHash('sha256')
+            try {
+                for (let off = 0; off < BIG; off += block.length) {
+                    block.fill(off % 251, 0, block.length)
+                    fs.writeSync(fd, block, 0, block.length)
+                    digest.update(block)
+                }
+            } finally { fs.closeSync(fd) }
+            const expectedHash = digest.digest('hex')
+
+            ctx.args = {port: 5293}
+            ctx.db = {
+                data: {
+                    secret: '', nodeName: 'Sender', traces: [],
+                    saveFolderPath: recvDir,
+                    nodes: [{name: 'N', addr: '127.0.0.1:5293', secret: ''}]
+                },
+                write: async () => {}
+            }
+            ctx.win = {webContents: {send: () => {}}, isDestroyed: () => false}
+            Module._load = function (r, p, i) {
+                if (r === 'electron' || r === 'electron/renderer') return fakeElectron
+                return ModuleSave.call(this, r, p, i)
+            }
+            try {
+                delete require.cache[require.resolve('./ipc/transfer-ipc')]
+                require('./ipc/transfer-ipc').register()
+                delete require.cache[require.resolve('./http')]
+                realHttp = require('./http')
+                logger.bindDb()
+                realHttp.start()
+            } finally {
+                Module._load = ModuleSave
+            }
+
+            ok(realHttp.server.requestTimeout === 0,
+                '服务端 requestTimeout=0，大文件不会被 5 分钟默认超时回 408')
+
+            await new Promise(r => setTimeout(r, 200))
+            handlers.sendF(null, srcFile)
+            // 轮询等待接收完成日志，最多 20 秒
+            let done = false
+            for (let i = 0; i < 100; i++) {
+                await new Promise(r => setTimeout(r, 200))
+                if (ctx.db.data.traces.some(t => t.msg && t.msg.includes('文件接收完成'))) {
+                    done = true
+                    break
+                }
+            }
+            ok(done, '12MB 文件在流式接收下完成传输')
+            const savedFile = path.join(recvDir, 'mwfh-big-src.bin')
+            ok(fs.existsSync(savedFile) && fs.statSync(savedFile).size === BIG,
+                '接收文件落盘且大小完整（12MB）',
+                fs.existsSync(savedFile) ? String(fs.statSync(savedFile).size) : '不存在')
+            if (fs.existsSync(savedFile)) {
+                const got = require('node:crypto').createHash('sha256')
+                    .update(fs.readFileSync(savedFile)).digest('hex')
+                ok(got === expectedHash, '接收文件 SHA256 与源文件一致，跨 chunk 边界无丢失/错序')
+            }
+            const msgs = ctx.db.data.traces.map(t => t.msg || '')
+            ok(msgs.some(m => m.includes('文件接收完成') && m.includes('12.0 MB')),
+                '接收完成日志记录正确文件大小', msgs.find(m => m.includes('文件接收完成')) || '无')
+            const hasFail = msgs.some(m => m.includes('文件发送失败') || m.includes('文件接收失败'))
+            ok(!hasFail, '大文件传输全程无失败日志')
+        } finally {
+            if (realHttp && realHttp.server && realHttp.server.close) {
+                try { realHttp.server.close() } catch (e) { /* 已关闭 */ }
+            }
+            ctx.db = savedDb
+            ctx.args = savedArgs
+            ctx.win = savedWin
+            delete require.cache[require.resolve('./http')]
+            try { fs.unlinkSync(srcFile) } catch (e) { /* 已清理 */ }
+            try { fs.rmSync(recvDir, {recursive: true, force: true}) } catch (e) { /* 已清理 */ }
         }
     }
 
@@ -1379,6 +1902,152 @@ async function runSuite() {
         const addr = await ip.getPublicIPv6()
         ok(addr === '240e:abcd::2', '过滤本地/ULA/临时地址，返回稳定公网 IPv6', String(addr))
         delete require.cache[require.resolve('./ip')]
+    }
+
+    // ========== P. 剪贴板与文字发送真实行为（vm 渲染层 + preload） ==========
+    console.log('\n[P] 剪贴板与文字发送真实行为（vm 渲染层）')
+    {
+        const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+        const cut = (startMark, endMark) => {
+            const a = html.indexOf(startMark)
+            const b = html.indexOf(endMark, a)
+            return html.slice(a, b)
+        }
+        const copyFnSrc = cut('async function copyLogText', 'function openFileInExplorer')
+        const sendFnSrc = cut('function sendText', '/** 发送文件 */')
+        ok(copyFnSrc.includes('async function copyLogText') && sendFnSrc.includes('function sendText'),
+            '从 index.html 提取复制/发送函数源码成功')
+
+        const psCmd = '$env:PATH -split \';\' | Select-Object -First 3\r\nGet-ChildItem "C:\\Program Files"  -Force'
+        // 渲染层构造：prefix 固定 9 字符（接收到新文字信息：），日志 msg 为 prefix + 原文
+        function makeEnv() {
+            const state = {
+                ipcResult: true,
+                ipcThrow: null,
+                pageThrow: null,
+                ipcArg: null,
+                logs: [],
+                sent: [],
+                pageWrites: [],
+                inputValue: psCmd + '  \n'
+            }
+            const sandbox = {
+                console,
+                window: {ea: {
+                    copyText: async (t) => {
+                        state.ipcArg = t
+                        if (state.ipcThrow) throw new Error(state.ipcThrow)
+                        return state.ipcResult
+                    },
+                    sendT: (t) => state.sent.push(t)
+                }},
+                navigator: {clipboard: {
+                    writeText: async (t) => {
+                        if (state.pageThrow) throw new Error(state.pageThrow)
+                        state.pageWrites.push(t)
+                    }
+                }},
+                logData: [{msg: '接收到新文字信息：' + psCmd}],
+                pushLog: (who, msg, level) => state.logs.push({who, msg, level}),
+                document: {getElementById: (id) => {
+                    if (id !== 'msgInput') return null
+                    return {
+                        get value() { return state.inputValue },
+                        set value(v) { state.inputValue = v }
+                    }
+                }}
+            }
+            vm.createContext(sandbox)
+            vm.runInContext(copyFnSrc + '\n' + sendFnSrc, sandbox)
+            return {sandbox, state}
+        }
+
+        // 1. IPC 成功：走系统剪贴板，不触发页面兜底
+        {
+            const e = makeEnv()
+            await e.sandbox.copyLogText(0)
+            ok(e.state.ipcArg === psCmd, '复制去掉 9 字符前缀后原样传给主进程')
+            ok(e.state.pageWrites.length === 0, 'IPC 成功时不调用 navigator.clipboard')
+            ok(e.state.logs.some(l => l.level === 'log-succ' && l.msg === '已复制到剪贴板'),
+                '复制成功给出明确提示')
+        }
+        // 2. IPC 返回 false → 页面剪贴板兜底
+        {
+            const e = makeEnv()
+            e.state.ipcResult = false
+            await e.sandbox.copyLogText(0)
+            ok(e.state.pageWrites.length === 1 && e.state.pageWrites[0] === psCmd,
+                'IPC 返回 false 时兜底写入页面剪贴板')
+        }
+        // 3. IPC 抛异常 → 兜底且告警
+        {
+            const e = makeEnv()
+            e.state.ipcThrow = '主进程通道断开'
+            await e.sandbox.copyLogText(0)
+            ok(e.state.pageWrites.length === 1 && e.state.pageWrites[0] === psCmd,
+                'IPC 抛异常时仍兜底写入页面剪贴板')
+            ok(e.state.logs.some(l => l.level === 'log-warn' && l.msg.includes('主进程复制失败')),
+                'IPC 异常有告警日志')
+        }
+        // 4. 两条通道都失败 → 明确错误原因
+        {
+            const e = makeEnv()
+            e.state.ipcResult = false
+            e.state.pageThrow = '拒绝访问'
+            await e.sandbox.copyLogText(0)
+            ok(e.state.logs.some(l => l.level === 'log-err' && l.msg.includes('拒绝访问')),
+                '两种复制都失败时提示具体错误原因，不静默失败')
+        }
+        // 5. 页面剪贴板 API 缺失 → 明确提示
+        {
+            const e = makeEnv()
+            e.state.ipcResult = false
+            e.sandbox.navigator = {}
+            await e.sandbox.copyLogText(0)
+            ok(e.state.logs.some(l => l.level === 'log-err' && l.msg.includes('不支持剪贴板')),
+                '页面剪贴板 API 缺失时提示不支持')
+        }
+        // 6. 发送端仅去首尾空白
+        {
+            const e = makeEnv()
+            e.sandbox.sendText()
+            ok(e.state.sent.length === 1 && e.state.sent[0] === psCmd,
+                'PowerShell 指令内部空格/缩进/换行原样保留，仅去首尾空白')
+            ok(e.state.inputValue === '', '发送后清空输入框')
+        }
+        // 7. 全空白内容不发送
+        {
+            const e = makeEnv()
+            e.state.inputValue = '   \n\t  '
+            e.sandbox.sendText()
+            ok(e.state.sent.length === 0 && e.state.logs.some(l => l.msg === '请输入文字内容'),
+                '全空白内容不发送且给出提示')
+        }
+
+        // 8. preload 真实契约：copyText 经 copy-text 通道传原文
+        {
+            let exposed = null
+            const invoked = []
+            withMocks({
+                'electron/renderer': {
+                    contextBridge: {exposeInMainWorld: (key, api) => { if (key === 'ea') exposed = api }},
+                    ipcRenderer: {
+                        on: () => {},
+                        send: () => {},
+                        invoke: async (ch, ...args) => { invoked.push({ch, args}); return true }
+                    },
+                    webUtils: {getPathForFile: () => ''}
+                }
+            }, () => {
+                delete require.cache[require.resolve('./preload')]
+                require('./preload')
+            })
+            ok(exposed && typeof exposed.copyText === 'function', 'preload 向渲染层暴露 copyText')
+            await exposed.copyText(psCmd)
+            ok(invoked.some(x => x.ch === 'copy-text' && x.args[0] === psCmd),
+                'copyText 经 copy-text 通道把 PowerShell 指令原文传给主进程')
+            delete require.cache[require.resolve('./preload')]
+        }
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)

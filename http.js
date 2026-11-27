@@ -17,6 +17,7 @@ const {URL} = require('node:url')
 
 const ctx = require('./context')
 const logger = require('./logger')
+const {formatBytes} = require('./utils')
 
 /** 日期格式化为 "年月日时分"，用于分钟级动态密钥 */
 function timeKey(date) {
@@ -73,6 +74,9 @@ function parseGetParams(req) {
 
 // ========== 服务端 ==========
 
+/** 上传超时保护：默认 5 分钟会掐断几百兆文件，这里按大小动态放宽 */
+const UPLOAD_MIN_TIMEOUT = 30 * 60 * 1000   // 至少 30 分钟
+
 const server = http.createServer((req, res) => {
     if (!authorized(req)) {
         logger.debug('HTTP', '鉴权失败', req.socket.remoteAddress)
@@ -99,9 +103,13 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST') {
+        const from = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '未知来源'
+        const started = Date.now()
+        logger.info('HTTP', `开始接收文件（来自 ${from}）`)
         savePostFile(req, ctx.db.data.saveFolderPath).then(result => {
             // 保留文案前缀，渲染层据此显示"打开位置"按钮
             logger.success(result.fields.name || 'HTTP', `接收到新文件：${result.fields.fileName}`)
+            logger.info('HTTP', `文件接收完成 [${result.fields.fileName}]（${formatBytes(result.size)}，耗时 ${Date.now() - started}ms）`)
             res.end(JSON.stringify({code: 200}))
         }).catch(err => {
             logger.error('HTTP', '文件接收失败', err)
@@ -265,6 +273,8 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         const {options} = requestTarget(url)
         const fileName = path.basename(filePath)
         const boundary = `NodeFileBoundary_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
+        let fileSize = 0
+        try { fileSize = fs.statSync(filePath).size } catch { /* 交给 createReadStream 报错 */ }
 
         const req = http.request({
             ...options,
@@ -292,7 +302,10 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         })
 
         req.on('error', reject)
-        req.setTimeout(300000, () => {
+        // 大文件按体积放宽空闲超时：至少 30 分钟，每 100MB 再放宽 1 分钟，
+        // 避免弱网下几百兆文件因 socket 长时间无活动被掐断。
+        const timeout = UPLOAD_MIN_TIMEOUT + Math.floor(fileSize / (100 * 1024 * 1024)) * 60000
+        req.setTimeout(timeout, () => {
             req.destroy()
             reject(new Error('文件上传超时'))
         })
@@ -321,7 +334,11 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
 }
 
 /**
- * 接收 multipart/form-data 并落盘
+ * 流式接收 multipart/form-data 并落盘（几百兆文件不进内存）
+ *
+ * 状态机：part-head（读头部）→ part-body（写文件/读字段）→ 回到 part-head。
+ * 边界 delimiter 可能跨 chunk，尾部保留 delim.length-1 字节与下一段拼接后再判。
+ * 文件体用 createWriteStream 边收边写，内存占用恒定。
  * @param {http.IncomingMessage} req
  * @param {string} saveDir
  */
@@ -333,61 +350,148 @@ function savePostFile(req, saveDir) {
         const m = ct.match(/boundary=(.+)$/)
         if (!m) return reject(new Error('请求格式错误，非文件上传请求'))
         const boundary = Buffer.from('--' + m[1].trim())
+        // 字段间分隔符是 \r\n--boundary，文件体以 \r\n--boundary-- 收尾
+        const delim = Buffer.concat([Buffer.from('\r\n'), boundary])
 
-        const chunks = []
-        req.on('data', chunk => chunks.push(chunk))
-        req.on('end', () => {
-            const parts = splitBuffer(Buffer.concat(chunks), boundary)
-            const fields = {}
-            let fileResult = null
+        const fields = {}
+        let fileResult = null
+        let writeStream = null
+        let carry = Buffer.alloc(0)       // 跨 chunk 残留字节
+        let phase = 'head'                // head | body | done
+        let headerBuf = Buffer.alloc(0)
+        let pendingName = null
+        let pendingFile = null
+        let bodyBuf = Buffer.alloc(0)     // 仅字段值用，文件直接写盘
+        let settled = false
+        let writeQueue = Promise.resolve()
 
-            parts.forEach(rawPart => {
-                if (rawPart.length === 0) return
-                if (rawPart[0] === 0x2d && rawPart[1] === 0x2d) return
+        const fail = err => {
+            if (settled) return
+            settled = true
+            req.pause()
+            if (writeStream) writeStream.destroy()
+            reject(err)
+        }
 
-                let part = rawPart
-                if (part[0] === 0x0d && part[1] === 0x0a) part = part.slice(2)
-                const headerEnd = part.indexOf('\r\n\r\n')
-                if (headerEnd === -1) return
+        /** 串行写盘，避免 write 返回 false 后丢数据 */
+        const writeChunk = buf => {
+            if (!buf.length || !writeStream) return
+            writeQueue = writeQueue.then(() => new Promise((done, bad) => {
+                if (settled) return done()
+                writeStream.write(buf, err => err ? bad(err) : done())
+            }))
+        }
 
-                const headerStr = part.slice(0, headerEnd).toString()
-                const body = part.slice(headerEnd + 4)
-                const nameM = headerStr.match(/name="([^"]+)"/)
-                if (!nameM) return
+        const openFile = (fileName, filePath) => {
+            writeStream = fs.createWriteStream(filePath)
+            writeStream.on('error', fail)
+            fileResult = {fileName, filePath, size: 0}
+        }
 
-                const fileM = headerStr.match(/filename="([^"]+)"/)
-                if (fileM) {
-                    // 只取文件名，阻断 ../ 路径穿越
-                    const fileName = path.basename(decodeURIComponent(fileM[1]))
-                    const content = body.slice(0, body.length - 2)
-                    const filePath = path.join(saveDir, fileName)
-                    fs.writeFileSync(filePath, content)
-                    fileResult = {fileName, filePath, size: content.length}
+        /** 读一段数据：head 找 \r\n\r\n，body 找 delim */
+        const consume = () => {
+            while (!settled && phase !== 'done') {
+                if (phase === 'head') {
+                    const end = carry.indexOf('\r\n\r\n')
+                    if (end === -1) {
+                        // 头部理论上很短，超过 64KB 视为畸形请求，防止无限缓存
+                        if (carry.length > 65536) return fail(new Error('请求头过大'))
+                        return
+                    }
+                    headerBuf = Buffer.concat([headerBuf, carry.slice(0, end)])
+                    carry = carry.slice(end + 4)
+                    const headerStr = headerBuf.toString()
+                    headerBuf = Buffer.alloc(0)
+                    const nameM = headerStr.match(/name="([^"]+)"/)
+                    const fileM = headerStr.match(/filename="([^"]+)"/)
+                    pendingName = nameM ? nameM[1] : null
+                    if (fileM) {
+                        // 只取文件名，阻断 ../ 路径穿越
+                        const fileName = path.basename(decodeURIComponent(fileM[1]))
+                        openFile(fileName, path.join(saveDir, fileName))
+                        pendingFile = fileName
+                    } else {
+                        pendingFile = null
+                        bodyBuf = Buffer.alloc(0)
+                    }
+                    phase = 'body'
                 } else {
-                    fields[nameM[1]] = body.toString('utf8').trim()
+                    const idx = carry.indexOf(delim)
+                    if (idx === -1) {
+                        // 尾部保留 delim.length-1 字节，边界可能被 chunk 切断
+                        const keep = delim.length - 1
+                        const flushLen = Math.max(0, carry.length - keep)
+                        if (flushLen > 0) {
+                            const piece = carry.slice(0, flushLen)
+                            if (pendingFile) {
+                                fileResult.size += piece.length
+                                writeChunk(piece)
+                            } else if (pendingName) {
+                                bodyBuf = Buffer.concat([bodyBuf, piece])
+                            }
+                            carry = carry.slice(flushLen)
+                        }
+                        return
+                    }
+                    // 边界前的内容属于当前 part
+                    if (idx > 0) {
+                        const piece = carry.slice(0, idx)
+                        if (pendingFile) {
+                            fileResult.size += piece.length
+                            writeChunk(piece)
+                        } else if (pendingName) {
+                            bodyBuf = Buffer.concat([bodyBuf, piece])
+                        }
+                    }
+                    const after = carry.slice(idx + delim.length)
+                    if (pendingFile) {
+                        pendingFile = null
+                    } else if (pendingName) {
+                        fields[pendingName] = bodyBuf.toString('utf8').trim()
+                        pendingName = null
+                    }
+                    // 边界后是 "--"（结束）或 "\r\n"（下一个 part）
+                    if (after.slice(0, 2).toString() === '--') {
+                        phase = 'done'
+                        return
+                    }
+                    carry = after.slice(2)   // 跳过 \r\n
+                    phase = 'head'
                 }
-            })
+            }
+        }
 
-            if (!fileResult) return reject(new Error('未解析到上传文件'))
-            resolve({...fileResult, fields})
+        req.on('data', chunk => {
+            if (settled) return
+            carry = Buffer.concat([carry, chunk])
+            consume()
         })
-        req.on('error', reject)
+        req.on('end', () => {
+            if (settled) return
+            // 正常请求以 --boundary-- 结束（phase=done）；异常截断时兜底收尾已写内容
+            if (!fileResult) return fail(new Error('未解析到上传文件'))
+            const done = () => {
+                if (settled) return
+                settled = true
+                resolve({...fileResult, fields})
+            }
+            const close = () => {
+                if (writeStream) writeStream.end(done)
+                else done()
+            }
+            writeQueue.then(close, fail)
+        })
+        req.on('error', fail)
+        req.on('aborted', () => fail(new Error('文件接收被中断')))
     })
 }
 
-/** 按分隔符切割 Buffer，行为对齐 String.split */
-function splitBuffer(buffer, separator) {
-    const parts = []
-    let offset = 0, idx
-    while ((idx = buffer.indexOf(separator, offset)) !== -1) {
-        parts.push(buffer.slice(offset, idx))
-        offset = idx + separator.length
-    }
-    parts.push(buffer.slice(offset))
-    return parts
-}
-
 // ========== 生命周期 ==========
+
+// Node 18+ 默认 requestTimeout=300000（5 分钟），大文件传不完就回 408 并断连。
+// 设为 0 关闭整体请求超时，改用客户端 socket 空闲超时保护，避免误伤几百兆文件。
+server.requestTimeout = 0
+server.headersTimeout = 120000   // 请求头 2 分钟足够，防慢速头攻击
 
 server.on('error', err => {
     logger.error('HTTP', '传输服务异常', err)
@@ -419,4 +523,4 @@ function start() {
     }
 }
 
-module.exports = {start, sendGet, sendPostFile, sendPutRtc}
+module.exports = {start, sendGet, sendPostFile, sendPutRtc, server}

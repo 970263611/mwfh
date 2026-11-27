@@ -80,6 +80,7 @@ contextBridge.exposeInMainWorld('ea', {
     getSaveFolderPath: () => ipcRenderer.invoke('get-save-folder-path'),
     getNodeName: () => ipcRenderer.invoke('get-node-name'),
     getTraces: () => ipcRenderer.invoke('get-traces'),
+    copyText: (text) => ipcRenderer.invoke('copy-text', text),
     selectFiles: () => ipcRenderer.invoke('select-files'),
     selectSaveFolder: () => ipcRenderer.invoke('select-save-folder'),
     getMySecret: () => ipcRenderer.invoke('get-my-secret'),
