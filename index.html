@@ -898,11 +898,8 @@
 
     // ========== IPC 事件监听 ==========
 
-    /** 主进程推送追踪日志 */
-    window.ea.onTraceShow((trace) => {
-        window.ea.addTrace(trace)
-        renderLog()
-    })
+    /** 主进程推送追踪日志刷新信号（日志已由主进程落库，此处只刷新界面） */
+    window.ea.onTraceShow(() => renderLog())
 
     /** 主进程推送 RTC offer（被控端收到对方请求） */
     window.ea.rtcRecv(async (payload) => {
@@ -1207,9 +1204,9 @@
             pushLog('系统', `已断开与节点【${currentWatchTarget?.name}】的观看连接`, 'log-succ')
             currentWatchTarget = null
             remoteScreen = null
-            // 关闭 PeerConnection 和键鼠监听
-            rtcPcClose()
+            // 先释放被控端按键（通道仍 open），再关闭连接
             monitorDestroy()
+            rtcPcClose()
         }
     }
 
@@ -1230,6 +1227,8 @@
         const mask = document.getElementById('controlledScreenMask')
         mask.classList.remove('show')
         pushLog('系统', '已断开远程控制连接', 'log-succ')
+        // 释放所有按键并停止注入器，避免断开后按键卡死
+        window.ea.stopInput()
         // 关闭 PeerConnection
         rtcPc_Close()
     }

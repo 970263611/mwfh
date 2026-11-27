@@ -1,7 +1,193 @@
-# MWFH（全家人身体健康）
+# MWFH
 
-[![996.icu](https://img.shields.io/badge/link-996.icu-red.svg)](https://996.icu)
+轻量远程控制与文件传输工具，基于 Electron，支持 Windows / macOS / Linux（含 UOS）。
 
-远程控制软件，支持Windows、Mac、Linux
- 
-[![LICENSE](https://img.shields.io/badge/license-Anti%20996-blue.svg)](https://github.com/996icu/996.ICU/blob/master/LICENSE)
+## 功能
+
+- 文字与文件传输（HTTP 信令，动态密钥鉴定）
+- 远程观看对方屏幕（WebRTC）
+- 远程键鼠控制（DataChannel 传 16bit 量化坐标，本地 koffi 同步注入）
+- 被控时光标智能显隐：本地鼠标静止 3 秒自动隐藏，本地一动立即显示；远端控制端移动鼠标不会误触发显示，断开自动恢复
+- 光标显隐与键鼠注入均基于 koffi FFI，无 C++ 编译产物
+- 日志只落本地数据库与页面追踪面板，终端与开发者控制台均静默
+
+## 环境要求
+
+- Node.js 18+（含 npm）
+- Windows 10+ / macOS 11+ / Linux X11 会话（UOS 需 X11，Wayland 下光标隐藏不可用）
+- 依赖安装：
+
+```bash
+npm install
+```
+
+## 启动
+
+```bash
+npm run dev
+```
+
+部分环境需要关闭沙箱：
+
+```bash
+env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS npx electron . --no-sandbox --disable-gpu
+```
+
+UOS / Linux 需指定 X11：
+
+```bash
+npm run dev-uos
+```
+
+> WorkBuddy 等宿主会注入 `ELECTRON_RUN_AS_NODE` 与 `NODE_OPTIONS`，导致 Electron 被当纯 Node 运行、打包器被拦截。遇到 `ipcMain is not defined` 或打包卡死时，命令前置 `env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS`。
+
+## 启动参数
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `--port=<端口>` | HTTP 信令与文件传输监听端口 | `5216` |
+| `--dbDir=<目录>` | 数据库与日志存放目录（驼峰写法） | 系统应用数据目录下的 `mwfh` |
+| `--debug` | 开启调试级日志（仅内存，不落库） | 关 |
+
+参数支持 `--key=value` 与 `--key value` 两种写法。数据目录默认位置：
+
+- Windows：`%LOCALAPPDATA%\mwfh`
+- macOS：`~/Library/Application Support/mwfh`
+- Linux：`~/.local/share/mwfh`（或 `$XDG_DATA_HOME/mwfh`）
+
+## 使用流程
+
+两端各自启动程序，先设置通讯密钥（两端一致），再配置节点：
+
+1. **设置本机名称**：用于对方节点列表显示。
+2. **设置通讯密钥**：留空则不鉴权；设置后双方需一致。
+3. **添加节点**：填入对方地址与端口，例如 `192.168.1.20:5216`。
+4. **观看 / 控制**：在节点列表点"观看"或"控制"。控制模式下鼠标在观看画面内移动即映射到对方屏幕。
+5. **被控**：对方发起连接后自动进入被控模式，窗口最小化；本机鼠标静止 3 秒后光标自动隐藏，本地一动鼠标立即显示（随时可接管），对方断开后恢复。远端控制端移动鼠标属于注入事件，不会让本机光标显现。
+6. **传文件**：选中文件发送到节点，接收路径可在设置里改（留空用系统下载目录）。
+
+画面按 `object-fit: contain` 等比显示，黑边区域不产生坐标，鼠标移到画面有效区即可精确映射。
+
+### 键鼠注入后端
+
+项目用 `koffi` 直接调系统 API，不再依赖 nut.js / libnut 原生 addon：
+
+| 平台 | 鼠标定位 | 按键与滚轮 |
+|---|---|---|
+| Windows | `user32.dll!SetCursorPos` | `mouse_event` / `keybd_event` |
+| macOS | `CGWarpMouseCursorPosition` | `CGEventCreateMouseEvent` / `CGEventPost` |
+| Linux | `libXtst!XTestFakeMotionEvent` | `XTestFakeButtonEvent` / `XTestFakeKeyEvent` |
+
+对比 nut.js：无需随包携带三端 libnut 预编译二进制（Electron 42 ABI 易踩坑），注入为同步 syscall，无 Promise 排队；鼠标移动从采集到注入只有一次浮点乘法。
+
+传输侧：坐标量化为 `0..65535` 整数（`qx/qy`），1920 宽下每级 0.029px；移动采用尾随节流（默认约 83fps，窗口内只发末次坐标），每个事件带单调序号 `s` 防止乱序回退。DataChannel 拆为两条：**控制通道**（点击/按键/心跳/释放）`ordered:true` 可靠有序，必达且不乱序；**移动通道**（移动/滚轮）`ordered:false, maxRetransmits:0` 无序不可靠，过期包直接丢弃。移动通道未 open 时首个移动退回控制通道。切勿把 `ordered:true` 与 `maxRetransmits:0` 混用——丢包后有序通道队头阻塞，SCTP 缓冲堆积会导致点击失效与画面卡顿。屏幕采集限制 30fps 降低编码压力。
+
+远端注入的 `mouse_event`/`keybd_event`（Linux XTest）会刷新系统"最后输入时间"，被动态显隐误判为本地活动导致光标冒出。注入前由 IPC 调用 `noteInjectedInput()` 记录空闲基准，600ms 抑制窗口内把空闲时长钳制到基准值；注入停止后本地用户动鼠标立即恢复显示。
+
+坐标系：Windows 被控端用 `GetSystemMetrics(SM_CXSCREEN/CYSCREEN)` 取主屏物理像素，与 `SetCursorPos` 的 DPI-aware 坐标一致；125%/150% 缩放下不会因 Electron 返回的 DIP 尺寸而按比例偏移。macOS 的 `CGWarpMouseCursorPosition` 用逻辑点，不乘 `scaleFactor`；Linux XTest 用物理像素，按 `scaleFactor` 换算。
+
+建连侧：ICE 静默 200ms / 最长 1200ms 结束收集；被控端收到请求即预热注入器并显示提示，不等系统选屏弹窗；心跳检测周期 200ms、超时 2000ms。
+
+## 打包
+
+```bash
+npm run build:win      # Windows：nsis + zip
+npm run build:mac      # macOS：dmg + zip
+npm run build:linux    # Linux：deb(x64/arm64) + rpm + zip
+npm run build:uos      # UOS：deb(x64/arm64)
+```
+
+macOS 交叉打 Linux 包时需设置镜像与本地工具集：
+
+```bash
+env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS \
+  ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
+  ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ \
+  LINUX_TOOLS_MAC_PATH=$HOME/Library/Caches/electron-builder/linux-tools-mac@1.0.0/toolset/linux-tools-mac \
+  npm run build:uos
+```
+
+产物在 `dist/`。asar 内含全部 JS 模块，`koffi` 的三端预编译二进制在 `asar.unpacked` 中。
+
+## 测试
+
+单一测试入口 `test.js`，纯 Node 运行，无需 GUI、无需额外参数：
+
+```bash
+node test.js                    # 全部自动化断言（197 项）
+node test.js cursor check       # 诊断光标后端是否可用
+node test.js cursor watch 15    # 隐藏光标 15 秒供肉眼验证，到时自动恢复
+node test.js cursor status      # 查询光标当前状态
+```
+
+自动化断言按模块分组，共 197 项：
+
+- **A 参数解析**：`--key=value` / `--key value` / 无值开关 / 畸形参数
+- **B 工具函数**：地址补协议头、`getMac()`
+- **C 主进程日志**：分级落库、中文详情、Error 序列化、终端静默
+- **D 渲染层日志**：`AppLog` 与 `pushLog` 共用链路、模块名中文化、刷新触发
+- **E 数据库初始化**：多级目录创建、`db.json` 生成、默认字段
+- **F 光标显隐**：`hide/show` 幂等、状态机、错误查询、异常兜底恢复；Windows 备份必须为独立副本（`CopyImage` flags=0，避免共享句柄失效导致恢复失败）、透明掩码全 0、操作错误可由 `getError()` 查询
+- **F2 动态显隐**（mock win32 后端跑真实逻辑）：进入被控时本地正活动不隐藏、静止超阈值自动隐藏、本地移动立即显示、退出被控停定时器并恢复、停止后不再自动隐藏
+- **F3 显隐边界与容错**（同步驱动轮询）：进入时已静止立即隐藏、`startAutoHide` 幂等不重复建定时器、800~3000ms 中间态保持不闪回、`GetLastInputInfo` 失败视为活动、单轮异常不中断轮询、`GetTickCount` 32 位回绕按无符号差值、未启动时停止安全
+- **F4 恢复失败可见性**：系统光标方案重载失败时 `show()` 如实返回 false、错误写入 `getError()`、隐藏状态被清空不卡死
+- **F5 macOS HID 检测**：空闲检测参数固定为 HID 系统状态 + 任意事件，排除注入事件误判
+- **F6 Linux 回退**：缺少 `libXss` 时空闲时间恒为 0，光标保持显示不卡隐藏态
+- **F7 注入基准**：注入刷新系统时间戳后光标持续隐藏、连续注入不冒出光标；IPC `monitorInput` 在播放前先记录空闲基准
+- **G 被控端映射**：16bit 量化到像素、越界 clamp、无插值队列、单调序号去重防位置回退、鼠标按键/滚轮/键盘映射、未知键码忽略、三端共用滚轮方向换算（向下滚→负向、限幅、抖动过滤、非法值兜底）；Windows DPI 缩放按物理像素映射（后端 `GetSystemMetrics` 优先，无该接口时按 `scaleFactor` 回退）
+- **H 主控端归一化**：无黑边 / 上下黑边 / 左右黑边 / 边界 clamp、尾随节流只发末次坐标、滚轮/移动/键盘采集、修饰键掩码、重复键忽略、失焦 `releaseAll`、元数据重算
+- **I 端到端闭环**：主控归一化输出直接喂给被控映射，六个场景像素精确命中
+- **J WebRTC**：RTC 配置、心跳消息消费、握手宽限、`bye` 即时断开、防重入、ICE 收集与 200ms 静默 / 1200ms 兜底、注入器预热早于选屏、双通道分流（点击/按键走可靠控制通道、移动/滚轮走不可靠通道、未就绪退回）、30fps 帧率限制、数据通道 open 状态
+- **O 完整消息流**：采集对象 → DataChannel JSON 序列化 → 心跳过滤 → IPC 解析 → 注入落点全链路一致；跨序列化序号去重；断开时释放所有按住的键鼠
+- **K IPC 装配**：关键处理器注册（含 `prepareInput/stopInput/monitorInput`）、`monitorInput` 注入前先记空闲基准、`minimize` 启动动态显隐、`restore`/`stopInput` 兜底停止并恢复光标、被控关闭用 `finally` 保证恢复窗口与光标、节点增删改、追踪日志增删、配置读写
+- **L 窗口控制**：`minimize/restore/maximize/unmaximize/showWindow/toggleWindow`、无窗口安全返回
+- **M HTTP**：`sendGet/sendPutRtc/sendPostFile` 请求构造、分钟密钥、IPv6 方括号、非 200 拒绝（含文件上传真实时序）；服务端鉴权与路由分发
+- **N 公网 IPv6**：本地/ULA/临时地址过滤，稳定公网地址优选
+
+测试通过 mock 加载项目真实模块，不修改产品代码、不产生持久化副作用，可放心在每次改动后重复运行。
+
+> 自动化断言验证的是 API 调用与坐标数学闭环。macOS `CGDisplayHideCursor` 是否肉眼级消失，需用 `node test.js cursor watch 15` 在真机确认；两端实际 WebRTC 传输延迟需双机联调确认。
+
+## 日志
+
+日志统一走 `logger.js`（主进程）与 `renderer-logger.js`（渲染层），分级为中文：
+
+```text
+[2026-11-26 23:25:33] [信息] 【主程序】 程序启动（平台=darwin，已打包=关）
+```
+
+- 真相源：`<dbDir>/db.json` 的 `traces` 数组
+- 查看入口：应用内"追踪面板"
+- 终端与 F12 控制台：不输出
+
+## 目录结构
+
+```text
+main.js              入口与生命周期编排
+context.js           共享上下文（app/win/db/args/ipv6/quitting）
+args.js              命令行参数解析
+logger.js            主进程分级日志（落库 + 推页面）
+renderer-logger.js   渲染层分级日志
+db.js                lowdb 数据持久化
+http.js              HTTP 信令与文件传输
+message.js           IPC 注册中心
+ipc/                 按职责拆分的 IPC 处理器
+  node-ipc.js         节点管理
+  config-ipc.js       配置、文件选择、追踪日志
+  transfer-ipc.js     文件传输
+  rtc-ipc.js          RTC 信令
+  system-ipc.js       窗口与键鼠控制
+webrtc.js            PeerConnection / DataChannel / 心跳保活
+monitor.js           主控端键鼠采集与归一化
+input.js             被控端键鼠注入（koffi FFI）
+cursor.js            koffi 跨平台光标显隐
+window-manager.js    窗口、托盘、屏幕捕获
+utils.js             工具函数
+index.html           页面与内联逻辑
+preload.js           contextBridge 安全桥接
+test.js              统一测试入口
+```
+
+## 许可证
+
+MIT

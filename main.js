@@ -39,6 +39,7 @@ app.whenReady().then(async () => {
     try {
         // 数据库必须先读完，再开放 IPC 与网络服务
         ctx.db = await dbManager.start(ctx.args)
+        logger.bindDb()
         logger.info('MAIN', '数据库加载完成')
 
         const win = windows.createWindow()
@@ -61,6 +62,7 @@ app.whenReady().then(async () => {
 // 真正退出时放行窗口关闭，并兜底恢复可能被隐藏的光标
 app.on('before-quit', () => {
     ctx.quitting = true
+    cursor.stopAutoHide()
     if (cursor.isHidden()) cursor.show()
     logger.info('MAIN', '程序退出')
     logger.unbindWindow()

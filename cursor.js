@@ -1,45 +1,132 @@
-const koffi = require('koffi')
-const logger = require('./logger')
+'use strict'
 
 /**
- * 跨平台鼠标光标显隐模块（koffi FFI，无 C++ 编译产物）
+ * 跨平台鼠标光标显隐模块（koffi FFI，无 C++ 原生编译产物）
+ *
+ * 核心行为：被控端本地鼠标静止时隐藏光标，本地鼠标一动立即显示。
+ * 远端注入的鼠标移动不会更新系统"最后用户输入时间"，因此不会被误判为本地活动，
+ * 被控时光标仍可保持隐藏；本地用户随时动一下鼠标即可看见光标并接管。
  *
  * 三端实现：
- *   Windows — user32.dll  ShowCursor(bool)  引用计数，需成对调用到阈值
- *   macOS   — CoreGraphics CGDisplayHideCursor / CGDisplayShowCursor
- *   Linux   — X11 XFixesHideCursor / XFixesShowCursor（root window）
- *             无 XFixes 时回退 XDefineCursor 透明光标
+ *   Windows — user32.dll  SetSystemCursor 全局透明光标 + GetLastInputInfo 判断本地活动
+ *   macOS   — CoreGraphics CGDisplayHideCursor/ShowCursor
+ *              + CGEventSourceSecondsSinceLastEventType(HID 状态) 判断本地活动
+ *   Linux   — X11 XFixesHideCursor/ShowCursor（无 XFixes 回退透明光标）
+ *              + XScreenSaverQueryInfo().idle 判断本地活动
  *
- * 对外 API：hide() / show() / isHidden() / getError()
- * 幂等：hide/show 内部按 state 去重，避免引用计数被重复扣增导致光标卡死。
+ * 对外 API：
+ *   hide() / show() / isHidden() / getError()
+ *   startAutoHide() / stopAutoHide() / isAutoHiding() —— 被控模式动态显隐
+ *
+ * Windows 关键点：SetSystemCursor 会销毁传入的句柄，原光标必须先复制出独立句柄；
+ * CopyImage 的 LR_COPYRETURNORG(4) 只返回系统共享句柄，替换后失效，必须传 0。
+ * show() 额外调用 SystemParametersInfo(SPI_SETCURSORS) 从注册表方案整体重载，
+ * 保证任何时刻本地一动鼠标，光标必定恢复，不依赖进程内备份句柄。
  */
 
-let backend = null        // 当前平台后端 { hide, show }
-let hidden = false        // 光标是否已被本模块隐藏
-let initError = null      // 初始化错误（库缺失等），供日志排查
+const logger = require('./logger')
 
-/** 创建 Windows 后端：ShowCursor 为引用计数，计数 <0 隐藏、>=0 显示 */
+let koffi = null          // koffi 懒加载
+let backend = null        // 当前平台后端 { hide, show, idleMs }
+let hidden = false        // 光标是否已被本模块隐藏
+let initError = null      // 初始化错误（库缺失等）
+let opError = null        // 最近一次 hide/show 的操作错误
+let autoTimer = null      // 动态显隐轮询定时器
+let injectIdleFloor = 0   // 注入前记录的本地空闲时长（毫秒）
+let injectSuppressUntil = 0 // 注入时间基准被刷新后的抑制截止时刻
+
+const POLL_MS = 200       // 检测周期 200ms
+const ACTIVE_MS = 800     // 800ms 内有本地物理输入视为"正在活动"
+const IDLE_HIDE_MS = 3000 // 静止超过 3 秒自动隐藏
+
+/** 创建 Windows 后端：SetSystemCursor 全局隐藏 + GetLastInputInfo 判断本地活动 */
 function createWinBackend() {
     const user32 = koffi.load('user32.dll')
-    const ShowCursor = user32.func('int ShowCursor(bool bShow)')
+    const kernel32 = koffi.load('kernel32.dll')
+    const CreateCursor = user32.func(
+        'void* CreateCursor(void* hInst, int xHotSpot, int yHotSpot, int nWidth, int nHeight, void* pvANDPlane, void* pvXORPlane)'
+    )
+    const LoadCursorW = user32.func('void* LoadCursorW(void* hInstance, uintptr_t lpCursorName)')
+    const CopyImage = user32.func('void* CopyImage(void* hImage, uint32_t uType, int cx, int cy, uint32_t fuFlags)')
+    const SetSystemCursor = user32.func('bool SetSystemCursor(void* hcur, uint32_t id)')
+    const SystemParametersInfoW = user32.func(
+        'bool SystemParametersInfoW(uint32 uiAction, uint32 uiParam, void* pvParam, uint32 fuWinIni)'
+    )
+    const GetLastInputInfo = user32.func('bool GetLastInputInfo(LASTINPUTINFO* plii)')
+    const GetTickCount = kernel32.func('uint32 GetTickCount()')
+    koffi.struct('LASTINPUTINFO', {cbSize: 'uint32', dwTime: 'uint32'})
 
-    // 目标计数：隐藏压到 -1，显示抬回 0；guard 防止极端环境死循环
-    function driveTo(target) {
-        let count = 0
-        let guard = 0
-        while ((target < 0 ? count >= 0 : count < 0) && guard++ < 64) {
-            count = ShowCursor(target < 0 ? false : true)
-        }
-        return guard < 64
-    }
+    // SPI_SETCURSORS=0x0057：从 HKCU\Control Panel\Cursors 方案整体重载系统光标
+    const SPI_SETCURSORS = 0x0057
+    const SPIF_UPDATEINIFILE = 0x01
+    const SPIF_SENDCHANGE = 0x02
+
+    // 覆盖全部系统光标形态，避免输入框(IBeam)、等待(Wait)、边缘缩放等场景露出箭头
+    const cursorIds = [
+        32512, 32513, 32514, 32515, 32516,
+        32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650
+    ]
+    // 1x1 单色位图：AND=0 / XOR=0 => 屏幕像素原样保留，真正不可见；
+    // AND=0xff/XOR=0 是 1x1 黑点，浅色背景上会露出来。每行按 DWORD 对齐共 4 字节。
+    const andPlane = new Uint8Array([0, 0, 0, 0])
+    const xorPlane = new Uint8Array([0, 0, 0, 0])
+    let saved = []
+    let winError = null
 
     return {
-        hide: () => driveTo(-1),
-        show: () => driveTo(0)
+        hide: () => {
+            if (saved.length) return true
+            winError = null
+            let ok = false
+            for (const id of cursorIds) {
+                const origin = LoadCursorW(null, id)
+                if (!origin) continue
+                // fuFlags=0 让系统复制出独立句柄。LR_COPYRETURNORG(4) 返回系统共享句柄，
+                // SetSystemCursor 替换后该句柄失效，恢复时传回去会失败，指针永久透明。
+                const backup = CopyImage(origin, 2, 0, 0, 0)
+                const blank = CreateCursor(null, 0, 0, 1, 1, andPlane, xorPlane)
+                if (!backup || !blank) continue
+                if (SetSystemCursor(blank, id)) {
+                    saved.push({id, backup})
+                    ok = true
+                }
+            }
+            if (!ok) winError = '系统光标替换失败：未取得任何可恢复的原始光标'
+            opError = winError
+            return ok
+        },
+        show: () => {
+            let ok = true
+            for (const {id, backup} of saved) {
+                if (!SetSystemCursor(backup, id)) ok = false
+            }
+            const count = saved.length
+            saved = []
+            // 从注册表方案整体重载，兜底备份句柄失效或跨进程残留的透明状态。
+            const reloaded = SystemParametersInfoW(
+                SPI_SETCURSORS, 0, null, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+            )
+            if (!reloaded) ok = false
+            winError = ok ? null : `系统光标恢复失败：${count} 个备份句柄失效或方案重载失败`
+            opError = winError
+            return ok
+        },
+        /**
+         * 自上次本地物理输入（鼠标/键盘）以来的毫秒数。
+         * GetLastInputInfo 只统计真实用户输入，SetCursorPos 注入不会更新它，
+         * 因此能可靠区分"本地用户动鼠标"与"远端控制端动鼠标"。
+         */
+        idleMs: () => {
+            const info = {cbSize: 8, dwTime: 0}
+            if (!GetLastInputInfo(info)) return 0
+            // GetTickCount 与 dwTime 都是 32 位毫秒，差值用无符号处理回绕
+            return (GetTickCount() - info.dwTime) >>> 0
+        },
+        getError: () => winError
     }
 }
 
-/** 创建 macOS 后端：CGDisplayHideCursor/ShowCursor 按屏幕作用 */
+/** 创建 macOS 后端：CGDisplayHideCursor/ShowCursor + HID 空闲时间 */
 function createMacBackend() {
     const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
     const CGMainDisplayID = cg.func('uint32_t CGMainDisplayID()')
@@ -48,8 +135,13 @@ function createMacBackend() {
     )
     const CGDisplayHideCursor = cg.func('void CGDisplayHideCursor(uint32_t display)')
     const CGDisplayShowCursor = cg.func('void CGDisplayShowCursor(uint32_t display)')
+    const CGEventSourceSecondsSinceLastEventType = cg.func(
+        'double CGEventSourceSecondsSinceLastEventType(int sourceState, uint32_t eventType)'
+    )
+    // kCGEventSourceStateHIDSystemState=1，kCGAnyInputEventType=0x7fffffff：只看物理 HID 输入
+    const kHIDSystemState = 1
+    const kAnyInputEventType = 0x7fffffff
 
-    /** 枚举在线屏幕，失败则退化为仅主屏 */
     function listDisplays() {
         const ids = new Uint32Array(16)
         const count = new Uint32Array(1)
@@ -66,21 +158,47 @@ function createMacBackend() {
         show: () => {
             for (const d of listDisplays()) CGDisplayShowCursor(d)
             return true
-        }
+        },
+        idleMs: () => Math.max(0, CGEventSourceSecondsSinceLastEventType(
+            kHIDSystemState, kAnyInputEventType
+        ) * 1000)
     }
 }
 
-/** 创建 Linux/X11 后端：优先 XFixes，缺失时回退透明光标 */
+/** 创建 Linux/X11 后端：优先 XFixes + XScreenSaver 空闲时间，缺失时回退透明光标 */
 function createLinuxBackend() {
     const x11 = koffi.load('libX11.so.6')
     const XOpenDisplay = x11.func('void* XOpenDisplay(char* name)')
     const XDefaultRootWindow = x11.func('uintptr_t XDefaultRootWindow(void* display)')
     const XFlush = x11.func('int XFlush(void* display)')
-    const XCloseDisplay = x11.func('int XCloseDisplay(void* display)')
 
     const display = XOpenDisplay(null)
     if (!display) throw new Error('无法打开 X11 显示（检查 DISPLAY 或 Wayland 会话）')
     const root = XDefaultRootWindow(display)
+
+    // 空闲时间：XScreenSaverQueryInfo().idle 是用户输入空闲毫秒，注入移动不更新
+    let idleMs = () => 0
+    try {
+        const xss = koffi.load('libXss.so.1')
+        koffi.struct('XScreenSaverInfo', {
+            display: 'void*',
+            window: 'uintptr_t',
+            state: 'int',
+            idle: 'uintptr_t',
+            event_mask: 'uintptr_t',
+            event_type: 'int'
+        })
+        const XScreenSaverQueryInfo = xss.func(
+            'int XScreenSaverQueryInfo(void* display, uintptr_t window, XScreenSaverInfo* info)'
+        )
+        idleMs = () => {
+            const info = {}
+            if (XScreenSaverQueryInfo(display, root, info) === 0) return 0
+            return Number(info.idle || 0)
+        }
+    } catch (e) {
+        // libXss 缺失时退化：idleMs 返回 0，光标保持显示，不会卡在隐藏态
+    }
 
     // 方案 A：XFixes 扩展，隐藏/显示语义明确
     try {
@@ -89,7 +207,8 @@ function createLinuxBackend() {
         const XFixesShowCursor = xfixes.func('void XFixesShowCursor(void* display, uintptr_t window)')
         return {
             hide: () => { XFixesHideCursor(display, root); XFlush(display); return true },
-            show: () => { XFixesShowCursor(display, root); XFlush(display); return true }
+            show: () => { XFixesShowCursor(display, root); XFlush(display); return true },
+            idleMs
         }
     } catch (e) {
         // 方案 B：1x1 全 0 位图做透明光标，覆盖 root window
@@ -104,13 +223,14 @@ function createLinuxBackend() {
     const XDefineCursor = x11.func('int XDefineCursor(void* display, uintptr_t window, uintptr_t cursor)')
     const XUndefineCursor = x11.func('int XUndefineCursor(void* display, uintptr_t window)')
 
-    const blankPixels = new Uint8Array(1)   // 1bit 深度，1x1 全 0 = 全透明
+    const blankPixels = new Uint8Array(1)
     const bitmap = XCreateBitmapFromData(display, root, blankPixels, 1, 1)
     const blankCursor = XCreatePixmapCursor(display, bitmap, bitmap, null, null, 0, 0)
 
     return {
         hide: () => { XDefineCursor(display, root, blankCursor); XFlush(display); return true },
-        show: () => { XUndefineCursor(display, root); XFlush(display); return true }
+        show: () => { XUndefineCursor(display, root); XFlush(display); return true },
+        idleMs
     }
 }
 
@@ -118,6 +238,7 @@ function createLinuxBackend() {
 function ensureBackend() {
     if (backend) return backend
     try {
+        if (!koffi) koffi = require('koffi')
         switch (process.platform) {
             case 'win32': backend = createWinBackend(); break
             case 'darwin': backend = createMacBackend(); break
@@ -136,10 +257,10 @@ function ensureBackend() {
 function hide() {
     const b = ensureBackend()
     if (!b) return false
-    if (!hidden) {
-        if (!b.hide()) return false
-        hidden = true
-    }
+    if (hidden) return true
+    opError = null
+    if (!b.hide()) return false
+    hidden = true
     return true
 }
 
@@ -147,11 +268,81 @@ function hide() {
 function show() {
     const b = ensureBackend()
     if (!b) return false
-    if (hidden) {
-        if (!b.show()) return false
-        hidden = false
+    if (!hidden) return true
+    opError = null
+    const ok = b.show()
+    // saved 句柄已在后端释放，无论部分恢复是否成功都必须清状态，
+    // 否则后续 hide() 会被 hidden=true 挡住，光标卡在异常态。
+    hidden = false
+    return ok
+}
+
+/**
+ * 远端键鼠注入前调用：记录本地真实空闲基准并开启抑制窗口。
+ *
+ * Windows 的 mouse_event/keybd_event、Linux 的 XTest 会刷新系统"最后输入时间"，
+ * 若不抑制，动态显隐会把远端注入误判为"本地用户动了鼠标"而把光标露出来。
+ * 抑制窗口内把 idleMs 钳制到注入前基准，注入停下 600ms 后自动恢复真实检测，
+ * 本地用户随时可以动鼠标接管。
+ */
+function noteInjectedInput() {
+    const b = ensureBackend()
+    if (!b || typeof b.idleMs !== 'function') return
+    const now = Date.now()
+    // 窗口内系统时间戳已被上一次注入刷新，重读只会得到小值，必须保留首次基准
+    if (now >= injectSuppressUntil) {
+        try { injectIdleFloor = b.idleMs() } catch (e) { injectIdleFloor = IDLE_HIDE_MS }
     }
+    injectSuppressUntil = now + 600
+}
+
+/** 取对动态显隐可见的空闲时长：注入窗口内钳制到注入前基准 */
+function effectiveIdleMs(b) {
+    if (!b || typeof b.idleMs !== 'function') return 0
+    let ms = 0
+    try { ms = b.idleMs() } catch (e) { return 0 }
+    if (Date.now() < injectSuppressUntil && ms < injectIdleFloor) return injectIdleFloor
+    return ms
+}
+
+/**
+ * 启动被控模式的动态显隐：本地物理鼠标静止超过 3 秒隐藏，一动立即显示。
+ * 远端注入会先经 noteInjectedInput 记基准，抑制窗口内不会冒出光标。
+ */
+function startAutoHide() {
+    if (autoTimer) return true
+    const b = ensureBackend()
+    if (!b) return false
+    // 进入被控时若本地鼠标正在活动则先不隐藏，等静止后自然隐藏，避免闪烁
+    const idle = typeof b.idleMs === 'function' ? effectiveIdleMs(b) : IDLE_HIDE_MS
+    if (idle >= ACTIVE_MS) hide()
+    autoTimer = setInterval(() => {
+        try {
+            const ms = effectiveIdleMs(b)
+            if (ms < ACTIVE_MS) {
+                if (hidden) show()           // 本地一动鼠标 → 立即显示
+            } else if (ms >= IDLE_HIDE_MS) {
+                if (!hidden) hide()          // 本地静止超时 → 自动隐藏
+            }
+        } catch (e) {
+            /* 单次检测失败不能中断定时器，下一轮继续 */
+        }
+    }, POLL_MS)
     return true
+}
+
+/** 停止动态显隐并恢复光标；退出被控模式时调用 */
+function stopAutoHide() {
+    if (autoTimer) {
+        clearInterval(autoTimer)
+        autoTimer = null
+    }
+    return show()
+}
+
+/** 当前处于被控动态显隐模式 */
+function isAutoHiding() {
+    return autoTimer !== null
 }
 
 /** 当前光标是否被本模块隐藏 */
@@ -159,9 +350,12 @@ function isHidden() {
     return hidden
 }
 
-/** 获取初始化错误信息（null 表示无错误） */
+/** 获取最近一次初始化或操作错误（null 表示无错误） */
 function getError() {
-    return initError
+    return initError || opError
 }
 
-module.exports = {hide, show, isHidden, getError}
+module.exports = {
+    hide, show, isHidden, getError,
+    startAutoHide, stopAutoHide, isAutoHiding, noteInjectedInput
+}

@@ -68,6 +68,8 @@ contextBridge.exposeInMainWorld('ea', {
 
     // 键鼠控制
     monitorInput: (payload) => ipcRenderer.send('monitorInput', payload),
+    prepareInput: () => ipcRenderer.send('prepareInput'),
+    stopInput: () => ipcRenderer.send('stopInput'),
 
     // 密钥相关
     saveMySecret: (secretKey) => ipcRenderer.send('saveMySecret', secretKey),

@@ -39,6 +39,12 @@ function getIcon(type = 'normal') {
     if (!fs.existsSync(iconPath)) {
         iconPath = path.join(iconsDir, `icon-${sizes.normal}.${ext}`)
     }
+
+    // macOS 菜单栏标准图标为 16 逻辑点；32x32 图需声明 @2x，否则按 1x 渲染成 32 点，视觉偏大一倍。
+    // Windows / Linux 托盘沿用 32 物理像素，保持原样。
+    if (process.platform === 'darwin' && type === 'small') {
+        return nativeImage.createFromBuffer(fs.readFileSync(iconPath), {scaleFactor: 2})
+    }
     return nativeImage.createFromPath(iconPath)
 }
 

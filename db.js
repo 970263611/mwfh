@@ -1,5 +1,6 @@
 'use strict'
 
+const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const {Low} = require('lowdb')
@@ -34,9 +35,16 @@ function getAppDataDir(appName) {
  * @returns {Promise<Low>}
  */
 async function start(appArgs = {}) {
-    const dbFile = appArgs.dbDir
-        ? path.join(appArgs.dbDir, 'db.json')
-        : path.join(getAppDataDir('mwfh'), 'db.json')
+    const dbDir = appArgs.dbDir || getAppDataDir('mwfh')
+    const dbFile = path.join(dbDir, 'db.json')
+
+    // 首次启动时数据目录不存在，lowdb 的 steno 会写 .db.json.tmp 到该目录，需先建好
+    try {
+        fs.mkdirSync(dbDir, {recursive: true})
+    } catch (err) {
+        logger.error('DB', '数据目录创建失败', err)
+        throw err
+    }
 
     const defaultData = {
         nodeName: '',
@@ -53,6 +61,16 @@ async function start(appArgs = {}) {
         logger.warn('DB', '读取失败，使用默认数据', err)
     }
     db.data = {...defaultData, ...(db.data || {})}
+
+    // 统一兜底：lowdb 写盘失败时记日志，避免 IPC 处理器触发未捕获的 Promise 拒绝
+    const rawWrite = db.write.bind(db)
+    db.write = async () => {
+        try {
+            await rawWrite()
+        } catch (err) {
+            logger.error('DB', '数据库写入失败', err)
+        }
+    }
 
     logger.info('DB', '数据库已加载', {
         path: dbFile,

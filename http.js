@@ -179,13 +179,17 @@ function sendGet(secret, baseUrl, params = {}) {
             res.setEncoding('utf8')
             res.on('data', chunk => raw += chunk)
             res.on('end', () => {
+                // 状态码判定必须在 end 里做，先 resolve 再 reject 无效
+                if (res.statusCode !== 200) {
+                    reject(new Error('文字发送错误：' + res.statusCode))
+                    return
+                }
                 try {
                     resolve(JSON.parse(raw))
                 } catch {
                     resolve(raw)
                 }
             })
-            if (res.statusCode !== 200) reject(new Error('文字发送错误：' + res.statusCode))
         })
 
         req.on('error', reject)
@@ -275,13 +279,16 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
             res.setEncoding('utf8')
             res.on('data', chunk => raw += chunk)
             res.on('end', () => {
+                if (res.statusCode !== 200) {
+                    reject(new Error('文件传输错误：' + res.statusCode))
+                    return
+                }
                 try {
                     resolve(JSON.parse(raw))
                 } catch {
                     resolve(raw)
                 }
             })
-            if (res.statusCode !== 200) reject(new Error('文件传输错误：' + res.statusCode))
         })
 
         req.on('error', reject)

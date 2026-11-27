@@ -27,7 +27,6 @@
     "electron-builder": "^26.15.3"
   },
   "dependencies": {
-    "@nut-tree-fork/nut-js": "^4.2.6",
     "electron-squirrel-startup": "^1.0.1",
     "koffi": "^2.16.4",
     "lowdb": "^7.0.1"

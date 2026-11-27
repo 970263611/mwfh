@@ -4,13 +4,17 @@
  * 主进程统一日志模块
  *
  * 设计目标：
- *   1. 单一出口：所有主进程日志走这里，终端与界面追踪面板同步输出
+ *   1. 单一出口：所有主进程日志走这里，终端与 F12 均不输出
  *   2. 分级：debug < info < success < warn < error，debug 需 --debug 或 MWFH_DEBUG=1 开启
  *   3. 稳定格式：[YYYY-MM-DD HH:mm:ss] [LEVEL] [SCOPE] message
  *   4. 兼容既有 IPC 契约：推送到渲染层的 trace 仍为 {time, target, msg, type}
  *
- * 窗口尚未创建时日志进入内存缓冲，bindWindow() 后按序补发，避免启动期日志丢失。
+ * 数据库是日志真相源：write() 先落库，再推送页面刷新。
+ * 数据库未就绪时日志进入缓冲，bindDb() 后补写；窗口未就绪时推送进入缓冲，bindWindow() 后补发。
+ * 这样启动期日志不会因页面回调尚未注册而丢失。
  */
+
+const ctx = require('./context')
 
 const LEVEL_WEIGHT = {debug: 10, info: 20, success: 25, warn: 30, error: 40}
 const LEVEL_TYPE = {
@@ -21,8 +25,6 @@ const LEVEL_TYPE = {
     error: 'log-err'
 }
 
-// 控制台展示用中文：级别两字对齐，模块用【】包裹
-const LEVEL_CN = {debug: '调试', info: '信息', success: '成功', warn: '警告', error: '错误'}
 const SCOPE_CN = {
     MAIN: '主程序', DB: '数据库', WINDOW: '窗口', TRAY: '托盘',
     SCREEN: '屏幕共享', IPC: '消息总线', MESSAGE: '消息模块',
@@ -30,6 +32,7 @@ const SCOPE_CN = {
     TRANSFER: '文件传输', RTC: '远程连接', CONTROL: '键鼠控制',
     INPUT: '输入注入', NETWORK: '网络', CURSOR: '光标', UI: '界面'
 }
+
 // 详情字段中文化，未知字段原样输出
 const KEY_CN = {
     platform: '平台', packaged: '已打包', args: '启动参数', debug: '调试模式',
@@ -74,7 +77,9 @@ function readableDetail(obj) {
 const debugEnabled = process.argv.includes('--debug') || process.env.MWFH_DEBUG === '1'
 
 let mainWindow = null
-const pending = []
+const pending = []      // 窗口未就绪时的推送缓冲
+const pendingDb = []    // 数据库未就绪时的落库缓冲
+let dbReady = false
 
 /** 本地时间，固定 24 小时制，便于按字符串排序 */
 function timestamp() {
@@ -104,13 +109,25 @@ function formatDetail(msg, detail) {
     return tail ? (head ? `${head}（${tail}）` : tail) : head
 }
 
-/**
- * 终端输出已停用：日志只写入页面追踪面板。
- * 保留空函数以维持调用点稳定，后续若需临时排查可在此处恢复输出。
- */
-function printConsole() {}
+/** 落库：数据库未就绪时先缓冲，bindDb() 后补写，杜绝启动期日志丢失 */
+function persistDb(trace) {
+    if (!dbReady || !ctx.db || !ctx.db.data) {
+        pendingDb.push(trace)
+        if (pendingDb.length > MAX_BUFFER) pendingDb.shift()
+        return
+    }
+    ctx.db.data.traces.unshift(trace)
+    ctx.db.write().catch(() => {})
+}
 
-/** 推送到渲染进程追踪面板；窗口未就绪时缓冲 */
+/** 绑定数据库并补写启动期缓冲日志 */
+function bindDb() {
+    dbReady = true
+    while (pendingDb.length) ctx.db.data.traces.unshift(pendingDb.shift())
+    if (ctx.db) ctx.db.write().catch(() => {})
+}
+
+/** 通知渲染进程刷新追踪面板；窗口未就绪时缓冲 */
 function pushRenderer(trace) {
     if (!mainWindow || mainWindow.isDestroyed()) {
         pending.push(trace)
@@ -131,18 +148,18 @@ function write(level, scope, msg, detail) {
     const weight = LEVEL_WEIGHT[level] ?? LEVEL_WEIGHT.info
     if (!debugEnabled && weight < LEVEL_WEIGHT.info) return
 
-    const text = formatDetail(msg, detail)
-    printConsole(level, scope, text)
-
-    // debug 只进终端，不写追踪面板，避免高频事件刷爆界面与数据库
+    // debug 为高频排查日志，不落库、不刷界面
     if (weight === LEVEL_WEIGHT.debug) return
 
-    pushRenderer({
+    const trace = {
         time: timestamp(),
         target: scopeName(scope),
-        msg: text,
+        msg: formatDetail(msg, detail),
         type: LEVEL_TYPE[level]
-    })
+    }
+
+    persistDb(trace)
+    pushRenderer(trace)
 }
 
 /** 绑定主窗口并补发启动期缓冲日志 */
@@ -156,19 +173,13 @@ function unbindWindow() {
     mainWindow = null
 }
 
-/** 显式指定旧 type 值的兼容入口，用于与既有 UI 语义对齐 */
-function trace(scope, msg, type = 'log-info') {
-    const level = Object.keys(LEVEL_TYPE).find(k => LEVEL_TYPE[k] === type) || 'info'
-    write(level, scope, msg)
-}
-
 module.exports = {
     debug: (scope, msg, detail) => write('debug', scope, msg, detail),
     info: (scope, msg, detail) => write('info', scope, msg, detail),
     success: (scope, msg, detail) => write('success', scope, msg, detail),
     warn: (scope, msg, detail) => write('warn', scope, msg, detail),
     error: (scope, msg, detail) => write('error', scope, msg, detail),
-    trace,
+    bindDb,
     bindWindow,
     unbindWindow,
     isDebugEnabled: () => debugEnabled
