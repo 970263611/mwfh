@@ -350,6 +350,20 @@ function hide() {
     return forceHide()
 }
 
+/**
+ * 清除注入抑制状态。
+ *
+ * lastInjectAt / injectSuppressUntil 是"远端正在控制"的凭证，不能跨本地接管、
+ * 跨会话保留。一旦本地用户物理动过鼠标（show()）或退出被控（stopAutoHide()），
+ * 这两个基准就失效；若继续沿用，effectiveIdleMs 会把之后的本地空闲误判为
+ * "注入残留"，autoTimer 永远走 show() 分支，静止 3 秒也不再 forceHide ——
+ * 表现为本地动一下鼠标后光标再也隐藏不了，断开重连也不恢复。
+ */
+function resetInjectState() {
+    lastInjectAt = 0
+    injectSuppressUntil = 0
+}
+
 /** 显示/恢复光标（幂等）；成功 true，失败 false */
 function show() {
     const b = ensureBackend()
@@ -361,6 +375,8 @@ function show() {
     const ok = b.show()
     // 无论部分恢复是否成功都必须清状态，否则后续 hide() 会被 hidden=true 挡住。
     hidden = false
+    // 光标已经交给本地用户：旧注入基准立即作废，后续静止才能重新隐藏。
+    resetInjectState()
     return ok
 }
 
@@ -413,6 +429,9 @@ function effectiveIdleMs(b) {
  */
 function startAutoHide() {
     if (autoTimer) return true
+    // 新会话必须丢弃上一次控制的注入基准，否则旧基准会让下一轮 idle 判定
+    // 一直落在"注入残留"分支，断开再控制也无法重新隐藏光标。
+    resetInjectState()
     const b = ensureBackend()
     if (!b) return false
     // 进入被控时若本地正在操作则先不隐藏，避免本机光标突然消失；
@@ -440,6 +459,8 @@ function stopAutoHide() {
         clearInterval(autoTimer)
         autoTimer = null
     }
+    // 无论 show() 是否成功，退出被控都要先作废注入基准。
+    resetInjectState()
     return show()
 }
 

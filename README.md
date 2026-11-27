@@ -84,7 +84,7 @@ npm run dev-uos
 
 传输侧：坐标量化为 `0..65535` 整数（`qx/qy`），1920 宽下每级 0.029px；移动采用尾随节流（默认约 83fps，窗口内只发末次坐标），每个事件带单调序号 `s` 防止乱序回退。DataChannel 拆为两条：**控制通道**（点击/按键/心跳/释放）`ordered:true` 可靠有序，必达且不乱序；**移动通道**（移动/滚轮）`ordered:false, maxRetransmits:0` 无序不可靠，过期包直接丢弃。移动通道未 open 时首个移动退回控制通道。切勿把 `ordered:true` 与 `maxRetransmits:0` 混用——丢包后有序通道队头阻塞，SCTP 缓冲堆积会导致点击失效与画面卡顿。屏幕采集限制 30fps 降低编码压力。画质与延迟：采集按 `width:3840 / height:2160` 请求原生 4K（不再把 4K/Retina 屏降采样到 2560×1440），编码 `contentHint=detail` 保文字细节、`maxBitrate=20Mbps` 为天花板、`minBitrate=0` 让弱网码率能下调、`degradationPreference=balanced` 弱网同时降分辨率与帧率（不再死守分辨率产生大帧堆积）、`scaleResolutionDownBy=1` 初始不二次降采样。接收端给远端视频轨道设 `playoutDelayHint=0`，抖动时直接丢帧而非缓冲积压。发送端每 2 秒读 `getStats` 的实测发送速率与 RTT：吞吐持续低于目标 70% 或 RTT 超过 200ms 就自动下调码率（最低 1.5Mbps），消除发送队列积压；带宽富余且 RTT 低于 100ms 再逐步升回 20Mbps。画面静止时编码输出本就很少，不会据此误判带宽不足。这样键鼠走 SCTP 小包始终跟手，画面延迟也稳定在亚秒级。参数生效写「屏幕编码已优化」，码率调整与浏览器拒绝都只写追踪面板，不打印 console/F12。
 
-远端注入的 `mouse_event`/`keybd_event`（macOS `CGEventPost`、Linux XTest）会刷新系统"最后输入时间"，被动态显隐误判为本地活动导致光标冒出。注入前由 IPC 调用 `noteInjectedInput()`：被控模式下**只要有远端注入就立即隐藏光标**，600ms 抑制窗口内不信任系统空闲时间、强制保持隐藏；注入停止后恢复真实检测，本地用户动鼠标立即显示接管。这样即便进入被控瞬间本地刚动过鼠标（空闲时间很小），也不会把小值冻结成基准导致光标一直可见。macOS 的 `CGEventPost(HID)` 注入鼠标事件后会把光标自动显示，因此 `monitorInput` 在注入完成后再调用一次 `forceHide()`，连续注入期间始终隐藏，不再"只生效一小会"。注入后端重建时 `CGPoint` / `LASTINPUTINFO` / `XScreenSaverInfo` 等 koffi 结构体跨会话只注册一次，避免第二次控制因同名类型重复定义而报「键鼠注入后端初始化失败」。
+远端注入的 `mouse_event`/`keybd_event`（macOS `CGEventPost`、Linux XTest）会刷新系统"最后输入时间"，被动态显隐误判为本地活动导致光标冒出。注入前由 IPC 调用 `noteInjectedInput()`：被控模式下**只要有远端注入就立即隐藏光标**，600ms 抑制窗口内不信任系统空闲时间、强制保持隐藏；注入停止后恢复真实检测，本地用户动鼠标立即显示接管。本地接管时 `show()` 立即作废 `lastInjectAt` / `injectSuppressUntil`，进入和退出被控（`startAutoHide` / `stopAutoHide`）也重置这两个基准——否则旧注入基准会污染下一轮空闲判定，表现为本地动过鼠标后静止 3 秒再也隐藏不了、断开重连也不恢复。这样即便进入被控瞬间本地刚动过鼠标（空闲时间很小），也不会把小值冻结成基准导致光标一直可见。macOS 的 `CGEventPost(HID)` 注入鼠标事件后会把光标自动显示，因此 `monitorInput` 在注入完成后再调用一次 `forceHide()`，连续注入期间始终隐藏，不再"只生效一小会"。注入后端重建时 `CGPoint` / `LASTINPUTINFO` / `XScreenSaverInfo` 等 koffi 结构体跨会话只注册一次，避免第二次控制因同名类型重复定义而报「键鼠注入后端初始化失败」。
 
 macOS 的按钮/滚轮事件坐标取**当前光标真实位置**（`CGEventCreate` + `CGEventGetLocation`），不再固定传 `(0,0)`——否则光标虽已 warp 到目标点，点击却落在屏幕左上角，表现为"位置不对、点击完全失效"。Windows 的 `mouse_event` 本身不带坐标、跟随 `SetCursorPos` 后的光标，无此问题。
 
@@ -120,13 +120,13 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS \
 单一测试入口 `test.js`，纯 Node 运行，无需 GUI、无需额外参数：
 
 ```bash
-node test.js                    # 全部自动化断言（371 项）
+node test.js                    # 全部自动化断言（377 项）
 node test.js cursor check       # 诊断光标后端是否可用
 node test.js cursor watch 15    # 隐藏光标 15 秒供肉眼验证，到时自动恢复
 node test.js cursor status      # 查询光标当前状态
 ```
 
-自动化断言按模块分组，共 371 项：
+自动化断言按模块分组，共 377 项：
 
 - **A 参数解析**：`--key=value` / `--key value` / 无值开关 / 畸形参数
 - **B 工具函数**：地址补协议头、`getMac()`
@@ -135,7 +135,7 @@ node test.js cursor status      # 查询光标当前状态
 - **E 数据库初始化**：多级目录创建、`db.json` 生成、默认字段
 - **F 光标显隐**：`hide/show` 幂等、状态机、错误查询、异常兜底恢复；Windows 备份必须为独立副本（`CopyImage` flags=0，避免共享句柄失效导致恢复失败）、透明掩码全 0、操作错误可由 `getError()` 查询；`LASTINPUTINFO` 结构体注册早于 `GetLastInputInfo` 声明、用 8 字节 Buffer 传结构体指针（严格 koffi mock 复刻"未注册类型抛错"与"拒绝普通对象"两条硬规则）
 - **F2 动态显隐**（mock win32 后端跑真实逻辑）：进入被控时本地正活动不隐藏、静止超阈值自动隐藏、本地移动立即显示、退出被控停定时器并恢复、停止后不再自动隐藏
-- **F3 显隐边界与容错**（同步驱动轮询）：进入时已静止立即隐藏、`startAutoHide` 幂等不重复建定时器、800~3000ms 中间态保持不闪回、`GetLastInputInfo` 失败视为活动、单轮异常不中断轮询、`GetTickCount` 32 位回绕按无符号差值、未启动时停止安全、注入刷新时间戳后持续隐藏、进入被控瞬间本地刚活动也随首个注入立即隐藏、注入停止 600ms 后本地物理移动恢复显示、注入刷新系统空闲时间后抑制窗口过也不把"距上次注入的时间"误判为本地活动（光标不再 600~3000ms 自动冒出又隐藏）、本地物理输入晚于注入时刻仍能接管、心跳不刷新注入抑制；macOS mock 验证 `forceHide` 与每次注入都真正调用 `CGDisplayHideCursor`（系统自动显示光标后不会被 `hidden` 幂等标志挡住）、未启动动态显隐时注入也能隐藏
+- **F3 显隐边界与容错**（同步驱动轮询）：进入时已静止立即隐藏、`startAutoHide` 幂等不重复建定时器、800~3000ms 中间态保持不闪回、`GetLastInputInfo` 失败视为活动、单轮异常不中断轮询、`GetTickCount` 32 位回绕按无符号差值、未启动时停止安全、注入刷新时间戳后持续隐藏、进入被控瞬间本地刚活动也随首个注入立即隐藏、注入停止 600ms 后本地物理移动恢复显示、注入刷新系统空闲时间后抑制窗口过也不把"距上次注入的时间"误判为本地活动（光标不再 600~3000ms 自动冒出又隐藏）、本地物理输入晚于注入时刻仍能接管、本地接管时 `show()` 立即作废注入基准并静止 3 秒后重新隐藏、断开再控制的新会话不继承旧注入抑制（本地正活动不再被误隐藏、静止后仍可重新隐藏）、心跳不刷新注入抑制；macOS mock 验证 `forceHide` 与每次注入都真正调用 `CGDisplayHideCursor`（系统自动显示光标后不会被 `hidden` 幂等标志挡住）、未启动动态显隐时注入也能隐藏
 - **F4 Windows 恢复 OR 判定与三重兜底**：13/13 备份恢复成功但 `SPI_SETCURSORS` 写注册表失败不再误报（用户报错根因）；重载只广播 `SPIF_SENDCHANGE`、不写注册表（flags 不含 `SPIF_UPDATEINIFILE`），广播失败再用 flags=0 裸重载；备份失效且重载也失败时重建系统默认光标补齐失败项；仅三重全失败才报错且给出各阶段具体数量；上次失败后 `hidden=false` 仍会重试，成功后重复 `show()` 不广播变更
 - **F5 macOS HID 检测**：空闲检测参数固定为 HID 系统状态 + 任意事件，排除注入事件误判
 - **F8 macOS 鼠标事件坐标**（mock koffi 跑真实后端）：`warp` 到目标点后，点击/抬起/滚轮事件坐标都取该目标位置，不读 `CGEventCreate(null)` 返回的过期事件位置，也不再钉死 `(0,0)`（mac→mac 点击落空的根因）

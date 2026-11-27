@@ -642,6 +642,57 @@ async function runSuite() {
             }
         }
 
+        // 本地物理接管后必须作废注入基准：旧基准残留会让后续静止无法重新隐藏
+        {
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick - 5000
+            const e = autoEnv('win32', k.koffi)
+            const savedNow = Date.now
+            let fakeNow = 100000
+            Date.now = () => fakeNow
+            try {
+                e.mc.startAutoHide()
+                ok(e.mc.isHidden() === true, '本地接管前处于隐藏态')
+                e.mc.noteInjectedInput() // lastInjectAt=100000，抑制至 100600
+                fakeNow = 100100
+                ok(e.mc.show() === true && e.mc.isHidden() === false,
+                    '本地物理接管立即显示光标')
+                fakeNow = 103300
+                k.state.lastInput = k.state.tick - 3100
+                e.tick()
+                ok(e.mc.isHidden() === true, '本地接管后静止 3 秒重新隐藏')
+            } finally {
+                Date.now = savedNow
+                e.close()
+            }
+        }
+
+        // 断开再控制：二次会话不得继承上次注入抑制，否则本地活动被误判为静止
+        {
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick // 本地刚动过鼠标
+            const e = autoEnv('win32', k.koffi)
+            const savedNow = Date.now
+            let fakeNow = 100000
+            Date.now = () => fakeNow
+            try {
+                e.mc.startAutoHide()
+                e.mc.noteInjectedInput()
+                fakeNow = 100100
+                e.mc.stopAutoHide()
+                ok(e.mc.startAutoHide() === true, '断开后重新进入被控')
+                ok(e.mc.isHidden() === false,
+                    '二次会话不继承旧注入基准，本地正在活动时不会被误隐藏')
+                fakeNow = 103300
+                k.state.lastInput = k.state.tick - 3100
+                e.tick()
+                ok(e.mc.isHidden() === true, '二次会话本地静止后仍能重新隐藏')
+            } finally {
+                Date.now = savedNow
+                e.close()
+            }
+        }
+
         // 心跳不刷新注入时刻：仅心跳保活时不应改变本地活动判定
         {
             const rtccode = fs.readFileSync(path.join(__dirname, 'webrtc.js'), 'utf8')
