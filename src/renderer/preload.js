@@ -132,21 +132,21 @@ contextBridge.exposeInMainWorld('ea', {
         // 拖拽经过：阻止默认行为并高亮拖拽区域
         el.addEventListener('dragover', (e) => {
             e.preventDefault()
-            el.style.borderColor = '#165DFF'
-            el.style.background = 'rgba(22,93,255,0.02)'
+            el.style.borderColor = 'var(--brand)'
+            el.style.background = 'var(--brand-soft)'
         })
 
         // 拖拽离开：还原边框与背景样式
         el.addEventListener('dragleave', () => {
-            el.style.borderColor = 'var(--border)'
-            el.style.background = 'transparent'
+            el.style.borderColor = 'var(--border-strong)'
+            el.style.background = 'var(--bg-muted)'
         })
 
         // 拖拽放下：还原样式，取所有文件路径并派发 file-drop 自定义事件
         el.addEventListener('drop', (e) => {
             e.preventDefault()
-            el.style.borderColor = 'var(--border)'
-            el.style.background = 'transparent'
+            el.style.borderColor = 'var(--border-strong)'
+            el.style.background = 'var(--bg-muted)'
 
             const files = Array.from(e.dataTransfer.files)
             const paths = files.map(file => webUtils.getPathForFile(file))

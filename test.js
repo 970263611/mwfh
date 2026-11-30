@@ -3512,6 +3512,57 @@ async function runSuite() {
             '屏幕采集失败文案面向使用者')
     }
 
+    // ========== U. 界面呈现：柔和配色与非遮挡控制 ==========
+    console.log('\n[U] 界面呈现：柔和配色与非遮挡控制')
+    {
+        const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+        const preload = fs.readFileSync(path.join(__dirname, 'src/renderer/preload.js'), 'utf8')
+
+        // 统一低饱和色板：旧的高饱和红、纯黑遮罩、游离蓝都不再出现
+        ok(!/#FF3B30|#FF453A|#165DFF/i.test(html),
+            '界面不再使用高饱和纯红与游离蓝')
+        ok(!/background:\s*#000\b/i.test(html),
+            '全屏遮罩不再使用纯黑背景')
+        ok(/--brand:\s*#4F6FED/.test(html) && /--danger:\s*#E4605A/.test(html) &&
+            /--success:\s*#35A876/.test(html) && /--warning:\s*#DE9A3E/.test(html),
+            '主色与状态色统一为低饱和色板')
+        ok(/--border:\s*#E5E8EE/.test(html),
+            '补齐 --border 变量供拖拽还原引用')
+
+        // 控制端断开按钮：顶部浮动、默认透明、静止自动收起
+        ok(!/watch-float-exit/.test(html) && !/watch-bottom-bar/.test(html),
+            '移除右下角常驻断开按钮与空底部栏')
+        const barCss = html.slice(html.indexOf('.watch-top-bar {'), html.indexOf('.watch-top-bar.visible'))
+        ok(/opacity:\s*0/.test(barCss) && /pointer-events:\s*none/.test(barCss),
+            '观看端控制条默认透明且不拦截画面操作')
+        ok(/\.watch-top-bar\.visible[\s\S]{0,120}opacity:\s*1/.test(html),
+            '鼠标活动时控制条淡入')
+        ok(/setTimeout\(\(\) => bar\.classList\.remove\('visible'\), 2600\)/.test(html),
+            '静止 2.6 秒后自动收起控制条')
+        ok(/watchBox\.addEventListener\('mousemove', revealWatchBar\)/.test(html),
+            '画面内移动鼠标可唤出控制条')
+
+        // 被控端：玻璃提示卡片，断开按钮居中不遮挡
+        ok(/controlled-panel/.test(html) && /controlled-badge/.test(html) && /controlled-sub/.test(html),
+            '被控端改为居中玻璃提示卡片')
+        ok(/class="watch-leave" onclick="disconnectControlled\(\)"/.test(html),
+            '被控端断开按钮使用柔和圆胶囊样式')
+
+        // 日志面板：级别只染圆点，正文统一浅色
+        ok(/<span class="log-dot"><\/span>/.test(html) &&
+            /\.log-err \.log-dot/.test(html) && /\.log-succ \.log-dot/.test(html),
+            '日志级别用圆点标识，不再整行高亮')
+
+        // 图标统一 SVG，避免系统 emoji 显示差异
+        ok(!/📂|👁︎|⚙︎/.test(html),
+            '上传、密钥、设置图标统一为 SVG')
+
+        // 拖拽高亮走主题变量
+        ok(/el\.style\.borderColor = 'var\(--brand\)'/.test(preload) &&
+            /el\.style\.background = 'var\(--brand-soft\)'/.test(preload),
+            '拖拽高亮色跟随主题变量')
+    }
+
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)
     process.exitCode = fail === 0 ? 0 : 1
 }
