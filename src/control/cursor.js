@@ -531,6 +531,13 @@ function startAutoHide() {
     if (idle >= ACTIVE_MS) forceHide()
     autoTimer = setInterval(() => {
         try {
+            // 抑制窗口内系统空闲时钟由注入 / 系统 UI 点击刷新，不能据此判本地接管。
+            // 否则 Dock 交互的 idle 归零会触发 show()，回放全部 hide 层数后
+            // 指针停在 Dock 上被系统接管，后续 forceHide 再也藏不住。
+            if (Date.now() < injectSuppressUntil) {
+                if (hidden || process.platform === 'darwin') forceHide()
+                return
+            }
             const ms = effectiveIdleMs(b)
             if (ms < ACTIVE_MS) {
                 if (hidden) show()           // 明确的本地物理活动 → 立即显示、随时接管
@@ -565,15 +572,17 @@ function isAutoHiding() {
 
 /**
  * 系统 UI 交互（Dock / 菜单栏托盘点击）后重新同步光标状态，由相关交互流程调用。
- * 这类点击会触发 WindowServer 自动 Show 抵消 Quartz 的 hide 计数，
- * 并刷新系统"最后输入时间"；本函数重置注入基准并强制重隐，
- * 使后续静止判定能继续隐藏光标。
+ *
+ * 这类点击会刷新系统"最后输入时间"。这里不清除注入基准，而是把这次交互
+ * 登记为注入时刻并开启抑制窗口，再强制重隐：若清零基准，autoTimer 会把
+ * Dock 点击的空闲归零判为本地接管而调用 show()，show() 回放全部 hide 层数，
+ * 此后指针停在 Dock 上被 WindowServer 接管，forceHide 再也无法重新隐藏。
  * 只在被控动态显隐期间生效；非被控时不动光标。
  * @returns {boolean} 是否执行了同步
  */
 function resync() {
     if (!autoTimer) return false
-    resetInjectState()
+    markInjectedAt()
     forceHide()
     return true
 }

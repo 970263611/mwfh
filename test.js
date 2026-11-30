@@ -591,11 +591,11 @@ async function runSuite() {
             } finally { e.close() }
         }
 
-        // resync：托盘 / Dock 点击后重置注入基准并强制重隐，仅被控态生效
+        // resync：托盘 / Dock 点击后登记为注入时刻并强制重隐，仅被控态生效
         {
             const src = fs.readFileSync(path.join(__dirname, 'src/control/cursor.js'), 'utf8')
-            ok(/function resync\(\)[\s\S]{0,200}?resetInjectState\(\)[\s\S]{0,80}?forceHide\(\)/.test(src),
-                'resync 先清注入基准再强制重隐，覆盖系统 UI 自动 Show 的抵消')
+            ok(/function resync\(\)[\s\S]{0,200}?markInjectedAt\(\)[\s\S]{0,80}?forceHide\(\)/.test(src),
+                'resync 不清注入基准（否则被判本地接管后 show 回放 hide 层数，Dock 接管下再也藏不住）')
             const k = winKoffi()
             k.state.lastInput = k.state.tick - 5000
             const e = autoEnv('win32', k.koffi)
@@ -3626,6 +3626,140 @@ async function runSuite() {
             '延迟重隐后再登记注入基准，避免被判为本地活动')
         ok(/stopInput'[\s\S]{0,200}?clearTimeout\(clickReshowTimer\)/.test(sysSrc),
             '断开时清理延迟定时器，避免断开后误重隐')
+    }
+
+    // ========== W. 任务栏/桌面点击与 Dock 光标接管 ==========
+    console.log('\n[W] 前台捕获残留与 Dock 光标接管修复')
+    {
+        const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
+        const cursorSrc = fs.readFileSync(path.join(__dirname, 'src/control/cursor.js'), 'utf8')
+
+        // --- Windows：SendInput 绝对坐标原子注入，down/up 锚定同一点 ---
+        ok(/SendInput\(/.test(inputSrc) && /MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
+            'Windows 改用 SendInput + 绝对坐标，定位与按键在同一次调用内完成')
+        ok(!/\bSetCursorPos\s*=|user32\.func\([^)]*SetCursorPos/.test(inputSrc),
+            '不再声明 SetCursorPos + 无坐标 mouse_event 的两次调用组合（消除 hit-test 竞态）')
+        ok(/buttonAnchor = new Map\(\)/.test(inputSrc) &&
+            /this\.buttonAnchor\.set\(btn/.test(inputSrc) &&
+            /this\.buttonAnchor\.get\(btn\)/.test(inputSrc),
+            '按下记录物理锚点，抬起复用同一点释放窗口捕获')
+        ok(/this\.backend\.button\(btn, true, this\.pixel\.px, this\.pixel\.py\)/.test(inputSrc),
+            'down 把物理坐标传给后端')
+        ok(/this\.backend\.button\(btn, false, anchor\.px, anchor\.py\)/.test(inputSrc),
+            'up 用锚点坐标，而非当前光标位置')
+
+        // 真实后端：注入 down 后紧跟任意 move，再 up；up 仍应落在 down 的绝对坐标
+        {
+            const savedPlatform = process.platform
+            const savedArch = process.arch
+            const sends = []
+            const user32 = {
+                func: (sig) => {
+                    // x64 MOUSEINPUT 布局：dx@8, dy@12, mouseData@16, dwFlags@20
+                    if (/SendInput/.test(sig)) return (n, buf, size) => {
+                        sends.push({
+                            flags: buf.readUInt32LE(20),
+                            dx: buf.readInt32LE(8),
+                            dy: buf.readInt32LE(12)
+                        })
+                        return 1
+                    }
+                    if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
+                    if (/keybd_event/.test(sig)) return () => {}
+                    if (/MapVirtualKeyA/.test(sig)) return () => 0
+                    return () => 0
+                }
+            }
+            Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
+            Object.defineProperty(process, 'arch', {value: 'x64', configurable: true})
+            try {
+                withMocks({
+                    'electron': {screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}, scaleFactor: 1})}},
+                    koffi: {load: () => user32, struct: () => {}}
+                }, () => {
+                    delete require.cache[require.resolve('./src/control/input')]
+                    const P = require('./src/control/input').InputPlayer
+                    const p = new P()
+                    // down 用非对称坐标（避免 dx=dy 掩盖字段偏移错误），随后高频 move 甩到左上角，再 up
+                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
+                    p.play({t: 'move', qx: 0, qy: 0, s: 2})
+                    p.play({t: 'up', b: 0, s: 3})
+                    const downSend = sends.find(s => (s.flags & 0x0002) !== 0)
+                    const upSend = sends.find(s => (s.flags & 0x0004) !== 0)
+                    ok(downSend && upSend, 'down 与 up 都发出 SendInput')
+                    ok(downSend.dx === upSend.dx && downSend.dy === upSend.dy,
+                        'up 的绝对坐标等于 down 的落点，不被中途 move 改写',
+                        `down=(${downSend.dx},${downSend.dy}) up=(${upSend.dx},${upSend.dy})`)
+                    ok((upSend.flags & 0x8000) !== 0, '抬起事件带 ABSOLUTE 标志，命中同一窗口')
+                    p.destroy()
+                })
+            } finally {
+                Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                Object.defineProperty(process, 'arch', {value: savedArch, configurable: true})
+                delete require.cache[require.resolve('./src/control/input')]
+            }
+        }
+
+        // --- macOS：物理落点避开 Dock，resync 不清基准，抑制期内不 show ---
+        ok(/toSafeWarp/.test(inputSrc) && /workArea\(\)/.test(inputSrc) &&
+            /warp\(safe\)/.test(inputSrc),
+            'macOS 物理 warp 落在工作区内，事件坐标 lastPos 仍在真实目标')
+        ok(/function resync\(\)[\s\S]{0,200}?markInjectedAt\(\)/.test(cursorSrc) &&
+            !/function resync\(\)[\s\S]{0,200}?resetInjectState\(\)/.test(cursorSrc),
+            'resync 登记注入时刻而非清零基准')
+        ok(/Date\.now\(\) < injectSuppressUntil/.test(cursorSrc) &&
+            /process\.platform === 'darwin'\) forceHide\(\)/.test(cursorSrc),
+            '抑制期内 macOS 持续重隐，不把 Dock 点击误判为本地接管')
+
+        // 真实 Mac 后端：目标落在 Dock（工作区底部之外），warp 应被 clamp 回工作区内，
+        // 但点击事件坐标保持真实目标（仍能点到 Dock 图标）
+        {
+            const savedPlatform = process.platform
+            const warps = []
+            const mouseLocs = []
+            const cg = {
+                func: (sig) => {
+                    if (/CGWarpMouseCursorPosition/.test(sig)) return (p) => { warps.push({x: p.x, y: p.y}); return 0 }
+                    if (/CGEventCreateMouseEvent/.test(sig)) return (src, type, loc) => { mouseLocs.push({x: loc.x, y: loc.y}); return {e: 1} }
+                    if (/CGEventCreateKeyboardEvent/.test(sig)) return () => ({e: 1})
+                    if (/CGEventSetIntegerValueField/.test(sig)) return () => {}
+                    if (/CGEventPost/.test(sig)) return () => {}
+                    if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, cnt) => { ids[0] = 1; cnt[0] = 1; return 0 }
+                    if (/CGMainDisplayID/.test(sig)) return () => 1
+                    if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => 10
+                    return () => 0
+                }
+            }
+            const fakeKoffi = {
+                load: (name) => name === 'CoreFoundation' ? {func: () => () => {}} : cg,
+                struct: () => {}
+            }
+            Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+            try {
+                withMocks({
+                    'electron': {screen: {getPrimaryDisplay: () => ({
+                        size: {width: 1920, height: 1080}, scaleFactor: 1,
+                        workArea: {x: 0, y: 25, width: 1920, height: 980}
+                    })}},
+                    koffi: fakeKoffi
+                }, () => {
+                    delete require.cache[require.resolve('./src/control/input')]
+                    const P = require('./src/control/input').InputPlayer
+                    const p = new P()
+                    // qy 满量程 → 目标 y=1079，超出工作区底部 1005
+                    p.play({t: 'move', qx: 32768, qy: 65535, s: 1})
+                    p.play({t: 'down', b: 0, s: 2})
+                    ok(warps.length >= 1 && warps[0].y <= 1004,
+                        '物理指针 warp 被限制在工作区内，不进入 Dock', JSON.stringify(warps[0]))
+                    ok(mouseLocs.length === 1 && mouseLocs[0].y === 1079,
+                        '点击事件坐标仍是真实目标（Dock 图标可正常点击）', JSON.stringify(mouseLocs[0]))
+                    p.destroy()
+                })
+            } finally {
+                Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                delete require.cache[require.resolve('./src/control/input')]
+            }
+        }
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)

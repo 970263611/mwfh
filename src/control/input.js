@@ -124,20 +124,34 @@ function wheelSteps(dy) {
 
 // ========== 三端 FFI 后端 ==========
 
-/** Windows：SetCursorPos 同步定位 + mouse_event/keybd_event 同步注入 */
+/**
+ * Windows：SendInput 原子注入。
+ *
+ * 用一次 SendInput 同时完成"定位 + 按键"，down 与 up 都锚定到按键发生时
+ * 的同一绝对坐标。旧做法先 SetCursorPos 再 mouse_event（不带 ABSOLUTE），
+ * 两次调用之间隔着系统输入队列：down 命中窗口 A 后该窗口 SetCapture，
+ * 期间高频 move 把光标挪到任务栏，up 便落在 explorer 窗口，A 收不到
+ * WM_LBUTTONUP、永不 ReleaseCapture。此后所有注入点击都被路由回 A，
+ * 表现为"只能点前台程序，任务栏和桌面点不了"。物理动一下鼠标会释放
+ * 捕获，于是又"恢复一会"，与该现象完全吻合。
+ *
+ * INPUT 结构含 union，x64 下 40 字节、x86 下 28 字节；这里直接按偏移写
+ * Buffer，避免在进程内注册 koffi 结构体造成同名类型冲突。
+ */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
-    const SetCursorPos = user32.func('bool SetCursorPos(int x, int y)')
-    const mouseEvent = user32.func('void mouse_event(uint32 flags, uint32 dx, uint32 dy, uint32 data, uintptr extra)')
+    const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
-    // SM_CXSCREEN=0 / SM_CYSCREEN=1：返回主屏物理像素，与 SetCursorPos 坐标系一致
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
 
     // 键码到扫描码的映射在同一会话内固定，缓存 MapVirtualKeyA 结果避免
     // 每次按键都跨 FFI 边界查询一次。
     const scanCache = new Map()
 
+    const INPUT_MOUSE = 0
+    const MOUSEEVENTF_MOVE = 0x0001
+    const MOUSEEVENTF_ABSOLUTE = 0x8000
     const MOUSEEVENTF_LEFTDOWN = 0x0002
     const MOUSEEVENTF_LEFTUP = 0x0004
     const MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -154,19 +168,63 @@ function createWinBackend(koffi) {
         [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
     ]
 
+    const x64 = process.arch === 'x64'
+    const INPUT_SIZE = x64 ? 40 : 28
+    const UNION_OFF = x64 ? 8 : 4
+
+    /** 构造一个 INPUT（type=INPUT_MOUSE，联合体内按 MOUSEINPUT 布局写入） */
+    function makeInput(flags, dx, dy, data) {
+        const buf = Buffer.alloc(INPUT_SIZE)
+        buf.writeUInt32LE(INPUT_MOUSE, 0)
+        buf.writeInt32LE(dx | 0, UNION_OFF)
+        buf.writeInt32LE(dy | 0, UNION_OFF + 4)
+        buf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
+        buf.writeUInt32LE(flags >>> 0, UNION_OFF + 12)
+        buf.writeUInt32LE(0, UNION_OFF + 16)
+        if (x64) buf.writeBigUInt64LE(0n, UNION_OFF + 20)
+        else buf.writeUInt32LE(0, UNION_OFF + 20)
+        return buf
+    }
+
+    function sendMouse(flags, dx, dy, data) {
+        return SendInput(1, makeInput(flags, dx, dy, data), INPUT_SIZE) === 1
+    }
+
+    /** 物理像素 → MOUSEEVENTF_ABSOLUTE 的 0..65535 归一化坐标（主屏） */
+    function normalize(px, py) {
+        const w = Math.max(1, GetSystemMetrics(0) - 1)
+        const h = Math.max(1, GetSystemMetrics(1) - 1)
+        return {
+            nx: Math.max(0, Math.min(65535, Math.round(px * 65535 / w))),
+            ny: Math.max(0, Math.min(65535, Math.round(py * 65535 / h)))
+        }
+    }
+
     return {
         screenSize: () => ({
             width: Math.max(1, GetSystemMetrics(0)),
             height: Math.max(1, GetSystemMetrics(1))
         }),
-        move: (x, y) => SetCursorPos(x, y),
-        button: (btn, down) => {
+        move: (x, y) => {
+            const {nx, ny} = normalize(x, y)
+            return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
+        },
+        // down/up 传入同一物理锚点，使两个事件命中同一个窗口并正常释放捕获。
+        // 无坐标时退化为相对按键，落在此刻光标位置。
+        button: (btn, down, px, py) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            mouseEvent(down ? pair[0] : pair[1], 0, 0, 0, 0)
+            const flag = down ? pair[0] : pair[1]
+            if (Number.isFinite(px) && Number.isFinite(py)) {
+                const {nx, ny} = normalize(px, py)
+                sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, nx, ny, 0)
+            } else {
+                sendMouse(flag, 0, 0, 0)
+            }
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
-            if (steps !== 0) mouseEvent(MOUSEEVENTF_WHEEL, 0, 0, steps * 120 >>> 0, 0)
+            // 滚轮用相对事件，dx/dy 必须为 0；带 ABSOLUTE 会把光标甩到左上角。
+            if (steps !== 0) sendMouse(MOUSEEVENTF_WHEEL, 0, 0, steps * 120 >>> 0)
         },
         key: (code, down) => {
             const k = KEYMAP[code]
@@ -227,6 +285,41 @@ function createMacBackend(koffi) {
     const lastPos = {x: 0, y: 0}
     let warpFailed = false    // 定位失败状态标志，用于抑制高频移动时的重复日志
 
+    // macOS  Dock / 菜单栏属于系统 UI：一旦物理指针停在 Dock 上，WindowServer
+    // 就把光标控制权交给 Dock，本进程的 CGDisplayHideCursor 从此失效——这正是
+    // "点过 Dock 后光标再也藏不住"的根因。把物理落点限制在主屏工作区
+    // （Electron workArea 天然排除 Dock 与菜单栏），事件坐标仍用 lastPos 的真实
+    // 目标，点击照常命中 Dock 图标，但光标不会停在 Dock 上被系统接管。
+    let cachedArea = null
+    let areaAt = 0
+    function workArea() {
+        const now = Date.now()
+        if (cachedArea && now - areaAt < 2000) return cachedArea
+        try {
+            const d = screen.getPrimaryDisplay()
+            if (d.workArea && d.workArea.width > 0 && d.workArea.height > 0) {
+                cachedArea = d.workArea
+            } else if (d.size && d.size.width > 0) {
+                cachedArea = {x: 0, y: 0, width: d.size.width, height: d.size.height}
+            } else {
+                cachedArea = null
+            }
+        } catch (e) {
+            cachedArea = null
+        }
+        areaAt = now
+        return cachedArea
+    }
+
+    function toSafeWarp(x, y) {
+        const wa = workArea()
+        if (!wa) return {x, y}
+        return {
+            x: Math.max(wa.x, Math.min(wa.x + wa.width - 1, x)),
+            y: Math.max(wa.y, Math.min(wa.y + wa.height - 1, y))
+        }
+    }
+
     const postEvent = (event) => {
         post(kCGHIDEventTap, event)
         release(event)
@@ -236,9 +329,10 @@ function createMacBackend(koffi) {
         move: (x, y) => {
             lastPos.x = x
             lastPos.y = y
+            const safe = toSafeWarp(x, y)
             let rc = -1
             try {
-                rc = warp({x, y})
+                rc = warp(safe)
             } catch (err) {
                 rc = -1
                 if (!warpFailed) {
@@ -356,6 +450,7 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
+        this.buttonAnchor = new Map()        // 按钮 → 按下时的物理像素，抬起必须在同一点释放捕获
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -457,15 +552,21 @@ class RemoteInputReplayer {
                 case 'down': {
                     this.#move(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
-                    this.backend.button(btn, true)
+                    // 记下按下时的落点。抬起（包括丢包后的看门狗兜底）必须在同一点注入，
+                    // 否则按下窗口拿到 SetCapture 却收不到 WM_LBUTTONUP，捕获残留把
+                    // 后续所有点击都锁在这个窗口上。
+                    this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
+                    this.backend.button(btn, true, this.pixel.px, this.pixel.py)
                     this.pressedButtons.add(btn)
                     this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
-                    this.#move(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
-                    this.backend.button(btn, false)
+                    // 主控端的 up 不带坐标：用按下时记录的锚点，保证 down/up 命中同一窗口。
+                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
+                    this.backend.button(btn, false, anchor.px, anchor.py)
+                    this.buttonAnchor.delete(btn)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
                     break
@@ -530,11 +631,13 @@ class RemoteInputReplayer {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
-            try { this.backend.button(btn, false) } catch (e) { /* 忽略释放异常 */ }
+            const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
+            try { this.backend.button(btn, false, anchor.px, anchor.py) } catch (e) { /* 忽略释放异常 */ }
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()
         this.pressedAt.clear()
+        this.buttonAnchor.clear()
     }
 
     destroy() {
