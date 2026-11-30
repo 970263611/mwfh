@@ -1,12 +1,12 @@
 /**
  * 渲染进程键鼠事件采集器（主控端）
- * 监听 video 元素上的键鼠事件，量化后通过 RTC 数据通道发送给被控端
+ * 由 monitorStart 创建，监听 video 元素上的键鼠事件，经 rtcDcSendMessage 发送给被控端。
  *
- * 传输优化：
- *   1. 坐标量化为 0..65535 整数（qx/qy），1920 宽下每级 0.029px，JSON 更短、无浮点误差；
- *   2. 尾随节流：窗口内只保留最新坐标，窗口结束必发，快速甩动不丢最终落点；
- *   3. 单调序号 s：被控端丢弃重复/乱序事件，杜绝位置回退；
- *   4. 缓存 boundingRect：mousemove 不再每帧触发 layout 重排。
+ * 当前行为：
+ *   1. 坐标量化为 0..65535 整数（qx/qy），1920 宽下每级 0.029px，载荷更短且无浮点误差；
+ *   2. 尾随节流：窗口内只保留最新坐标，窗口到点必发，快速甩动保留最终落点；
+ *   3. 单调序号 s：被控端据此丢弃重复/乱序事件，位置不会回退；
+ *   4. 缓存 boundingRect：mousemove 直接复用矩形，不逐帧触发 layout 重排。
  */
 
 const QMAX = 65535
@@ -15,17 +15,19 @@ function quantize(v) {
     return Math.max(0, Math.min(QMAX, Math.round(v * QMAX)))
 }
 
-class RenderInputCapture {
+class ScreenInputTracker {
     constructor(options = {}) {
-        // 节流和最小移动距离配置
-        this.throttleDelay = options.throttle ?? 12          // 默认约 83fps
-        this.minMoveDelta = options.minDelta ?? 0.0005       // 量化后约 1 像素，过滤亚像素抖动
+        // 节流窗口与最小移动距离，由 monitorStart 的 options 传入
+        this.throttleDelay = options.throttle ?? 12          // 默认约 83fps 的发送频率
+        this.minMoveDelta = options.minDelta ?? 0.0005       // 量化后约 1 像素，作为亚像素抖动阈值
         this.lastThrottleTime = 0
-        this.pending = null                                  // 窗口内待发送的最新事件
+        this.pending = null                                  // 节流窗口内暂存的最新一条事件
         this.flushTimer = null
-        this.seq = 0                                         // 单调序号
+        this.seq = 0                                         // 全局单调递增的事件序号，供对端去重与排序
         this.cache = {x: -999, y: -999}
-        this.pressedButtons = new Set()              // 记录已按下但未抬起的鼠标键
+        // mousemove 每秒约 83 次，归一化结果复用同一对象，减少短命对象分配
+        this.norm = {x: 0, y: 0}
+        this.pressedButtons = new Set()              // 当前按下且尚未抬起的鼠标键集合，决定哪些 up 需要补发
         this.handlers = new Map()
 
         this.videoEl = options.videoEl
@@ -58,7 +60,7 @@ class RenderInputCapture {
         window.addEventListener('blur', this.handleBlur)
     }
 
-    /** 更新被控端屏幕分辨率（收到 answer 后调用） */
+    /** 由 updateRemoteDisplay 调用，同步被控端屏幕分辨率并重算目标宽高比与显示区域 */
     updateRemoteScreen(w, h) {
         this.remoteScreen.width = w
         this.remoteScreen.height = h
@@ -68,8 +70,8 @@ class RenderInputCapture {
     }
 
     /**
-     * 更新视口、缓存矩形并计算 object-fit:contain 黑边。
-     * 缓存 rect 后 mousemove 不再逐帧触发 getBoundingClientRect 重排。
+     * 读取 video 元素的 boundingRect 并缓存，按 object-fit:contain 计算实际显示区域与黑边偏移。
+     * 由 resize、loadedmetadata 以及被控端分辨率更新触发；mousemove 复用缓存矩形，不逐帧读取布局。
      */
     updateViewport() {
         const rect = this.videoEl.getBoundingClientRect()
@@ -96,13 +98,13 @@ class RenderInputCapture {
         }
     }
 
-    /** 立即发送：先冲刷待发移动，保证点击坐标不会被后到的 move 覆盖 */
+    /** 立即发送：先冲刷节流窗口内的待发移动，保证按键/点击消息先于后续 move 到达被控端 */
     #sendImmediate(raw) {
         this.#flush()
         rtcDcSendMessage(raw)
     }
 
-    /** 尾随节流：窗口内覆盖旧值，窗口到点发送最新值 */
+    /** 尾随节流：窗口内持续覆盖待发事件，窗口到点只发送最新一条，降低发送频率 */
     #sendThrottled(raw) {
         this.pending = raw
         if (this.flushTimer) return
@@ -122,16 +124,15 @@ class RenderInputCapture {
         rtcDcSendMessage(raw)
     }
 
-    /** 归一化坐标（0~1），扣除黑边；用缓存矩形避免逐帧重排 */
+    /** 将鼠标位置扣掉黑边后归一化到 0~1；矩形取自缓存，不逐帧读取布局 */
     #getNormalizedPos(e) {
         const w = this.displayArea.width || 1
         const h = this.displayArea.height || 1
         const relX = e.clientX - this.rectLeft - this.displayArea.offsetX
         const relY = e.clientY - this.rectTop - this.displayArea.offsetY
-        return {
-            x: Math.max(0, Math.min(1, relX / w)),
-            y: Math.max(0, Math.min(1, relY / h))
-        }
+        this.norm.x = Math.max(0, Math.min(1, relX / w))
+        this.norm.y = Math.max(0, Math.min(1, relY / h))
+        return this.norm
     }
 
     #getModMask(e) {
@@ -158,8 +159,8 @@ class RenderInputCapture {
 
         const onMouseDown = (e) => {
             e.preventDefault()
-            // 上一次点击若在视频外释放，up 会丢失，被控端按钮永久保持按下，
-            // 之后所有 mousedown 都不再产生新点击。按下前先补发残留 up。
+            // 按下前先补发所有未抬起的按钮的 up，使被控端按键状态与本地集合同步，
+            // 再清空集合并记录本次按下的按钮。
             for (const btn of this.pressedButtons) {
                 this.#sendImmediate({t: 'up', b: btn, s: ++this.seq})
             }
@@ -172,8 +173,8 @@ class RenderInputCapture {
         this.videoEl.addEventListener('mousedown', onMouseDown)
         this.handlers.set('mousedown', onMouseDown)
 
-        // mouseup 必须挂在 window：鼠标移出视频区域再释放时 video 收不到 up。
-        // up 不带坐标，避免视频外释放被 clamp 到边缘导致被控端光标跳到屏幕角落。
+        // mouseup 监听挂在 window：鼠标移出视频区域后释放仍能被捕获。
+        // up 消息不带坐标，因此不会因坐标 clamp 到边缘导致被控端光标跳到屏幕角落。
         const onMouseUp = (e) => {
             if (!this.pressedButtons.has(e.button)) return
             e.preventDefault()
@@ -211,7 +212,7 @@ class RenderInputCapture {
     }
 
     destroy() {
-        // 断开前释放被控端所有按键，避免按住键时断开导致对端按键卡死
+        // 断开前先向被控端发送 releaseAll，保证对端不会残留按下状态的按键
         this.#sendImmediate({t: 'releaseAll', s: ++this.seq})
         if (this.flushTimer) clearTimeout(this.flushTimer)
         this.flushTimer = null
@@ -230,15 +231,17 @@ class RenderInputCapture {
 let capture = null
 
 function monitorStart(videoDom, remoteW = 1920, remoteH = 1080) {
+    // 每次启动先校验 video 元素：若与当前实例绑定的元素不同，则销毁该实例后重建，
+    // 使监听器始终绑定在当前视频元素上；元素一致时直接复用，不重复注册。
+    if (capture && capture.videoEl !== videoDom) monitorDestroy()
     if (!capture) {
-        capture = new RenderInputCapture({
+        capture = new ScreenInputTracker({
             videoEl: videoDom,
             remoteW,
             remoteH,
             throttle: 12,
             minDelta: 0.0005
         })
-        AppLog.success('INPUT', '键鼠监听已开启')
     }
 }
 
@@ -250,6 +253,5 @@ function monitorDestroy() {
     if (capture) {
         capture.destroy()
         capture = null
-        AppLog.success('INPUT', '键鼠监听已关闭')
     }
 }

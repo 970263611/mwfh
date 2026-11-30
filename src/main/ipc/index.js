@@ -1,11 +1,9 @@
 'use strict'
 
 /**
- * IPC 注册中心
- * 每类处理器独立实现 register()，这里只负责装配，业务模块之间互不引用。
+ * IPC 注册中心：遍历各处理器模块并调用其 register()，装配全部 ipcMain 监听器。
+ * 由 message.js 的 start() 调用，各业务模块之间互不引用。
  */
-
-const logger = require('../logger')
 
 const modules = [
     require('./node-ipc'),
@@ -17,7 +15,6 @@ const modules = [
 
 function register() {
     for (const module of modules) module.register()
-    logger.info('IPC', '消息处理器已注册', {groups: modules.length})
 }
 
 module.exports = {register}

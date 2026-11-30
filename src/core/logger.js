@@ -1,17 +1,11 @@
 'use strict'
 
 /**
- * 主进程统一日志模块
- *
- * 设计目标：
- *   1. 单一出口：所有主进程日志走这里，终端与 F12 均不输出
- *   2. 分级：debug < info < success < warn < error，debug 需 --debug 或 MWFH_DEBUG=1 开启
- *   3. 稳定格式：[YYYY-MM-DD HH:mm:ss] [LEVEL] [SCOPE] message
- *   4. 兼容既有 IPC 契约：推送到渲染层的 trace 仍为 {time, target, msg, type}
- *
- * 数据库是日志真相源：write() 先落库，再推送页面刷新。
- * 数据库未就绪时日志进入缓冲，bindDb() 后补写；窗口未就绪时推送进入缓冲，bindWindow() 后补发。
- * 这样启动期日志不会因页面回调尚未注册而丢失。
+ * 主进程统一日志出口：各模块通过 debug/info/success/warn/error 写入，终端与开发者工具不输出。
+ * 分级规则：debug < info < success < warn < error，debug 仅在 --debug 或 MWFH_DEBUG=1 时放行。
+ * write() 先落库再推送渲染层，trace 结构固定为 {time, target, msg, type}。
+ * 数据库未就绪时日志进入落库缓冲，bindDb() 后补写；窗口未就绪时进入推送缓冲，bindWindow() 后补发。
+ * 主流程：main.js 注入数据库与窗口后调用 bindDb / bindWindow，退出前调用 unbindWindow。
  */
 
 const ctx = require('./context')
@@ -25,15 +19,25 @@ const LEVEL_TYPE = {
     error: 'log-err'
 }
 
+// 各模块使用的细粒度标识统一归到五个面向使用者的分类：
+// 远程连接 / 键鼠控制 / 文件传输 / 节点配置 / 系统。
+// 模块内部仍传原标识，展示层只呈现这五类，避免面板出现十几种来源名。
 const SCOPE_CN = {
-    MAIN: '主程序', DB: '数据库', WINDOW: '窗口', TRAY: '托盘',
-    SCREEN: '屏幕共享', IPC: '消息总线', MESSAGE: '消息模块',
-    HTTP: '传输服务', NODE: '节点', CONFIG: '配置',
-    TRANSFER: '文件传输', RTC: '远程连接', CONTROL: '键鼠控制',
-    INPUT: '输入注入', NETWORK: '网络', CURSOR: '光标', UI: '界面'
+    // 远程连接：建连、信令、屏幕采集、网络地址
+    RTC: '远程连接', MESSAGE: '远程连接', NETWORK: '远程连接',
+    SCREEN: '远程连接',
+    // 键鼠控制：注入器、光标显隐、输入监听
+    CONTROL: '键鼠控制', INPUT: '键鼠控制', CURSOR: '键鼠控制',
+    // 文件传输：文字与文件的收发通道
+    TRANSFER: '文件传输', HTTP: '文件传输',
+    // 节点配置：节点增删改、保存路径、本机名称、通讯密钥
+    NODE: '节点配置', CONFIG: '节点配置',
+    // 系统：程序生命周期与内部设施
+    MAIN: '系统', DB: '系统', WINDOW: '系统', TRAY: '系统',
+    IPC: '系统', UI: '系统', LOG: '系统'
 }
 
-// 详情字段中文化，未知字段原样输出
+// 详情字段的中文映射，未登记的键保持原名
 const KEY_CN = {
     platform: '平台', packaged: '已打包', args: '启动参数', debug: '调试模式',
     path: '路径', nodes: '节点数', traces: '日志数', port: '端口',
@@ -44,12 +48,12 @@ const KEY_CN = {
 const MAX_BUFFER = 100
 const MAX_DETAIL = 2000
 
-/** 模块标识中文化，动态节点名等未登记值原样保留 */
+/** 把模块标识映射为中文名，未登记的动态标识原样返回 */
 function scopeName(scope) {
     return SCOPE_CN[scope] || String(scope)
 }
 
-/** 详情值递归中文化：布尔转开关，嵌套对象转中文键值 */
+/** 递归格式化详情值：布尔显示为开/关，空值显示为无，数组与对象逐项中文化 */
 function readableValue(value) {
     if (typeof value === 'string') return value
     if (typeof value === 'boolean') return value ? '开' : '关'
@@ -67,7 +71,7 @@ function readableValue(value) {
     return String(value)
 }
 
-/** 对象详情转成中文键值对，用全角逗号分隔，避免直接甩 JSON 给用户 */
+/** 将详情对象拼成中文键值对，用全角逗号连接后作为日志补充信息 */
 function readableDetail(obj) {
     return Object.entries(obj)
         .map(([k, v]) => `${KEY_CN[k] || k}=${readableValue(v)}`)
@@ -77,18 +81,18 @@ function readableDetail(obj) {
 const debugEnabled = process.argv.includes('--debug') || process.env.MWFH_DEBUG === '1'
 
 let mainWindow = null
-const pending = []      // 窗口未就绪时的推送缓冲
-const pendingDb = []    // 数据库未就绪时的落库缓冲
+const pending = []      // 待推送到渲染层的日志缓冲
+const pendingDb = []    // 待写入数据库的日志缓冲
 let dbReady = false
 
-/** 本地时间，固定 24 小时制，便于按字符串排序 */
+/** 生成 YYYY-MM-DD HH:mm:ss 格式的本地时间字符串，作为日志时间戳 */
 function timestamp() {
     const d = new Date()
     const p = (n) => String(n).padStart(2, '0')
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
-/** 详情归一化：Error 取 message，字符串直接拼，对象安全序列化并截断 */
+/** 归一化详情：Error 取 message，字符串直接用，对象转中文键值；超长截断到 MAX_DETAIL */
 function formatDetail(msg, detail) {
     const head = msg === undefined || msg === null ? '' : String(msg)
     if (detail === undefined || detail === null) return head
@@ -109,7 +113,7 @@ function formatDetail(msg, detail) {
     return tail ? (head ? `${head}（${tail}）` : tail) : head
 }
 
-/** 落库：数据库未就绪时先缓冲，bindDb() 后补写，杜绝启动期日志丢失 */
+/** 把 trace 插入 ctx.db.data.traces 并异步写盘；数据库未就绪时先入缓冲，等待 bindDb 补写 */
 function persistDb(trace) {
     if (!dbReady || !ctx.db || !ctx.db.data) {
         pendingDb.push(trace)
@@ -120,14 +124,14 @@ function persistDb(trace) {
     ctx.db.write().catch(() => {})
 }
 
-/** 绑定数据库并补写启动期缓冲日志 */
+/** 记录数据库就绪状态，并把缓冲中的日志补写入库，供 main.js 加载数据库后调用 */
 function bindDb() {
     dbReady = true
     while (pendingDb.length) ctx.db.data.traces.unshift(pendingDb.shift())
     if (ctx.db) ctx.db.write().catch(() => {})
 }
 
-/** 通知渲染进程刷新追踪面板；窗口未就绪时缓冲 */
+/** 通过 mainWindow.webContents 向渲染层发送 trace-show；窗口不可用时先入缓冲 */
 function pushRenderer(trace) {
     if (!mainWindow || mainWindow.isDestroyed()) {
         pending.push(trace)
@@ -138,17 +142,17 @@ function pushRenderer(trace) {
 }
 
 /**
- * 写一条日志
- * @param {'debug'|'info'|'success'|'warn'|'error'} level
+ * 按级别生成 trace 并落库、推送渲染层；debug 级别在非调试模式下直接丢弃。
+ * @param {'debug'|'info'|'success'|'warn'|'error'} level 日志级别
  * @param {string} scope 模块标识，如 MAIN / HTTP / RTC
  * @param {string} msg 消息正文
- * @param {*} [detail] 可选详情
+ * @param {*} [detail] 可选详情，Error、字符串或对象
  */
 function write(level, scope, msg, detail) {
     const weight = LEVEL_WEIGHT[level] ?? LEVEL_WEIGHT.info
     if (!debugEnabled && weight < LEVEL_WEIGHT.info) return
 
-    // debug 为高频排查日志，不落库、不刷界面
+    // debug 仅供排查，既不落库也不推送界面
     if (weight === LEVEL_WEIGHT.debug) return
 
     const trace = {
@@ -162,13 +166,13 @@ function write(level, scope, msg, detail) {
     pushRenderer(trace)
 }
 
-/** 绑定主窗口并补发启动期缓冲日志 */
+/** 保存主窗口引用并补发缓冲日志，供窗口创建后由 main.js 调用 */
 function bindWindow(win) {
     mainWindow = win
     while (pending.length) pushRenderer(pending.shift())
 }
 
-/** 解绑窗口（退出前调用），之后日志重新进入缓冲 */
+/** 清除主窗口引用，使后续日志进入推送缓冲，由 main.js 在退出流程中调用 */
 function unbindWindow() {
     mainWindow = null
 }

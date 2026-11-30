@@ -1,12 +1,10 @@
 'use strict'
 
 /**
- * HTTP 传输模块
- *
- * 服务端：GET 收文字 / POST 收文件 / PUT 收 RTC 信令
- * 客户端：sendGet / sendPostFile / sendPutRtc
- *
- * 依赖通过 context 注入，日志通过 logger 统一输出，不再直接持有窗口与数据库引用。
+ * HTTP 传输模块：服务端按方法分发请求，客户端提供对应的发送能力。
+ * 服务端：GET 收文字 / POST 收文件 / PUT 收 RTC 信令。
+ * 客户端：sendGet / sendPostFile / sendPutRtc，由各 IPC 处理器调用。
+ * 窗口与数据库引用从 ctx 读取，日志统一经 logger 输出。
  */
 
 const http = require('node:http')
@@ -15,17 +13,17 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const {URL} = require('node:url')
 
-const ctx = require('./context')
-const logger = require('./logger')
-const {formatBytes} = require('./utils')
+const ctx = require('../core/context')
+const logger = require('../core/logger')
+const {formatBytes} = require('../core/utils')
 
-/** 日期格式化为 "年月日时分"，用于分钟级动态密钥 */
+/** 把日期格式化为年月日时分，作为分钟级动态密钥的时间因子 */
 function timeKey(date) {
     const p = (n) => String(n).padStart(2, '0')
     return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}${p(date.getHours())}${p(date.getMinutes())}`
 }
 
-/** 当前分钟 / 前一分钟的密钥，容差 ±1 分钟 */
+/** 用本机密钥与当前分钟算出请求校验值，供服务端比对当前或前一分钟 */
 function nowSecret() {
     return md5('Hua' + ctx.db.data.secret + timeKey(new Date()))
 }
@@ -38,19 +36,19 @@ function md5(str) {
     return crypto.createHash('md5').update(str, 'utf8').digest('hex')
 }
 
-/** IPv6 地址作为 URL hostname 时需要去方括号 */
+/** 去掉 IPv6 主机名外层的方括号，使其可作为 http.request 的 hostname */
 function cleanHost(host) {
     return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
 }
 
-/** 鉴权：本机密钥非空时校验请求头中的分钟密钥 */
+/** 校验 mwfh-secret 请求头；本机密钥为空时直接放行，否则比对当前与前一分钟密钥 */
 function authorized(req) {
     if (ctx.db.data.secret === '') return true
     const secret = req.headers['mwfh-secret']
     return secret === nowSecret() || secret === prevSecret()
 }
 
-/** 去掉 URL host 的方括号，供 http.request 使用 */
+/** 解析目标地址为 URL 对象及 http.request 选项，hostname 已去除方括号 */
 function requestTarget(baseUrl) {
     const urlObj = new URL(baseUrl)
     return {
@@ -63,7 +61,7 @@ function requestTarget(baseUrl) {
     }
 }
 
-/** 解析 GET query 参数 */
+/** 将 GET 请求的查询串解析为键值对象，文字内容取自 data 字段 */
 function parseGetParams(req) {
     const params = {}
     new URL(req.url, `http://${req.headers.host}`).searchParams.forEach((v, k) => {
@@ -72,21 +70,19 @@ function parseGetParams(req) {
     return params
 }
 
-// ========== 服务端 ==========
+// ===== 服务端：接收文字、文件与 RTC 信令 =====
 
 /**
- * 上传超时保护：不用固定 socket 空闲超时。
- * Node 的 req.setTimeout 计时器在大文件背压、服务端写盘等待期间可能误判，
- * 几百兆文件持续在传却因"看起来空闲"被掐断。改为进度看门狗：
- * 每 UPLOAD_CHECK_MS 检查一次，只有连续 UPLOAD_STALL_MS 无任何字节推进才判失败。
- * 持续慢速传输（哪怕几十 KB/s）永远不超时。
+ * 上传超时判定参数：进度看门狗每 UPLOAD_CHECK_MS 检查一次，
+ * 仅当连续 UPLOAD_STALL_MS 内没有任何字节推进才判为超时。
+ * 持续慢速传输会不断续期，不受固定空闲时间限制。
  */
-const UPLOAD_STALL_MS = 10 * 60 * 1000   // 连续 10 分钟零进度才判超时
-const UPLOAD_CHECK_MS = 30 * 1000        // 每 30 秒检查一次进度
+const UPLOAD_STALL_MS = 10 * 60 * 1000   // 零进度持续时长阈值：10 分钟
+const UPLOAD_CHECK_MS = 30 * 1000        // 进度检查间隔：30 秒
 
 const server = http.createServer((req, res) => {
     if (!authorized(req)) {
-        logger.debug('HTTP', '鉴权失败', req.socket.remoteAddress)
+        logger.debug('HTTP', '请求密钥不匹配，已拒绝', req.socket.remoteAddress)
         res.writeHead(403)
         res.end(JSON.stringify({code: 403}))
         return
@@ -103,7 +99,7 @@ const server = http.createServer((req, res) => {
 
     if (req.method === 'GET') {
         const params = parseGetParams(req)
-        // 保留文案前缀，渲染层据此显示"复制"按钮
+        // 以发送方名称作为日志前缀，渲染层据此显示"复制"按钮
         logger.success(params.name || 'HTTP', `接收到新文字信息：${params.data || ''}`)
         res.end(JSON.stringify({code: 200}))
         return
@@ -112,15 +108,15 @@ const server = http.createServer((req, res) => {
     if (req.method === 'POST') {
         const from = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '未知来源'
         const started = Date.now()
-        logger.info('HTTP', `开始接收文件（来自 ${from}）`)
+        logger.info('HTTP', `开始接收文件，来源 ${from}`)
         savePostFile(req, ctx.db.data.saveFolderPath).then(result => {
-            // 保留文案前缀，渲染层据此显示"打开位置"按钮
+            // 以文件名作为日志前缀，渲染层据此显示"打开位置"按钮
             logger.success(result.fields.name || 'HTTP', `接收到新文件：${result.fields.fileName}`)
             logger.info('HTTP', `文件接收完成 [${result.fields.fileName}]（${formatBytes(result.size)}，耗时 ${Date.now() - started}ms）`)
             res.end(JSON.stringify({code: 200}))
         }).catch(err => {
             logger.error('HTTP', '文件接收失败', err)
-            // 解析过程中可能已部分写出响应头，重复 writeHead 会抛错并让连接直接断开
+            // 仅在响应头未写出时设置状态码，避免重复 writeHead 中断连接
             if (!res.headersSent) res.writeHead(500)
             if (!res.writableEnded) res.end(JSON.stringify({code: 500, msg: err.message}))
         })
@@ -136,7 +132,7 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({code: 405}))
 })
 
-/** 接收 RTC 信令并转发给渲染进程 */
+/** 解析 PUT 请求体，补全对端地址与密钥后按类型转发给渲染进程 */
 function handleRtcSignal(req, res) {
     const type = req.headers['mwfh-rtc-type']
     const remotePort = req.headers['mwfh-my-port']
@@ -153,32 +149,32 @@ function handleRtcSignal(req, res) {
                 : undefined
             payload.secret = remoteSecret
 
-            logger.success('HTTP', `收到远程连接指令（${type}）：${JSON.stringify(payload.data)}`, payload.name)
-
             if (type === 'offer') ctx.win.webContents.send('rtc-recv', JSON.stringify(payload))
             else if (type === 'answer') ctx.win.webContents.send('rtc-callback', JSON.stringify(payload))
 
             res.end(JSON.stringify({code: 200}))
         } catch (err) {
-            logger.error('HTTP', 'RTC 信令解析失败', err)
+            logger.error('HTTP', '远程连接指令解析失败', err)
             res.writeHead(500)
             res.end(JSON.stringify({code: 500, msg: err.message}))
         }
     })
     req.on('error', err => {
-        logger.error('HTTP', 'RTC 信令请求异常', err)
-        res.writeHead(500)
-        res.end(JSON.stringify({code: 500, msg: err.message}))
+        logger.error('HTTP', '远程连接指令传输异常', err)
+        // 与 POST 分支同样规避重复 writeHead：响应头已发出时只结束响应，确保错误码可靠送达。
+        if (!res.headersSent) res.writeHead(500)
+        if (!res.writableEnded) res.end(JSON.stringify({code: 500, msg: err.message}))
     })
 }
 
-// ========== 客户端 ==========
+// ===== 客户端：向对端发送文字、RTC 信令与文件 =====
 
 /**
- * 发送文字消息
+ * 以 GET 请求向对端发送文字，查询参数携带发送方名称与正文。
+ * 请求头带当前分钟密钥，非 200 或超时以 reject 结束；由 transfer-ipc 的文字发送处理器调用。
  * @param {string} secret 对方密钥
  * @param {string} baseUrl 对方地址
- * @param {object} params 查询参数
+ * @param {object} params 查询参数，含 name 与 data
  */
 function sendGet(secret, baseUrl, params = {}) {
     return new Promise((resolve, reject) => {
@@ -195,7 +191,7 @@ function sendGet(secret, baseUrl, params = {}) {
             res.setEncoding('utf8')
             res.on('data', chunk => raw += chunk)
             res.on('end', () => {
-                // 状态码判定必须在 end 里做，先 resolve 再 reject 无效
+                // 在响应结束时判定状态码，保证错误只走 reject 一条路径
                 if (res.statusCode !== 200) {
                     reject(new Error('文字发送错误：' + res.statusCode))
                     return
@@ -217,11 +213,12 @@ function sendGet(secret, baseUrl, params = {}) {
 }
 
 /**
- * 发送 RTC 信令（offer / answer）
+ * 以 PUT 请求向对端发送 offer 或 answer 信令，并在请求头附带本机密钥与端口。
+ * 由 rtc-ipc 的查看屏幕请求与响应处理器调用，非 200 或超时以 reject 结束。
  * @param {string} secret 对方密钥
  * @param {string} url 对方地址
- * @param {'offer'|'answer'} type
- * @param {object} payload
+ * @param {'offer'|'answer'} type 信令类型
+ * @param {object} payload 信令数据
  */
 function sendPutRtc(secret, url, type, payload = {}) {
     return new Promise((resolve, reject) => {
@@ -269,7 +266,9 @@ function sendPutRtc(secret, url, type, payload = {}) {
 }
 
 /**
- * 流式上传文件（multipart/form-data）
+ * 以 multipart/form-data 流式上传本地文件，附加字段一并提交。
+ * 由 transfer-ipc 的文件发送处理器调用；所有失败路径统一经 finish 收尾，
+ * 通过进度看门狗判定零进度超时。
  * @param {string} secret 对方密钥
  * @param {string} url 对方地址
  * @param {string} filePath 本地文件路径
@@ -282,18 +281,17 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         const fileName = path.basename(filePath)
         const boundary = `NodeFileBoundary_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
         let fileSize = 0
-        try { fileSize = fs.statSync(filePath).size } catch { /* 交给 createReadStream 报错 */ }
+        try { fileSize = fs.statSync(filePath).size } catch { /* 取不到大小时交由文件流报错 */ }
 
-        // 单一收尾入口：任何失败路径都先停掉文件流再结束请求。
-        // 旧实现只 reject，文件流仍继续 pipe 写入已关闭的 socket，日志里就是 write EPIPE。
+        // 单一收尾入口：任何失败路径都先停掉文件流、丢弃看门狗再结束请求，避免写入已关闭的连接。
         let req = null
         let stream = null
         let settled = false
-        let uploaded = 0            // 已推送字节数（含 multipart 头尾）
+        let uploaded = 0            // 累计推送字节数，含 multipart 头尾
         let lastProgressAt = Date.now()
         let stallTimer = null
 
-        // 进度看门狗：有字节推进就重置计时基准，只有长时间零进度才判超时。
+        // 进度看门狗：每次字节推进刷新计时基准，仅长时间零进度判超时
         const armStallWatch = () => {
             if (stallTimer) clearInterval(stallTimer)
             stallTimer = setInterval(() => {
@@ -302,7 +300,7 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
                     finish(new Error(`文件上传超时：连续 10 分钟无传输进度（已发送 ${formatBytes(uploaded)}）`))
                 }
             }, UPLOAD_CHECK_MS)
-            // 看门狗不能阻止进程退出；活跃连接本身持有 socket 句柄
+            // 取消看门狗对退出的阻塞，连接句柄本身即可维持进程活跃
             if (stallTimer && typeof stallTimer.unref === 'function') stallTimer.unref()
         }
         const noteProgress = (bytes) => {
@@ -314,8 +312,8 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
             if (!stream) return
             const s = stream
             stream = null
-            try { s.unpipe(req) } catch { /* 流可能已关闭 */ }
-            try { s.destroy() } catch { /* 流可能已关闭 */ }
+            try { s.unpipe(req) } catch { /* 流已关闭时忽略 */ }
+            try { s.destroy() } catch { /* 流已关闭时忽略 */ }
         }
 
         const friendly = err => {
@@ -338,7 +336,7 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
             stopStream()
             if (err) {
                 const wrapped = friendly(err)
-                if (req) { try { req.destroy() } catch { /* 已关闭 */ } }
+                if (req) { try { req.destroy() } catch { /* 已关闭时忽略 */ } }
                 reject(wrapped)
             } else {
                 resolve(result)
@@ -354,8 +352,7 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
                 'Mwfh-Secret': md5('Hua' + secret + timeKey(new Date()))
             }
         }, res => {
-            // 服务端已给出响应：无论 200 还是错误，都不该继续推送文件体。
-            // 大文件场景服务端提前失败时 socket 会被 RST，继续 write 必然 EPIPE。
+            // 收到响应即停止推送文件体：服务端已结束接收，继续写入只会被中断。
             stopStream()
             let raw = ''
             res.setEncoding('utf8')
@@ -363,7 +360,7 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
             res.on('end', () => {
                 if (res.statusCode !== 200) {
                     let msg = ''
-                    try { msg = (JSON.parse(raw) || {}).msg || '' } catch { /* 非 JSON 响应 */ }
+                    try { msg = (JSON.parse(raw) || {}).msg || '' } catch { /* 响应不是 JSON 时忽略解析 */ }
                     finish(new Error('文件传输错误：' + res.statusCode + (msg ? `（${msg}）` : '')))
                     return
                 }
@@ -377,9 +374,9 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
         req.on('error', err => finish(err))
         req.on('close', () => finish(new Error('连接被对方中断：请求未完成')))
 
-        // 用进度看门狗替代固定 socket 空闲超时：大文件持续在传就不会被掐断。
+        // 启用进度看门狗：只要持续有字节推进，慢速大文件就不会被判超时
         armStallWatch()
-        req.on('drain', () => noteProgress(0))   // socket 可写 = 对端在消费，续期
+        req.on('drain', () => noteProgress(0))   // socket 恢复可写说明对端仍在消费，刷新计时基准
 
         try {
             Object.entries(extraFields).forEach(([k, v]) => {
@@ -394,10 +391,10 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
 
             stream = fs.createReadStream(filePath)
             stream.on('error', err => finish(new Error('读取文件失败：' + err.message)))
-            // 每个数据块推进都续期：慢速持续传输不判超时，真正卡死才超时。
+            // 每个数据块到达都刷新计时基准，只对真正停滞的传输判超时
             stream.on('data', chunk => noteProgress(chunk.length))
             stream.pipe(req, {end: false})
-            // req.end(data) 把尾部作为最后一块数据写入，严格排在所有 pipe 数据之后
+            // 以 req.end 写入 multipart 尾部，确保排在所有 pipe 数据之后
             stream.on('end', () => {
                 if (settled) return
                 noteProgress(0)
@@ -411,13 +408,12 @@ function sendPostFile(secret, url, filePath, extraFields = {}, fieldName = 'file
 }
 
 /**
- * 流式接收 multipart/form-data 并落盘（几百兆文件不进内存）
- *
- * 状态机：part-head（读头部）→ part-body（写文件/读字段）→ 回到 part-head。
- * 边界 delimiter 可能跨 chunk，尾部保留 delim.length-1 字节与下一段拼接后再判。
- * 文件体用 createWriteStream 边收边写，内存占用恒定。
- * @param {http.IncomingMessage} req
- * @param {string} saveDir
+ * 流式接收 multipart/form-data 并直接落盘，内存占用与文件大小无关。
+ * 状态机在 part-head（读头部）与 part-body（写文件或读字段）之间切换直至结束边界。
+ * 跨 chunk 的边界通过保留 delim.length-1 字节与下一段拼接后判定。
+ * 由服务端 POST 分支调用，返回文件名、路径、大小与附加字段。
+ * @param {http.IncomingMessage} req 上传请求
+ * @param {string} saveDir 文件保存目录
  */
 function savePostFile(req, saveDir) {
     return new Promise((resolve, reject) => {
@@ -427,43 +423,40 @@ function savePostFile(req, saveDir) {
         const m = ct.match(/boundary=(.+)$/)
         if (!m) return reject(new Error('请求格式错误，非文件上传请求'))
         const boundary = Buffer.from('--' + m[1].trim())
-        // 字段间分隔符是 \r\n--boundary，文件体以 \r\n--boundary-- 收尾
+        // 分隔符由 CRLF 加边界组成，末尾再加 -- 表示请求结束
         const delim = Buffer.concat([Buffer.from('\r\n'), boundary])
 
         const fields = {}
         let fileResult = null
         let writeStream = null
-        let carry = Buffer.alloc(0)       // 跨 chunk 残留字节
-        let phase = 'head'                // head | body | done
+        let carry = Buffer.alloc(0)       // 跨 chunk 暂存的未处理字节
+        let phase = 'head'                // 当前解析阶段：head / body / done
         let headerBuf = Buffer.alloc(0)
         let pendingName = null
         let pendingFile = null
-        let bodyBuf = Buffer.alloc(0)     // 仅字段值用，文件直接写盘
+        let bodyBuf = Buffer.alloc(0)     // 仅用于普通字段值，文件内容直接写盘
         let settled = false
         let writeQueue = Promise.resolve()
 
         const fail = err => {
             if (settled) return
             settled = true
-            // 必须继续消费剩余请求体：pause 会让数据堆在 socket 里，
-            // Node 在响应结束后直接 RST 连接，发送端只看到 write EPIPE
-            // 而收不到带原因的 500 响应。
-            try { req.resume() } catch { /* 请求可能已结束 */ }
+            // 失败后继续消费请求体，让发送端能收到带原因的 500 响应而非连接重置。
+            try { req.resume() } catch { /* 请求已结束时忽略 */ }
             if (writeStream) {
-                try { writeStream.destroy() } catch { /* 已关闭 */ }
+                try { writeStream.destroy() } catch { /* 已关闭时忽略 */ }
                 writeStream = null
             }
             reject(err)
         }
 
-        /** 串行写盘，避免 write 返回 false 后丢数据 */
+        /** 把文件片段串行写入磁盘，避免写入背压期间丢数据 */
         const writeChunk = buf => {
             if (!buf.length || !writeStream) return
             writeQueue = writeQueue.then(() => new Promise((done) => {
                 if (settled) return done()
                 writeStream.write(buf, err => {
-                    // 写盘失败必须就地收尾：让 writeQueue 变成无人接管的 rejected Promise
-                    // 会产生未捕获异常，主进程崩溃后对端只看到 write EPIPE。
+                    // 写盘失败必须就地调用 fail 收尾，避免写队列产生未捕获的拒绝。
                     if (err) fail(err)
                     done()
                 })
@@ -476,13 +469,13 @@ function savePostFile(req, saveDir) {
             fileResult = {fileName, filePath, size: 0}
         }
 
-        /** 读一段数据：head 找 \r\n\r\n，body 找 delim */
+        /** 消费暂存数据：head 阶段定位头部结束标记，body 阶段定位边界分隔符 */
         const consume = () => {
             while (!settled && phase !== 'done') {
                 if (phase === 'head') {
                     const end = carry.indexOf('\r\n\r\n')
                     if (end === -1) {
-                        // 头部理论上很短，超过 64KB 视为畸形请求，防止无限缓存
+                        // 头部超过 64KB 视为畸形请求，中止解析以防无限缓存
                         if (carry.length > 65536) return fail(new Error('请求头过大'))
                         return
                     }
@@ -494,7 +487,7 @@ function savePostFile(req, saveDir) {
                     const fileM = headerStr.match(/filename="([^"]+)"/)
                     pendingName = nameM ? nameM[1] : null
                     if (fileM) {
-                        // 只取文件名，阻断 ../ 路径穿越
+                        // 仅取文件名写入保存目录，阻断路径穿越
                         const fileName = path.basename(decodeURIComponent(fileM[1]))
                         openFile(fileName, path.join(saveDir, fileName))
                         pendingFile = fileName
@@ -506,7 +499,7 @@ function savePostFile(req, saveDir) {
                 } else {
                     const idx = carry.indexOf(delim)
                     if (idx === -1) {
-                        // 尾部保留 delim.length-1 字节，边界可能被 chunk 切断
+                        // 尾部保留 delim.length-1 字节，供跨 chunk 的边界拼接
                         const keep = delim.length - 1
                         const flushLen = Math.max(0, carry.length - keep)
                         if (flushLen > 0) {
@@ -521,7 +514,7 @@ function savePostFile(req, saveDir) {
                         }
                         return
                     }
-                    // 边界前的内容属于当前 part
+                    // 分隔符前的数据属于当前 part
                     if (idx > 0) {
                         const piece = carry.slice(0, idx)
                         if (pendingFile) {
@@ -538,12 +531,12 @@ function savePostFile(req, saveDir) {
                         fields[pendingName] = bodyBuf.toString('utf8').trim()
                         pendingName = null
                     }
-                    // 边界后是 "--"（结束）或 "\r\n"（下一个 part）
+                    // 分隔符之后为 -- 时表示请求结束，否则继续解析下一个 part
                     if (after.slice(0, 2).toString() === '--') {
                         phase = 'done'
                         return
                     }
-                    carry = after.slice(2)   // 跳过 \r\n
+                    carry = after.slice(2)   // 跳过分隔符后的 CRLF
                     phase = 'head'
                 }
             }
@@ -559,7 +552,7 @@ function savePostFile(req, saveDir) {
         req.on('end', () => {
             if (settled) return
             try {
-                // 正常请求以 --boundary-- 结束（phase=done）；异常截断时兜底收尾已写内容
+                // 结束时等待写队列排空再 resolve，异常截断则对已写入内容兜底收尾
                 if (!fileResult) return fail(new Error('未解析到上传文件'))
                 const done = () => {
                     if (settled) return
@@ -580,36 +573,31 @@ function savePostFile(req, saveDir) {
     })
 }
 
-// ========== 生命周期 ==========
+// ===== 生命周期：服务启动、重启与超时配置 =====
 
-// Node 18+ 默认 requestTimeout=300000（5 分钟），大文件传不完就回 408 并断连。
-// 设为 0 关闭整体请求超时，改用客户端 socket 空闲超时保护，避免误伤几百兆文件。
+// 关闭整体请求超时，文件传输的超时判定交给上传进度看门狗。
 server.requestTimeout = 0
-server.headersTimeout = 120000   // 请求头 2 分钟足够，防慢速头攻击
+server.headersTimeout = 120000   // 请求头读取上限 2 分钟，防止慢速头攻击
 
 server.on('error', err => {
-    logger.error('HTTP', '传输服务异常', err)
+    logger.error('HTTP', '传输服务无法正常工作，请检查端口是否被占用', err)
 })
 
 function listen(port) {
-    server.listen(port, () => {
-        logger.success('HTTP', `服务启动成功：http://localhost:${port}`)
-    })
+    server.listen(port)
 }
 
-/** 启动或重启传输服务；重启等待 close 回调后再 listen，避免端口占用竞态 */
+/** 按 ctx.args.port 启动传输服务；已在监听时先 close 再 listen，确保端口释放完成 */
 function start() {
     const port = ctx.args.port ? Number(ctx.args.port) : 5216
     if (!ctx.args.port) ctx.args.port = port
 
     if (server.listening) {
-        logger.info('HTTP', '正在重启传输服务', {port})
         server.close(err => {
             if (err) {
-                logger.error('HTTP', '关闭旧服务失败', err)
+                logger.error('HTTP', '传输服务重启失败，新设置暂未生效', err)
                 return
             }
-            logger.info('HTTP', '旧服务已停止')
             listen(port)
         })
     } else {

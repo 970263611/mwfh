@@ -13,7 +13,7 @@
   "license": "MIT",
   "author": "dahua",
   "type": "commonjs",
-  "main": "main.js",
+  "main": "src/main/main.js",
   "scripts": {
     "dev": "electron .",
     "dev-uos": "npx electron . --no-sandbox --disable-gpu --disable-gpu-sandbox --ozone-platform=x11",

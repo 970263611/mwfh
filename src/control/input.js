@@ -3,12 +3,10 @@
 /**
  * 键鼠注入模块（koffi FFI，无 C++ 原生编译产物）
  *
- * 之所以替换 nut.js：
- *   1. nut.js 依赖 libnut 原生 addon，三端打包要带预编译二进制，Electron 42 ABI 易踩坑；
- *   2. 每次 setPosition 都要跨 Promise/微任务边界，高频移动时排队滞后；
- *   3. koffi 直接调系统 API 是同步 syscall，单次 <0.1ms，且项目已依赖 koffi。
+ * 职责：把主控端发来的量化键鼠事件通过系统 API 同步注入到被控端本机。
+ * 采用 koffi 直接调用系统 API，注入为同步 syscall，单次耗时 <0.1ms。
  *
- * 三端实现：
+ * 三端 FFI 后端，各自负责定位、按键与滚轮注入：
  *   Windows — user32.dll  SetCursorPos / mouse_event / keybd_event
  *   macOS   — CoreGraphics CGWarpMouseCursorPosition / CGEventPost
  *   Linux   — libXtst XTestFakeMotionEvent / XTestFakeButtonEvent / XTestFakeKeyEvent
@@ -16,14 +14,14 @@
  * 坐标协议：主控端发送 0..65535 量化整数（qx/qy），被控端线性映射到本地物理像素。
  * 全链路只有一次浮点乘法，量化误差在 1920 宽下约 0.029px，远小于 1px。
  *
- * 坐标系坑：Electron 的 screen.size 是 DIP（逻辑像素），而 Windows 的 SetCursorPos
- * 在 DPI-aware 进程里用物理像素。125%/150% 缩放下若直接用 DIP，鼠标会按比例偏移到
- * 左上角。Windows 后端因此提供 screenSize()（GetSystemMetrics 取物理像素），
- * InputPlayer 优先使用；macOS 的 CGWarpMouseCursorPosition 用逻辑点则保持不乘。
+ * 坐标系：Electron 的 screen.size 是 DIP（逻辑像素），而 Windows 的 SetCursorPos
+ * 在 DPI-aware 进程里用物理像素。缩放不为 100% 时直接使用 DIP 会让指针按比例偏移；
+ * Windows 后端因此提供 screenSize()（GetSystemMetrics 取物理像素）供播放器优先采用；
+ * macOS 的 CGWarpMouseCursorPosition 用逻辑点，保持不乘缩放系数。
  */
 
 const {screen} = require('electron')
-const logger = require('./logger')
+const logger = require('../core/logger')
 
 const QMAX = 65535
 
@@ -83,7 +81,7 @@ const SPECIAL_KEYS = {
     OSRight: {w: 0x5C, m: 54, x: 0xffec, ext: true}
 }
 
-/** 由规则生成键码映射，避免几百行手写表 */
+/** 由规则生成键码映射表，把浏览器 e.code 展开为三端键码 */
 function buildKeymap() {
     const map = {...SPECIAL_KEYS}
     for (const [letter, mac] of Object.entries(MAC_LETTER)) {
@@ -109,9 +107,10 @@ function buildKeymap() {
 const KEYMAP = buildKeymap()
 
 /**
- * 滚轮方向换算（三端共用）。
- * 浏览器 deltaY>0 表示向下滚；三端系统 API 的正值都表示向上滚，故取反。
- * 返回 -3..3 的格数，0 表示忽略微小抖动。
+ * 滚轮方向换算（三端共用的纯函数）。
+ * 浏览器 deltaY>0 表示向下滚；三端系统 API 的正值表示向上滚，故取反。
+ * @param {number} dy 浏览器滚轮事件的 deltaY
+ * @returns {number} -3..3 的格数，0 表示微小抖动被忽略
  */
 function wheelSteps(dy) {
     const n = Number(dy)
@@ -130,6 +129,10 @@ function createWinBackend(koffi) {
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     // SM_CXSCREEN=0 / SM_CYSCREEN=1：返回主屏物理像素，与 SetCursorPos 坐标系一致
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
+
+    // 键码到扫描码的映射在同一会话内固定，缓存 MapVirtualKeyA 结果避免
+    // 每次按键都跨 FFI 边界查询一次。
+    const scanCache = new Map()
 
     const MOUSEEVENTF_LEFTDOWN = 0x0002
     const MOUSEEVENTF_LEFTUP = 0x0004
@@ -164,7 +167,11 @@ function createWinBackend(koffi) {
         key: (code, down) => {
             const k = KEYMAP[code]
             if (!k) return false
-            const scan = MapVirtualKeyA(k.w, 0)
+            let scan = scanCache.get(k.w)
+            if (scan === undefined) {
+                scan = MapVirtualKeyA(k.w, 0)
+                scanCache.set(k.w, scan)
+            }
             const flags = (k.ext ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP)
             keybdEvent(k.w, scan, flags, 0)
             return true
@@ -173,10 +180,9 @@ function createWinBackend(koffi) {
 }
 
 // koffi 的 struct 注册在进程内是全局的，同名重复定义会抛
-// "Type 'CGPoint' is already defined"。第二次控制时 destroy() 后 start()
-// 重新构造后端，若每次都注册 CGPoint 就会在这里抛错 —— 表现为
-// "键鼠注入后端初始化失败"、第二次注入器建不起来、CGPoint 相关报错。
-// 用模块级标志保证跨会话只注册一次；已由其它模块注册时直接复用。
+// "Type 'CGPoint' is already defined"。后端会在每次 start() 时重建，
+// 因此用模块级标志保证 CGPoint 跨会话只注册一次；
+// 已由其它模块注册时直接复用。
 let cgPointRegistered = false
 function ensureCGPointStruct(koffi) {
     if (cgPointRegistered) return
@@ -208,12 +214,14 @@ function createMacBackend(koffi) {
     const kCGScrollWheelEventDeltaAxis1 = 9
 
     // CGEventCreateMouseEvent 的 loc 参数决定按钮/滚轮落在哪个坐标。
-    // 不能固定传 {x:0,y:0}（点击钉死左上角），也不能依赖 CGEventCreate(null)
-    // 读位置 —— 它取到的是"最近一次鼠标事件"的坐标，没有新事件时会是旧值；
-    // 远端连续只发 down/up 而 move 走不可靠通道丢失时，点击就落到旧位置。
-    // warp 时同步写入 lastPos，点击/滚轮直接用它，坐标始终对应最近一次 move。
-    let lastPos = {x: 0, y: 0}
-    let warpFailed = false    // 定位失败状态，避免高频移动刷屏日志
+    // 按键与滚轮事件使用 lastPos 作为该坐标：warp 定位时同步写入 lastPos，
+    // 因此点击/滚轮始终对应最近一次 move。
+    // 这里不读取 CGEventCreate(null) 的位置，它取的是"最近一次鼠标事件"坐标，
+    // 在没有新事件时会是过期值。
+    // 移动事件约 83fps，复用同一个坐标对象承载最近落点，
+    // 避免每个事件都产生一份短命对象进入垃圾回收。
+    const lastPos = {x: 0, y: 0}
+    let warpFailed = false    // 定位失败状态标志，用于抑制高频移动时的重复日志
 
     const postEvent = (event) => {
         post(kCGHIDEventTap, event)
@@ -222,7 +230,8 @@ function createMacBackend(koffi) {
 
     return {
         move: (x, y) => {
-            lastPos = {x, y}
+            lastPos.x = x
+            lastPos.y = y
             let rc = -1
             try {
                 rc = warp({x, y})
@@ -230,12 +239,12 @@ function createMacBackend(koffi) {
                 rc = -1
                 if (!warpFailed) {
                     warpFailed = true
-                    logger.error('INPUT', 'macOS 光标定位调用异常', err)
+                    logger.error('INPUT', '苹果系统光标定位调用异常', err)
                 }
             }
             // CGWarpMouseCursorPosition 非 0 表示定位失败（常见原因：无辅助功能权限）。
-            // 失败必须记到追踪面板，否则表现为"鼠标不动、点击不生效"却查不到原因；
-            // 高频移动时只在状态翻转时记一次，避免刷屏。
+            // 失败写入追踪面板供排查；仅在失败状态翻转时记录一次，
+            // 使高频移动中的重复失败不产生刷屏日志。
             if (rc !== 0 && !warpFailed) {
                 warpFailed = true
                 logger.error('INPUT', 'macOS 光标定位失败',
@@ -328,8 +337,13 @@ function createBackend() {
 
 // ========== 事件播放器 ==========
 
-class InputPlayer {
-    /** backend 可注入，便于把播放器逻辑与具体 FFI 后端解耦 */
+class RemoteInputReplayer {
+    /**
+     * 构建播放器并初始化后端与屏幕尺寸。
+     * backend / screen 可注入，便于把播放器逻辑与具体 FFI 后端解耦。
+     * @param {object|null} injectedBackend 注入的 FFI 后端，缺省时按平台创建
+     * @param {object|null} injectedScreen 注入的 Electron Display，缺省时取主显示器
+     */
     constructor(injectedBackend = null, injectedScreen = null) {
         this.backend = injectedBackend || createBackend()
         this.display = injectedScreen || screen.getPrimaryDisplay()
@@ -338,6 +352,8 @@ class InputPlayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.lastSeq = -1
+        // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
+        this.pixel = {px: 0, py: 0}
         // 显示器热插拔时单次刷新失败不能让主进程崩溃
         this.screenTimer = setInterval(() => {
             try { this.#refreshScreen() } catch (e) { /* 忽略单次刷新失败 */ }
@@ -345,7 +361,7 @@ class InputPlayer {
     }
 
     /**
-     * 以注入 API 的真实坐标系计算屏幕尺寸。
+     * 以注入 API 所在坐标系计算屏幕像素尺寸，供 #toPixel 做量化到像素的映射。
      * Windows 后端提供 screenSize()（GetSystemMetrics 物理像素），优先采用；
      * 无该接口时按平台换算：macOS 逻辑点不乘，Linux XTest 乘 scaleFactor。
      */
@@ -365,18 +381,30 @@ class InputPlayer {
     }
 
     #refreshScreen() {
-        this.display = screen.getPrimaryDisplay()
+        const next = screen.getPrimaryDisplay()
+        if (!next) return
+        const prev = this.display
+        // 显示参数未变化时跳过物理像素重算，避免每秒多次 FFI 查询；
+        // 热插拔、缩放比例或尺寸变化都会触发重新计算。
+        if (prev && prev.id === next.id && prev.scaleFactor === next.scaleFactor &&
+            prev.size.width === next.size.width && prev.size.height === next.size.height) return
+        this.display = next
         this.#computeScreenSize()
     }
 
-    /** 量化整数 → 本地像素；按画面像素边界映射，末像素 clamp 到 screenW-1 */
+    /**
+     * 把主控端的量化坐标映射到本地像素坐标。
+     * 输入先 clamp 到 0..QMAX，再按屏幕尺寸线性映射，末像素 clamp 到 screenW-1 / screenH-1。
+     * @param {number} qx 横向量化值（0..65535）
+     * @param {number} qy 纵向量化值（0..65535）
+     * @returns {{px: number, py: number}} 本地物理像素坐标
+     */
     #toPixel(qx, qy) {
         const x = Math.max(0, Math.min(QMAX, Math.round(Number(qx) || 0)))
         const y = Math.max(0, Math.min(QMAX, Math.round(Number(qy) || 0)))
-        return {
-            px: Math.min(this.screenW - 1, Math.round(x * this.screenW / QMAX)),
-            py: Math.min(this.screenH - 1, Math.round(y * this.screenH / QMAX))
-        }
+        this.pixel.px = Math.min(this.screenW - 1, Math.round(x * this.screenW / QMAX))
+        this.pixel.py = Math.min(this.screenH - 1, Math.round(y * this.screenH / QMAX))
+        return this.pixel
     }
 
     #move(qx, qy) {
@@ -385,20 +413,22 @@ class InputPlayer {
         try {
             this.backend.move(px, py)
         } catch (err) {
-            logger.debug('INPUT', '鼠标位置更新失败', err)
+            // 单次定位失败不影响后续事件，跳过即可
         }
     }
 
-    /** 播放单个事件；仅移动通道事件做 seq 过滤，防止重复/乱序导致位置回退 */
+    /**
+     * 播放单个远端输入事件，按事件类型分派到后端或状态集合。
+     * 仅移动通道事件做 seq 过滤，防止重复/乱序导致位置回退。
+     * @param {object} evt 事件对象，t 为类型，s 为序号，其余字段按类型携带参数
+     * @returns {boolean} 事件是否被接受
+     */
     play(evt) {
         if (!evt || typeof evt !== 'object' || !evt.t) return false
         // 双通道共用主控端递增序号，但两条通道到达顺序不保证一致：
         // move/wheel 走无序不可靠通道，down/up/kd/ku 走可靠有序通道。
-        // 高频移动时大量 move 先把 lastSeq 推高，在途的 down/up/kd/ku
-        // 就会因序号较小被误判为"过期"而丢弃 —— 表现为刚开始能点击，
-        // 之后点击与按键全部失效。
-        // 修正：移动事件过期仍丢弃；控制事件即使序号落后也必须执行，
-        // 但只允许它推进序号上限，防止后到的旧 move 把光标拉回原位。
+        // 因此移动事件过期仍丢弃；控制事件即使序号落后也必须执行，
+        // 并且只允许它推进序号上限，防止后到的过期 move 把光标拉回原位。
         if (typeof evt.s === 'number' && evt.t !== 'releaseAll') {
             if (evt.t === 'move' || evt.t === 'wheel') {
                 if (evt.s <= this.lastSeq) return false
@@ -447,12 +477,17 @@ class InputPlayer {
             }
             return true
         } catch (err) {
-            logger.debug('INPUT', '输入事件执行失败', err)
+            // 单个事件异常不影响后续事件，直接跳过
             return false
         }
     }
 
-    /** 批量播放（保留接口兼容） */
+    /**
+     * 批量播放输入事件，按顺序逐个调用 play()。
+     * @param {Array} eventArr 事件数组
+     * @param {number} delayMs 预留参数，当前不参与播放时序
+     * @returns {boolean} 数组非空时返回 true，否则 false
+     */
     playBatch(eventArr, delayMs = 0) {
         if (!Array.isArray(eventArr) || eventArr.length === 0) return false
         for (const item of eventArr) this.play(item)
@@ -478,7 +513,7 @@ class InputPlayer {
             this.releaseAll()
             clearInterval(this.screenTimer)
         } catch (err) {
-            logger.debug('INPUT', '释放按键时发生异常', err)
+            // 释放阶段的异常不影响注入器销毁
         }
     }
 }
@@ -487,28 +522,26 @@ class InputPlayer {
 
 let player = null
 
-/** 启动注入器（提前调用，避免首帧输入丢失） */
+/** 启动注入器，创建单例播放器；在接收输入前调用以就绪 FFI 后端。 */
 function start() {
     if (player) return
     try {
-        player = new InputPlayer()
+        player = new RemoteInputReplayer()
         logger.success('INPUT', '键鼠注入已就绪')
     } catch (err) {
-        logger.error('INPUT', '键鼠注入后端初始化失败', err)
+        logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
     }
 }
 
-/** 播放输入事件 */
+/** 向单例注入器播放输入事件；注入器未就绪时先尝试启动。 */
 let lastNoPlayerLog = 0
 function playInput(evt) {
     if (!player) {
-        // 第二次控制时注入器可能被上一轮 stopInput/restore 的异步收尾清掉，
-        // 而 prepareInput 的预热要么没到、要么更早到达被后者覆盖。
-        // 收到真实键鼠事件即证明当前处于被控注入期，立即重建注入器，
-        // 不再把事件静默丢弃 —— 这正是"第一次能用、第二次完全失效"的根因。
+        // 收到真实键鼠事件即表明当前处于被控注入期，
+        // 若注入器尚未就绪则立即重建，不静默丢弃事件。
         start()
         if (!player) {
-            // 重建失败（FFI 初始化异常）时限流上报，避免每个事件刷屏
+            // 重建失败（FFI 初始化异常）时限流上报，使高频事件不产生刷屏日志
             const now = Date.now()
             if (now - lastNoPlayerLog >= 5000) {
                 lastNoPlayerLog = now
@@ -520,13 +553,12 @@ function playInput(evt) {
     player.play(evt)
 }
 
-/** 停止注入器 */
+/** 停止注入器，释放按键并销毁单例播放器。 */
 function destroy() {
     if (player) {
         player.destroy()
         player = null
-        logger.info('INPUT', '键鼠注入已停止')
     }
 }
 
-module.exports = {start, playInput, destroy, QMAX, InputPlayer, wheelSteps}
+module.exports = {start, playInput, destroy, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}

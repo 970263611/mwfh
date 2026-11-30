@@ -2,18 +2,18 @@ const {contextBridge, ipcRenderer, webUtils} = require('electron/renderer')
 
 /**
  * IPC 回调缓存
- * 使用对象存储回调函数，避免重复注册监听器导致内存泄漏和重复触发
- * 所有监听器在 preload 加载时一次性注册，之后只替换回调函数
+ * 按通道集中存放渲染层注入的回调函数；所有 ipcRenderer 监听器在 preload 加载时一次性注册，
+ * 收到主进程推送后查表调用对应回调，页面只需替换函数引用即可切换处理逻辑。
  */
 const ipcHandlers = {
-    traceShow: null,     // 日志追踪显示回调
-    rtcRecv: null,       // RTC offer 接收回调
-    rtcCallback: null,   // RTC answer 接收回调
-    rtcExit: null,       // RTC 退出回调
-    disconnectControlled: null  // 被控端主动断开回调
+    traceShow: null,     // trace-show 通道的日志追踪显示回调
+    rtcRecv: null,       // rtc-recv 通道的 RTC offer 接收回调
+    rtcCallback: null,   // rtc-callback 通道的 RTC answer 接收回调
+    rtcExit: null,       // rtc-exit 通道的 RTC 退出回调
+    disconnectControlled: null  // disconnect-controlled 通道的被控端主动断开回调
 }
 
-// ========== 全局 IPC 监听（一次性注册） ==========
+// ========== 全局 IPC 监听：preload 加载时一次性注册，收到推送后转发给缓存回调 ==========
 
 ipcRenderer.on('trace-show', (_, trace) => {
     if (ipcHandlers.traceShow) ipcHandlers.traceShow(trace)
@@ -35,46 +35,46 @@ ipcRenderer.on('disconnect-controlled', () => {
     if (ipcHandlers.disconnectControlled) ipcHandlers.disconnectControlled()
 })
 
-// ========== 暴露给渲染进程的 API ==========
+// ========== 通过 contextBridge 暴露到 window.ea 的 API ==========
 
 contextBridge.exposeInMainWorld('ea', {
-    // ----- 单向发送（fire-and-forget） -----
+    // ----- 单向发送：ipcRenderer.send，不等待返回值 -----
 
-    // 节点管理
+    // 节点管理：增删改节点后由主进程持久化
     addNode: (node) => ipcRenderer.send('addNode', node),
     updateNode: (node) => ipcRenderer.send('updateNode', node),
     delNode: (node) => ipcRenderer.send('delNode', node),
 
-    // 消息发送
+    // 消息发送：文本与文件分别走 sendT / sendF
     sendT: (text) => ipcRenderer.send('sendT', text),
     sendF: (file) => ipcRenderer.send('sendF', file),
 
-    // 配置保存
+    // 配置与追踪项保存：路径、节点名及日志追踪记录
     saveFolderPath: (path) => ipcRenderer.send('saveFolderPath', path),
     saveNodeName: (nodeName) => ipcRenderer.send('saveNodeName', nodeName),
     addTrace: (trace) => ipcRenderer.send('addTrace', trace),
     clearTrace: () => ipcRenderer.send('clearTrace'),
     showItem: (fileName) => ipcRenderer.send('showItem', fileName),
 
-    // RTC 相关
+    // RTC 建连：viewOtherNode 发起，callbackViewNode 应答
     viewOtherNode: (node, data) => ipcRenderer.send('viewOtherNode', node, data),
     callbackViewNode: (node, data) => ipcRenderer.send('callbackViewNode', node, data),
 
-    // 窗口控制
+    // 窗口控制：最大化、最小化、还原
     maximize: () => ipcRenderer.send('maximize'),
     minimize: () => ipcRenderer.send('minimize'),
     unmaximize: () => ipcRenderer.send('unmaximize'),
     restore: () => ipcRenderer.send('restore'),
 
-    // 键鼠控制
+    // 键鼠控制：启动、准备、停止远端输入采集
     monitorInput: (payload) => ipcRenderer.send('monitorInput', payload),
     prepareInput: () => ipcRenderer.send('prepareInput'),
     stopInput: () => ipcRenderer.send('stopInput'),
 
-    // 密钥相关
+    // 密钥相关：保存本地密钥
     saveMySecret: (secretKey) => ipcRenderer.send('saveMySecret', secretKey),
 
-    // ----- 异步请求（有返回值） -----
+    // ----- 异步请求：ipcRenderer.invoke，返回主进程处理结果 -----
 
     getNodes: () => ipcRenderer.invoke('get-nodes'),
     getSaveFolderPath: () => ipcRenderer.invoke('get-save-folder-path'),
@@ -86,31 +86,31 @@ contextBridge.exposeInMainWorld('ea', {
     getMySecret: () => ipcRenderer.invoke('get-my-secret'),
     getPublicIPv6: () => ipcRenderer.invoke('get-public-ipv6'),
 
-    // ----- 主进程推送监听（替换回调方式） -----
+    // ----- 主进程推送监听：注入回调到 ipcHandlers，由全局监听器调用 -----
 
-    /** 设置日志追踪回调 */
+    /** 设置日志追踪回调，trace-show 推送时调用 */
     onTraceShow: (callback) => {
         ipcHandlers.traceShow = callback
     },
-    /** 设置 RTC offer 接收回调 */
+    /** 设置 RTC offer 接收回调，rtc-recv 推送时调用 */
     rtcRecv: (callback) => {
         ipcHandlers.rtcRecv = callback
     },
-    /** 设置 RTC answer 接收回调 */
+    /** 设置 RTC answer 接收回调，rtc-callback 推送时调用 */
     rtcCallback: (callback) => {
         ipcHandlers.rtcCallback = callback
     },
-    /** 设置 RTC 退出回调 */
+    /** 设置 RTC 退出回调，rtc-exit 推送时调用 */
     rtcExit: (callback) => {
         ipcHandlers.rtcExit = callback
     },
 
-    /** 设置被控端主动断开回调 */
+    /** 设置被控端主动断开回调，disconnect-controlled 推送时调用 */
     onDisconnectControlled: (callback) => {
         ipcHandlers.disconnectControlled = callback
     },
 
-    /** 清空所有回调（页面卸载时调用） */
+    /** 清空全部 IPC 回调，页面卸载时调用，使全局监听器持有的引用全部置空 */
     clearAllIpcCallbacks: () => {
         ipcHandlers.traceShow = null
         ipcHandlers.rtcRecv = null
@@ -119,30 +119,30 @@ contextBridge.exposeInMainWorld('ea', {
         ipcHandlers.disconnectControlled = null
     },
 
-    // ----- 拖拽上传 -----
+    // ----- 拖拽上传：将拖入的文件路径通过 file-drop 自定义事件交给页面 -----
 
     /**
-     * 绑定文件拖拽上传区域
+     * 为指定元素绑定拖拽监听，拖放后用 webUtils.getPathForFile 取路径并派发 file-drop 事件
      * @param {string} elementId - 拖拽区域 DOM 元素 ID
      */
     bindDropArea: (elementId) => {
         const el = document.getElementById(elementId)
         if (!el) return
 
-        // 拖拽经过：高亮样式
+        // 拖拽经过：阻止默认行为并高亮拖拽区域
         el.addEventListener('dragover', (e) => {
             e.preventDefault()
             el.style.borderColor = '#165DFF'
             el.style.background = 'rgba(22,93,255,0.02)'
         })
 
-        // 拖拽离开：恢复样式
+        // 拖拽离开：还原边框与背景样式
         el.addEventListener('dragleave', () => {
             el.style.borderColor = 'var(--border)'
             el.style.background = 'transparent'
         })
 
-        // 拖拽放下：获取文件路径并触发自定义事件
+        // 拖拽放下：还原样式，取所有文件路径并派发 file-drop 自定义事件
         el.addEventListener('drop', (e) => {
             e.preventDefault()
             el.style.borderColor = 'var(--border)'

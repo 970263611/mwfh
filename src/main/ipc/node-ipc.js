@@ -1,10 +1,9 @@
 'use strict'
 
-/** 节点管理 IPC：增删改查，数据落在 ctx.db */
+/** 节点管理 IPC：addNode / updateNode / delNode 写入 ctx.db.data.nodes，get-nodes 返回节点列表 */
 
 const {ipcMain} = require('electron')
-const ctx = require('../context')
-const logger = require('../logger')
+const ctx = require('../../core/context')
 
 function register() {
     ipcMain.on('addNode', async (event, node) => {
@@ -15,7 +14,6 @@ function register() {
             ctx.db.data.nodes.push(node)
         }
         await ctx.db.write()
-        logger.info('NODE', '节点已保存', node.name)
     })
 
     ipcMain.on('updateNode', async (event, node) => {
@@ -27,13 +25,11 @@ function register() {
             ctx.db.data.nodes.push(node)
         }
         await ctx.db.write()
-        logger.info('NODE', '节点已更新', node.name)
     })
 
     ipcMain.on('delNode', async (event, node) => {
         ctx.db.data.nodes = ctx.db.data.nodes.filter(n => n.name !== node.name)
         await ctx.db.write()
-        logger.info('NODE', '节点已删除', node.name)
     })
 
     ipcMain.handle('get-nodes', async () => ctx.db.data.nodes)

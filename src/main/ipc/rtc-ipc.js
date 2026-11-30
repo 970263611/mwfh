@@ -1,13 +1,13 @@
 'use strict'
 
-/** RTC 信令转发 IPC：offer / answer 经 HTTP 服务送达对端 */
+/** RTC 信令转发 IPC：viewOtherNode 发 offer，callbackViewNode 发 answer，均经 http.sendPutRtc 送达对端 */
 
 const {ipcMain, screen} = require('electron')
 
-const ctx = require('../context')
-const logger = require('../logger')
+const ctx = require('../../core/context')
+const logger = require('../../core/logger')
 const http = require('../http')
-const {normalizeAddr} = require('../utils')
+const {normalizeAddr} = require('../../core/utils')
 
 function register() {
     ipcMain.on('viewOtherNode', async (event, node, data) => {
@@ -15,10 +15,8 @@ function register() {
         http.sendPutRtc(node.secret, addr, 'offer', {
             name: ctx.db.data.nodeName,
             data
-        }).then(() => {
-            logger.success('RTC', `[${node.name}] 查看屏幕请求已送达`)
         }).catch(err => {
-            logger.error('RTC', `[${node.name}] 查看屏幕请求失败`, err)
+            logger.error('RTC', `向【${node.name}】发起观看请求失败，请检查对方是否在线`, err)
             if (ctx.win && !ctx.win.isDestroyed()) ctx.win.webContents.send('rtc-exit')
         })
     })
@@ -30,10 +28,12 @@ function register() {
             name: ctx.db.data.nodeName,
             screen: {width: primary.size.width, height: primary.size.height},
             data
-        }).then(() => {
-            logger.success('RTC', `[${node.addr}] 查看屏幕响应成功`)
         }).catch(err => {
-            logger.error('RTC', `[${node.addr}] 查看屏幕响应失败`, err)
+            logger.error('RTC', `[${node.addr}] 查看屏幕响应失败，请检查对方是否在线`, err)
+            // 响应发送失败时向渲染层发 disconnect-controlled，通知被控端清理遮罩并退出被控态。
+            if (ctx.win && !ctx.win.isDestroyed()) {
+                ctx.win.webContents.send('disconnect-controlled')
+            }
         })
     })
 }

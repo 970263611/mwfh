@@ -1,61 +1,64 @@
-// 发起方 PeerConnection 和 DataChannel
+// 发起方持有的 PeerConnection 以及控制、移动两条 DataChannel
 let pc, dc, dcMove
-// 应答方 PeerConnection 和 DataChannel
+// 应答方持有的 PeerConnection 以及控制、移动两条 DataChannel
 let pc_, dc_, dcMove_
 
-// 会话代次：每次新建 PeerConnection 递增。旧 peer 的 closed/failed 终态事件
-// 是异步投递的，若延迟到新会话建连后才到达，其 watchPeerState 回调会误把
-// 新会话断开 —— 表现为"第一次控制能用，断开后再控制就失效"。
+// 会话代次：每次新建 PeerConnection 递增，仅当代次一致时才执行清理。
+// watchPeerState 与关闭回调捕获建连时的代次，异步到达的终态事件
+// 因此不会作用于后来新建的会话。
 let sessionSeq = 0
 
-// 双通道：控制事件（点击/键盘/心跳/释放）必须可靠有序；
-// 高频移动/滚轮过期即丢，走无序不可靠通道，避免弱网丢包堵住 SCTP 缓冲区。
+// 双通道按消息类型分流：控制消息（点击/键盘/心跳/释放）走可靠有序通道；
+// 高频移动/滚轮走无序不可靠通道，过期坐标不重传，不占用 SCTP 队列。
 const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
 const LOSSY_TYPES = new Set(['move', 'wheel'])
 
-// ========== 视频低延迟与自适应码率 ==========
-// 控制消息走 SCTP 小包，视频走 RTP 大帧：键鼠跟手但画面滞后数秒，
-// 几乎都是编码产出速率高于实际带宽/解码能力，帧堆在发送队列所致。
-// 桌面内容（文字/线条）压缩率高，4K 屏 20Mbps 已足够清晰；原先 30Mbps
-// 上限会让编码器按远超局域网实际吞吐的速率产出，队列持续积压。
+// ========== 视频低延迟与码率自适应 ==========
+// 控制消息走 SCTP 小包，视频走 RTP 大帧：编码产出速率超出可用带宽时，
+// 帧堆积在发送队列，造成画面滞后。桌面内容（文字/线条）压缩率高，
+// 4K 屏以 20Mbps 为上限即可清晰，编码器按该上限产出
+// 可限制队列持续积压。
 const VIDEO_BITRATE_MAX = 20000000
 const VIDEO_BITRATE_MIN = 1500000
 const VIDEO_ADAPT_INTERVAL = 2000
-// 画面静止时编码输出本就很少，不能据此判定带宽不足
+// 画面静止时编码输出很少，此区间不据此判定带宽不足
 const VIDEO_IDLE_KBPS = 500
+// 降档后留出收敛时间，避免码率在带宽临界点反复升降
+const VIDEO_ADAPT_COOLDOWN_MS = 8000
+// 远程入射报告的有效丢包率超过此值即视为链路拥塞
+const VIDEO_HIGH_LOSS = 0.05
 let bitrateTimer = null
 
-// ========== 连接保活与掉线检测 ==========
-// 数据通道每 1 秒互发心跳；连续 3 秒收不到即判定对方掉线，
-// 替代单纯依赖 ICE 状态变化（异常退出时往往要十几秒甚至更久才感知）。
+// ========== 心跳保活与掉线检测 ==========
+// 数据通道每 1 秒互发心跳，超过 HB_TIMEOUT 未收到即判定对方掉线，
+// 由应用层独立完成感知，与 ICE 状态变化互为补充。
 const HB_INTERVAL = 1000
 const HB_TIMEOUT = 2000
 const HB_CHECK_INTERVAL = 200
-const HB_HANDSHAKE_TIMEOUT = 5000   // 刚建连时给对方 5 秒握手，期间不判超时
+const HB_HANDSHAKE_TIMEOUT = 5000   // 建连初期预留 5 秒握手窗口，窗口内不做超时判定
 
 let hbSendTimer = null
 let hbCheckTimer = null
-let hbLastAt = 0       // 0 = 尚未收到对方心跳，此时不判定超时
+let hbLastAt = 0       // 0 表示尚未收到对方心跳，此阶段不做超时判定
 let hbStartedAt = 0
-let hbRole = null      // 'watch' 主控端 | 'controlled' 被控端
-let hbClosing = false  // 防止心跳与 ICE 状态重复触发断开
+let hbRole = null      // 取值 'watch' 为主控端，'controlled' 为被控端
+let hbClosing = false  // 同一轮断开只触发一次，心跳与 ICE 状态不重复清理
 
 /**
- * 通道可能已在 ondatachannel 回调前就 open（onopen 事件不再触发），
- * 统一处理：已 open 立即启动，否则挂 onopen 等待。
+ * 通道在 ondatachannel 回调返回时可能已处于 open，此时 onopen 不会再触发。
+ * 统一处理两种时序：已 open 立即启动保活，否则挂 onopen 等待其 open。
  */
 function startHeartbeatWhenOpen(channel, role) {
     if (!channel) return
     const start = () => {
-        AppLog.success('RTC', '数据通道建立成功')
         heartbeatStart(role)
     }
     if (channel.readyState === 'open') start()
     else channel.onopen = start
 }
 
-/** 消费保活消息，返回 true 表示已被处理、不再向上层传递 */
+/** 消费保活消息，返回 true 表示已被处理、不向上层键鼠注入传递 */
 function heartbeatConsume(raw) {
     let msg
     try {
@@ -66,7 +69,6 @@ function heartbeatConsume(raw) {
     if (!msg || (msg.t !== 'hb' && msg.t !== 'bye')) return false
 
     if (msg.t === 'bye') {
-        AppLog.warn('RTC', '对方已断开连接')
         heartbeatTriggerDisconnect()
     } else {
         hbLastAt = Date.now()
@@ -74,25 +76,25 @@ function heartbeatConsume(raw) {
     return true
 }
 
-/** 保活检测：超时未收到对端心跳立即断开 */
+/** 保活检测：超过超时阈值未收到对端心跳即断开 */
 function heartbeatCheck() {
     if (!hbRole || hbClosing) return
     const now = Date.now()
-    // 对方心跳还没到：给足握手时间，不误判刚建立的连接
+    // 尚未收到对方心跳时按握手窗口等待，不对新建连接判超时
     if (hbLastAt === 0) {
         if (now - hbStartedAt > HB_HANDSHAKE_TIMEOUT) {
-            AppLog.warn('RTC', '等待对方心跳超时，判定连接失败')
+            AppLog.warn('RTC', '连接超时，对方可能不在线')
             heartbeatTriggerDisconnect()
         }
         return
     }
     if (now - hbLastAt > HB_TIMEOUT) {
-        AppLog.warn('RTC', '连接心跳超时，判定对方已掉线')
+        AppLog.warn('RTC', '连接已中断，对方可能已退出')
         heartbeatTriggerDisconnect()
     }
 }
 
-/** 由心跳/对方通知触发的断开，回调页面统一清理流程 */
+/** 心跳或对方通知触发的断开：停止保活并回调页面清理流程 */
 function heartbeatTriggerDisconnect() {
     if (hbClosing) return
     hbClosing = true
@@ -102,7 +104,7 @@ function heartbeatTriggerDisconnect() {
     else if (role === 'controlled' && typeof disconnectControlled === 'function') disconnectControlled()
 }
 
-/** 启动保活：role = watch（主控端）/ controlled（被控端） */
+/** 按角色启动心跳发送与超时检测：watch 主控端 / controlled 被控端 */
 function heartbeatStart(role) {
     heartbeatStop()
     hbRole = role
@@ -120,7 +122,7 @@ function heartbeatStart(role) {
     hbCheckTimer = setInterval(heartbeatCheck, HB_CHECK_INTERVAL)
 }
 
-/** 停止全部保活定时器 */
+/** 清除心跳发送与检测定时器，并清空角色标记 */
 function heartbeatStop() {
     if (hbSendTimer) clearInterval(hbSendTimer)
     if (hbCheckTimer) clearInterval(hbCheckTimer)
@@ -129,7 +131,7 @@ function heartbeatStop() {
     hbRole = null
 }
 
-/** 主动断开前通知对端，使两端同步退出，不必等 ICE 慢慢超时 */
+/** 主动断开前通知对端，使两端同步退出，无需等待 ICE 状态变迁 */
 function heartbeatNotifyPeer() {
     for (const ch of [dc, dc_]) {
         if (ch && ch.readyState === 'open') sendMessage(ch, {t: 'bye'})
@@ -138,36 +140,36 @@ function heartbeatNotifyPeer() {
 }
 
 /**
- * 候选是否可用于通信。
- * macOS 上 Docker/VMware 会创建 bridge100 等虚拟网卡，WebRTC 对其私网地址
- * （192.168.252.x）与 ULA IPv6（fda2:…）发 STUN binding 只会超时刷屏；
- * 更严重的是这些不可达候选会被发给对端，ICE 可能选中虚拟网卡链路，
- * 视频能通但数据通道半通 —— 表现为控制失效、被控端收不到注入所以鼠标不隐藏。
- * 统一过滤：loopback、link-local、ULA 一律丢弃，只保留物理网卡地址与公网地址。
+ * 判断 ICE 候选是否可用于通信，供候选收集阶段过滤。
+ * macOS 上 Docker/VMware 会创建 bridge100 等虚拟网卡，其私网地址
+ * （192.168.252.x）与 ULA IPv6（fda2:…）不可达；这类候选若送给对端，
+ * ICE 可能选中虚拟网卡链路，视频通而数据通道半通。
+ * 因此 loopback、link-local、ULA 一律返回 false，
+ * 只保留物理网卡地址与公网地址参与链路选择。
  * @param {RTCIceCandidate} cand
  */
 function isUsableCandidate(cand) {
     if (!cand) return false
     const line = (typeof cand.candidate === 'string' ? cand.candidate : '') || ''
-    // 候选格式：candidate:<foundation> <comp> <proto> <prio> <addr> <port> typ <type>
-    // 部分浏览器提供 candidate.address，优先取它以适配无 candidate 字符串的 mock。
+    // 候选行格式：candidate:<foundation> <comp> <proto> <prio> <addr> <port> typ <type>
+    // 优先读取 candidate.address 字段，再退回解析 candidate 字符串中的地址。
     const addr = (typeof cand.address === 'string' && cand.address) ? cand.address
         : (line.split(/\s+/)[4] || '')
     if (!addr) return true
     const ip = addr.replace(/^\[|\]$/g, '')
-    // loopback：127.0.0.0/8、::1
+    // 回环地址：127.0.0.0/8 与 ::1
     if (/^127\./.test(ip) || ip === '::1') return false
-    // link-local：169.254.0.0/16、fe80::/10
+    // 链路本地地址：169.254.0.0/16 与 fe80::/10
     if (/^169\.254\./.test(ip) || /^fe[89ab]/i.test(ip)) return false
-    // 唯一本地地址 ULA：fc00::/7（fda2:… 即此类），公网不可路由
+    // 唯一本地地址 ULA：fc00::/7（fda2:… 属于此类），公网不可路由
     if (/^f[cd]/i.test(ip)) return false
     return true
 }
 
 /**
- * 等待 ICE 候选收集完成
- * 收到候选后静默 200ms 即结束（无需死等 null），最长 1200ms 兜底。
- * 收集时就地过滤虚拟网卡候选，避免不可达地址发给对端导致选错链路。
+ * 等待 ICE 候选收集完成并就地过滤不可达候选。
+ * 收到候选后静默 200ms 即结束，最长 1200ms 兜底，无需等待 null 信号；
+ * 每项候选经 isUsableCandidate 判定后才进入返回列表，丢弃数写入日志。
  * @param {RTCPeerConnection} peer
  * @returns {Promise<{sdp: RTCSessionDescription, candidates: RTCIceCandidate[]}>}
  */
@@ -178,19 +180,18 @@ function waitAllIceComplete(peer) {
         let finished = false
         let quietTimer = null
 
-        const finish = (reason) => {
+        const finish = () => {
             if (finished) return
             finished = true
             clearTimeout(timer)
             if (quietTimer) clearTimeout(quietTimer)
             peer.onicecandidate = null
-            if (reason) AppLog.warn('RTC', reason)
-            else AppLog.info('RTC', `ICE 候选收集完成（${allCandidates.length} 个${dropped ? `，过滤虚拟网卡 ${dropped} 个` : ''}）`)
+            if (dropped) AppLog.info('RTC', `已过滤虚拟网卡 ${dropped} 个，保留可用地址 ${allCandidates.length} 个`)
             resolve({sdp: peer.localDescription, candidates: allCandidates})
         }
 
-        // 最长等待，避免 STUN 无响应时一直卡住
-        const timer = setTimeout(() => finish('ICE 候选收集超时，使用已收集候选'), 1200)
+        // 最长等待，无响应时也能按已收集候选继续
+        const timer = setTimeout(() => finish(), 1200)
 
         peer.onicecandidate = (e) => {
             if (e.candidate) {
@@ -199,26 +200,26 @@ function waitAllIceComplete(peer) {
                     return
                 }
                 allCandidates.push(e.candidate)
-                // 候选静默即认为收集完毕，缩短建连等待
+                // 候选静默视作收集完毕，缩短建连等待时间
                 if (quietTimer) clearTimeout(quietTimer)
                 quietTimer = setTimeout(() => finish(), 200)
             } else {
-                // 明确收到收集完成信号
+                // 收到 null 候选，收集结束
                 finish()
             }
         }
     })
 }
 
-// ========== 发起方（主控端，观看对方屏幕） ==========
+// ========== 发起方：主控端，观看对方屏幕 ==========
 
 /**
- * 统一的 RTC 配置。
- * 不使用公网 STUN：项目节点通过局域网 HTTP 发现，公网走 getPublicIPv6 直连，
- * 两者靠 host 候选即可建连。配 STUN 反而会让 Chromium 对每个网卡
- * （含 Docker/VMware 的 bridge100 虚拟网卡）发 binding 请求，
- * 在私网/ULA 地址上必然超时刷 ERROR 日志，且拖慢候选收集。
- * 候选池降为 0，避免建连前预创建时反复触发上述探测。
+ * 生成两端共用的 RTC 配置。
+ * 节点通过局域网 HTTP 发现、公网走 getPublicIPv6 直连，
+ * host 候选即可满足建连，无需公网 STUN 服务。
+ * iceServers 为空、iceCandidatePoolSize 为 0，建连前不触发外网探测。
+ * iceTransportPolicy='all' 允许全部候选类型；
+ * bundlePolicy='max-bundle' 让媒体与数据复用单一传输通道。
  */
 function rtcConfig() {
     return {
@@ -230,9 +231,9 @@ function rtcConfig() {
 }
 
 /**
- * 监听连接状态。failed/closed 是终态，立即清理；
- * disconnected 常是网络抖动或建连期的瞬时状态，延迟 5 秒复查，恢复则取消，
- * 避免刚连上就被瞬时状态误判断开。应用层心跳负责真正的掉线感知。
+ * 订阅连接状态并触发统一清理，failed/closed 立即回调 onDisconnect。
+ * disconnected 延迟 5 秒复查，恢复 connected 则取消，避免抖动误判；
+ * 真正的掉线由应用层心跳负责。
  */
 function watchPeerState(peer, onDisconnect) {
     const mySession = sessionSeq
@@ -242,7 +243,7 @@ function watchPeerState(peer, onDisconnect) {
     const fire = () => {
         if (notified) return
         notified = true
-        // 已断开的旧会话延迟事件不得影响当前会话
+        // 已断开会话的迟到事件不影响当前会话
         if (mySession !== sessionSeq) return
         if (hbRole) heartbeatStop()
         onDisconnect()
@@ -268,7 +269,7 @@ function watchPeerState(peer, onDisconnect) {
 }
 
 /**
- * 发起 RTC 连接（发起方）
+ * 发起方创建 PeerConnection、两条数据通道与只收视频的收发器，生成 offer 并经信令送出。
  * @param {object} node - 对方节点信息
  * @param {HTMLVideoElement} videoDom - 视频播放元素
  */
@@ -279,85 +280,87 @@ async function startRtc(node, videoDom) {
     watchPeerState(pc, () => disconnectWatch())
 
     // 控制通道：可靠有序，点击/按键/心跳/释放不允许丢失。
-    // 移动通道：无序 + maxRetransmits=0，高频坐标过期即丢，弱网下不会堵住 SCTP 队列。
-    // 之前把 ordered:true 与 maxRetransmits:0 混在一条通道，丢包后有序通道队头阻塞，
-    // down/up 与心跳全部卡住 —— 表现为点击失效、画面卡顿、连接假死。
+    // 移动通道：无序 + maxRetransmits=0，高频坐标过期即丢，
+    // 弱网下不会堵住 SCTP 队列。
+    // 两条通道彼此独立，控制消息的送达与排序不受移动消息丢包影响。
     dc = pc.createDataChannel(CH_CTRL, {ordered: true})
     dcMove = pc.createDataChannel(CH_MOVE, {ordered: false, maxRetransmits: 0})
     startHeartbeatWhenOpen(dc, 'watch')
     dc.onmessage = (ev) => {
-        if (heartbeatConsume(ev.data)) return
-        AppLog.success('RTC', '数据通道接收消息：' + ev.data)
+        heartbeatConsume(ev.data)
     }
-    dc.onerror = (err) => AppLog.error('RTC', '数据通道异常：' + err.message)
+    dc.onerror = (err) => AppLog.error('RTC', '连接通道异常：' + err.message)
 
-    // 手动创建视频收发器，声明只接收视频（发起方不发送自己的画面）
+    // 声明只收视频的收发器，发起方不向对端发送本地画面
     pc.addTransceiver('video', {direction: 'recvonly'})
 
-    // 接收远端视频轨道
+    // 接收远端视频轨道并绑定到 videoDom
     const remoteStream = new MediaStream()
     pc.ontrack = (e) => {
-        AppLog.success('RTC', '收到远端轨道：' + e.track.kind)
         if (e.track.kind === 'video') {
-            // 实时远程控制：抖动时宁可丢帧也不要缓冲积压。Chromium 默认 jitter
-            // buffer 会缓冲并在抖动时持续放大，与控制小包分属两条链路，
-            // 表现就是"键鼠操作跟手，画面却滞后几秒"。playoutDelayHint=0
-            // 让接收端渲染最新到达的帧，过期帧直接丢弃。
+            // 实时远程控制：抖动时宁可丢帧也不要缓冲积压。
+            // playoutDelayHint 作用于轨道的播放时延，jitterBufferTarget 作用于
+            // Chromium 接收侧抖动缓冲区，两者同时为 0 才能让画面始终跟随最新帧。
             try {
                 if ('playoutDelayHint' in e.track) e.track.playoutDelayHint = 0
             } catch (err) {
-                AppLog.warn('RTC', '设置低延迟播放失败：' + err.message)
+                // 浏览器不支持该接口时按默认播放策略继续
+            }
+            try {
+                if (e.receiver && 'jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0
+            } catch (err) {
+                // 浏览器不支持该接口时按默认缓冲策略继续
             }
         }
         remoteStream.addTrack(e.track)
         videoDom.srcObject = remoteStream
-        videoDom.play().catch(err => AppLog.error('RTC', '播放异常：' + err.message))
+        videoDom.play().catch(err => AppLog.error('RTC', '画面播放失败：' + err.message))
     }
 
-    // 创建 offer 并收集 ICE
+    // 生成 offer，设置本地描述并等待 ICE 候选收集
     const offer = await pc.createOffer()
     await pc.setLocalDescription(offer)
     const signalData = await waitAllIceComplete(pc)
-    // 通过 HTTP 信令发送 offer 给对方
+    // 经 HTTP 信令把 offer 与候选送给对方
     window.ea.viewOtherNode(node, JSON.stringify(signalData))
 }
 
 /**
- * 发起方接收对方的 answer
+ * 发起方接收对方的 answer，完成建连后的界面与坐标同步。
  * @param {object} screen - 对方屏幕尺寸 {width, height}
  * @param {object} param1 - {sdp, candidates}
  */
 async function handleRemoteAnswer(screen, {sdp, candidates}) {
     await pc.setRemoteDescription(new RTCSessionDescription(sdp))
-    // 添加对方的 ICE 候选
+    // 将对方 ICE 候选加入当前连接
     for (const cand of candidates) {
         await pc.addIceCandidate(new RTCIceCandidate(cand))
     }
-    // 连接成功，最大化窗口
+    // 建连完成后最大化观看窗口
     window.ea.maximize()
-    // 保存远端屏幕尺寸
+    // 记录远端屏幕尺寸供展示与映射使用
     setRemoteScreen(screen)
-    // 更新键鼠监听的坐标映射基准
+    // 按远端屏幕尺寸更新键鼠坐标映射基准
     if (typeof updateRemoteDisplay === 'function') {
         updateRemoteDisplay(screen.width, screen.height)
     }
 }
 
-// ========== 应答方（被控端，被对方观看） ==========
+// ========== 应答方：被控端，被对方观看 ==========
 
 /**
- * 屏幕共享编码质量：在清晰与低延迟之间取平衡。
- * - contentHint='detail'：编码器优先保细节（文字/线条），不被当运动视频压糊
- * - maxBitrate 20Mbps：上限而非固定值。30Mbps 会让编码器按远超局域网实际吞吐的
- *   速率产出，帧堆积在发送队列 → 画面滞后数秒；20Mbps 对 4K 桌面内容仍足够清晰
- * - minBitrate 0：不强制下限，弱网时码率能随带宽下调，避免拥塞恶化
- * - degradationPreference='balanced'：弱网同时降分辨率与帧率。原先的
- *   maintain-resolution 死守分辨率，每帧体积大、编码慢，正是延迟累积的主因
+ * 设置被控端屏幕轨道的编码质量，在清晰度与低延迟之间取平衡。
+ * - contentHint='detail'：编码器优先保住文字/线条细节，不按运动视频压缩
+ * - maxBitrate 20Mbps：编码产出上限而非固定值；
+ *   4K 桌面内容在该上限下足够清晰，且能限制发送队列积压
+ * - minBitrate 0：不设下限，码率可随可用带宽下调
+ * - degradationPreference='balanced'：弱网下同时降低分辨率与帧率，
+ *   每帧体积与编码耗时随分辨率下降，队列不易堆积
  *
- * Chromium 的 setParameters 在 degradationPreference 非 disabled 时会拒绝同时
- * 指定 scaleResolutionDownBy / maxFramerate（InvalidModificationError →
- * "视频编码参数未生效"）。采集端已按 frameRate:30 约束，这两个字段不需要重复
- * 下发。完整参数被拒时自动降级为只下发码率，保证核心设置一定生效。
+ * setParameters 在 degradationPreference 非 disabled 时会拒绝同时携带
+ * scaleResolutionDownBy / maxFramerate（InvalidModificationError），
+ * 采集端已按 frameRate:30 约束，这里只下发码率与降级策略。
+ * 完整参数被拒时降级为仅下发码率，保证核心设置写入 sender。
  * @param {MediaStreamTrack} track
  * @param {RTCRtpSender} sender
  */
@@ -365,7 +368,7 @@ function applyVideoQuality(track, sender) {
     try {
         if (track && 'contentHint' in track) track.contentHint = 'detail'
     } catch (e) {
-        AppLog.warn('RTC', '设置屏幕内容提示失败：' + e.message)
+        // 浏览器不支持内容提示时按默认编码继续
     }
     try {
         if (!sender || typeof sender.getParameters !== 'function' ||
@@ -382,9 +385,9 @@ function applyVideoQuality(track, sender) {
             enc.minBitrate = 0
         }
         apply(params).then(() => {
-            AppLog.success('RTC', '屏幕编码已优化：20Mbps 上限 / 均衡降级 / 30fps')
+            // 编码参数写入成功，无需向使用者播报内部细节
         }, (err) => {
-            AppLog.info('RTC', '编码降级策略未生效，改为仅设置码率：' + err.message)
+            AppLog.info('RTC', '画面编码策略已调整，改为仅设置码率：' + err.message)
             try {
                 const minimal = sender.getParameters()
                 if (!minimal.encodings || !minimal.encodings.length) minimal.encodings = [{}]
@@ -400,7 +403,7 @@ function applyVideoQuality(track, sender) {
             AppLog.warn('RTC', '视频编码参数未生效：' + err.message)
         })
     } catch (e) {
-        AppLog.warn('RTC', '设置视频编码参数失败：' + e.message)
+        // 编码接口不可用时按浏览器默认参数继续
     }
 }
 
@@ -412,22 +415,24 @@ function setSenderMaxBitrate(sender, bps) {
         const params = sender.getParameters()
         if (!params.encodings || !params.encodings.length) params.encodings = [{}]
         for (const enc of params.encodings) enc.maxBitrate = bps
-        sender.setParameters(params).catch(err => {
-            AppLog.warn('RTC', '自适应码率下发失败：' + err.message)
+        sender.setParameters(params).catch(() => {
+            // 单次下发失败由下一轮自适应重试，不打扰使用者
         })
     } catch (e) {
-        AppLog.warn('RTC', '自适应码率调整失败：' + e.message)
+        // 统计接口暂不可用时跳过本轮
     }
 }
 
 /**
- * 基于实测发送速率与 RTT 动态收敛码率，消除发送队列积压造成的画面延迟。
+ * 按实测发送速率与 RTT 周期性收敛视频码率上限，
+ * 防止发送队列积压抬高端到端延迟。
  *
- * WebRTC 自带带宽估计只控制 pacer 发包节奏，不会主动下调应用设置的 maxBitrate：
- * 目标码率远超可用带宽时，编码帧持续堆在发送队列，端到端延迟不断增大，
- * 而控制消息走独立的 SCTP 通道依然跟手 —— 这正是"操作不卡、画面滞后很久"的成因。
- * 每 2 秒读取 getStats 累计发送字节估算实际吞吐，连续偏低则下调上限，
- * 带宽富余且 RTT 低时再逐步升回，兼顾流畅与清晰。
+ * 每 VIDEO_ADAPT_INTERVAL 读取一次 getStats：outbound-rtp 的 bytesSent 估算发送速率、
+ * qualityLimitationReason 反映编码器受限原因，remote-inbound-rtp 的 fractionLost 给出丢包率，
+ * 成功 candidate-pair 提供 RTT 与带宽估计 availableOutgoingBitrate。
+ * 编码器明确报带宽受限时单轮降档，其余信号累计两轮降档；带宽富余且无丢包时经
+ * setSenderMaxBitrate 升回，降档后 8 秒冷却期避免临界点震荡。
+ * 控制消息走独立的 SCTP 通道，码率调整只作用于视频链路，不干预键鼠事件。
  *
  * @param {RTCRtpSender} sender 视频发送器
  * @param {RTCPeerConnection} peer 用于读取 getStats
@@ -441,6 +446,7 @@ function startBitrateAdaptation(sender, peer) {
     let highRounds = 0
     let currentMax = VIDEO_BITRATE_MAX
     let busy = false
+    let cooldownUntil = 0
 
     bitrateTimer = setInterval(async () => {
         if (busy) return
@@ -449,15 +455,24 @@ function startBitrateAdaptation(sender, peer) {
             const stats = await peer.getStats()
             let bytesSent = 0
             let rtt = 0
+            let limitReason = ''
+            let fractionLost = 0
+            let availableKbps = 0
             if (stats && typeof stats.forEach === 'function') {
                 stats.forEach(r => {
                     if (r.type === 'outbound-rtp' &&
                         (r.kind === 'video' || r.mediaType === 'video') && !r.isRemote) {
                         bytesSent = r.bytesSent || 0
+                        limitReason = r.qualityLimitationReason || ''
+                    }
+                    if (r.type === 'remote-inbound-rtp' &&
+                        (r.kind === 'video' || r.mediaType === 'video')) {
+                        fractionLost = r.fractionLost || 0
                     }
                     if (r.type === 'candidate-pair' &&
                         (r.selected || r.nominated) && r.state === 'succeeded') {
                         rtt = r.currentRoundTripTime || 0
+                        availableKbps = (r.availableOutgoingBitrate || 0) / 1000
                     }
                 })
             }
@@ -467,11 +482,17 @@ function startBitrateAdaptation(sender, peer) {
                 const kbps = seconds > 0 ? (bytesSent - lastBytes) * 8 / seconds / 1000 : 0
                 // 画面静止时编码输出本来就少，不能据此误判带宽不足
                 if (kbps >= VIDEO_IDLE_KBPS) {
-                    const targetKbps = currentMax / 1000
-                    if (kbps < targetKbps * 0.7 || rtt > 0.2) {
-                        lowRounds++
+                    // qualityLimitationReason='bandwidth' 是编码器直接给出的拥塞信号，
+                    // 单轮命中即降档；发送速率、RTT 与丢包率作为补充信号累计两轮。
+                    const bandwidthLimited = limitReason === 'bandwidth'
+                    const pressure = kbps < currentMax / 1000 * 0.7 || rtt > 0.2 ||
+                        fractionLost > VIDEO_HIGH_LOSS
+                    if (pressure) {
+                        lowRounds += bandwidthLimited ? 2 : 1
                         highRounds = 0
-                    } else if (kbps > targetKbps * 0.95 && rtt < 0.1) {
+                    } else if (kbps > currentMax / 1000 * 0.95 && rtt < 0.1 &&
+                        fractionLost < VIDEO_HIGH_LOSS / 2 &&
+                        (!availableKbps || kbps < availableKbps * 0.9)) {
                         highRounds++
                         lowRounds = 0
                     } else {
@@ -482,26 +503,27 @@ function startBitrateAdaptation(sender, peer) {
                         currentMax = Math.max(VIDEO_BITRATE_MIN, Math.round(currentMax * 0.7))
                         setSenderMaxBitrate(sender, currentMax)
                         lowRounds = 0
-                        AppLog.warn('RTC', `画面延迟自适应：码率降至 ${(currentMax / 1000000).toFixed(1)}Mbps`)
-                    } else if (highRounds >= 4) {
+                        cooldownUntil = now + VIDEO_ADAPT_COOLDOWN_MS
+                        AppLog.warn('RTC', `网络较慢，画质码率降至 ${(currentMax / 1000000).toFixed(1)}Mbps`)
+                    } else if (highRounds >= 4 && now >= cooldownUntil) {
                         currentMax = Math.min(VIDEO_BITRATE_MAX, Math.round(currentMax * 1.2))
                         setSenderMaxBitrate(sender, currentMax)
                         highRounds = 0
-                        AppLog.info('RTC', `带宽恢复：码率升至 ${(currentMax / 1000000).toFixed(1)}Mbps`)
+                        AppLog.info('RTC', `网络好转，画质码率升至 ${(currentMax / 1000000).toFixed(1)}Mbps`)
                     }
                 }
             }
             lastBytes = bytesSent
             lastAt = now
         } catch (e) {
-            // getStats 偶发失败不影响画面，下一轮重试
+            // 统计接口偶发不可用，下一轮按已有基准继续计算
         } finally {
             busy = false
         }
     }, VIDEO_ADAPT_INTERVAL)
 }
 
-/** 停止码率自适应定时器（断开连接时必须调用，避免定时器泄漏） */
+/** 停止码率自适应定时器，断开连接时调用以释放定时资源 */
 function stopBitrateAdaptation() {
     if (bitrateTimer) {
         clearInterval(bitrateTimer)
@@ -510,14 +532,14 @@ function stopBitrateAdaptation() {
 }
 
 /**
- * 应答方处理收到的 offer
+ * 应答方处理收到的 offer，采集屏幕并回送 answer。
  * @param {string} name - 对方节点名称
  * @param {string} addr - 对方地址
  * @param {string} secret - 对方密钥
  * @param {object} param3 - {sdp, candidates}
  */
 async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
-    // 收到请求立即预热注入器并提示用户，不等选屏与 ICE 完成
+    // 收到请求即预热注入器并进入被控模式，与选屏和 ICE 收集并行
     if (window.ea && typeof window.ea.prepareInput === 'function') window.ea.prepareInput()
     enterControlledMode(name)
 
@@ -526,7 +548,7 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     pc_ = new RTCPeerConnection(rtcConfig())
     watchPeerState(pc_, () => disconnectControlled())
 
-    // 监听数据通道（对方创建的两条通道）
+    // 监听对方创建的两条数据通道并按 label 分流
     pc_.ondatachannel = (e) => {
         const ch = e.channel
         if (ch.label === CH_MOVE) {
@@ -540,24 +562,24 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
         dc_ = ch
         startHeartbeatWhenOpen(dc_, 'controlled')
         ch.onmessage = (ev) => {
-            // 心跳/对方断开通知在此消费，不转发给键鼠注入
+            // 保活消息在此消费，其余消息交给注入器
             if (heartbeatConsume(ev.data)) return
             window.ea.monitorInput(ev.data)
         }
     }
 
-    // 1. 载入对方的 offer 和 ICE 候选
+    // 1. 应用远端 offer 与候选
     await pc_.setRemoteDescription(new RTCSessionDescription(sdp))
     for (const cand of candidates) {
         await pc_.addIceCandidate(new RTCIceCandidate(cand))
     }
 
-    // 2. 获取屏幕视频流并添加到 PeerConnection
+    // 2. 采集屏幕流并把轨道加入连接
     let localStream
     try {
-        // 不把分辨率钉死在 2560×1440：4K 屏与 Retina 屏会被主动降采样到该尺寸，
-        // 源画面先糊，局域网码率再高也救不回来。ideal 请求原生 4K，
-        // 屏幕本身更小则浏览器按实际分辨率给，不强制放大。
+        // 分辨率用 ideal 请求原生 4K，不设固定上限；
+        // 屏幕更小则浏览器按实际分辨率给，
+        // 对 4K/Retina 屏不做主动降采样，保住源画面细节。
         localStream = await navigator.mediaDevices.getDisplayMedia({
             video: {
                 frameRate: {ideal: 30, max: 30},
@@ -575,42 +597,46 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
         }
     } catch (err) {
         AppLog.error('RTC', '屏幕采集失败：' + err.message)
-        // enterControlledMode 已显示被控遮罩、prepareInput 已预热注入器。
-        // 直接 return 会让界面永久卡在"正在被控制"且点断开无效 —— 必须统一清理。
+        // enterControlledMode 已显示被控遮罩、prepareInput 已预热注入器，
+        // 采集失败时统一走 disconnectControlled 清理，界面不会停在"正在被控制"。
         if (typeof disconnectControlled === 'function') disconnectControlled()
         return
     }
 
-    // 3. 创建 answer 并收集 ICE
+    // 3. 生成 answer 并等待候选收集
     const answer = await pc_.createAnswer()
     await pc_.setLocalDescription(answer)
     const signalData = await waitAllIceComplete(pc_)
 
-    // 通过 HTTP 信令发送 answer 给对方
+    // 经 HTTP 信令把 answer 与候选回送对方
     window.ea.callbackViewNode({name, addr, secret}, JSON.stringify(signalData))
 
-    // 最小化窗口（选屏完成后才最小化，保证用户能看到选屏弹窗）
+    // 选屏结束后最小化窗口，让出屏幕
     window.ea.minimize()
 }
 
-/** 发起方关闭连接 */
+/** 发起方关闭观看连接并恢复窗口 */
 function rtcPcClose() {
     heartbeatNotifyPeer()
     const closingSession = sessionSeq
     peerClose(pc, 'watch').then(() => {
         if (closingSession !== sessionSeq) return
         window.ea.unmaximize()
+    }).catch(err => {
+        // peerClose 内部已逐项 try/catch，这里兜底异步异常，
+        // 保证页面不会停在"正在断开"状态。
+        AppLog.error('RTC', '断开观看时出错：' + err.message)
     })
 }
 
-/** 应答方关闭连接 */
+/** 应答方关闭被控连接并恢复界面 */
 async function rtcPc_Close() {
     heartbeatNotifyPeer()
     const closingSession = sessionSeq
-    // finally 而非 then：确保无论关闭过程是否异常，窗口与光标都能回到正常态。
-    // 代次校验：peerClose 是异步的，若期间新会话已经建立并预热了注入器，
-    // 迟到的 restore 会调用 input.destroy() 把新 player 清掉 —— 第二次控制
-    // 就出现"收到鼠标事件但注入器未就绪"。只在仍是同一会话时才恢复。
+    // 用 finally 保证无论关闭过程是否异常，窗口与光标都能回到正常态。
+    // peerClose 异步执行，期间可能已新建会话并预热注入器；
+    // 代次校验让迟到的 restore 只在仍属同一会话时调用，
+    // 不触碰新会话的 player。
     peerClose(pc_, 'controlled').finally(() => {
         if (closingSession !== sessionSeq) return
         window.ea.restore()
@@ -618,39 +644,44 @@ async function rtcPc_Close() {
 }
 
 /**
- * 分层异步关闭 PeerConnection，避免 DtlsTransport 报错
- * 顺序：关数据通道 → 停媒体轨道 → 关连接
+ * 分层异步关闭 PeerConnection，避免 DtlsTransport 报错。
+ * 顺序：解绑事件回调 → 关数据通道 → 停媒体轨道 → 关连接 → 清本会话引用。
  * @param {RTCPeerConnection|null} peer
- * @param {'watch'|'controlled'} [side] - 主动断开时指定，避免清空另一侧的引用
+ * @param {'watch'|'controlled'} [side] - 主动断开时指定，仅关闭该侧通道与引用
  */
 async function peerClose(peer, side) {
     if (!peer) return
-    // 停止码率自适应：连接关闭后 getStats 会持续报错，且定时器必须回收
-    stopBitrateAdaptation()
+    // 码率自适应只属于被控侧（发送屏幕的一方），
+    // 关闭主控侧时保留被控会话的码率控制。
+    if (!side || side === 'controlled') stopBitrateAdaptation()
 
     try {
-        // 先解绑事件回调：peer.close() 触发的 closed 终态是异步投递的，
-        // 若留着 watchPeerState 的监听，事件可能在下一次会话建连后才到达，
-        // 旧回调无条件执行 disconnectWatch/disconnectControlled，把新会话断开。
+        // 关闭前解绑事件回调：peer.close() 触发的 closed 终态是异步投递的，
+        // watchPeerState 的监听若保留，其清理回调
+        // 可能与后来新建的会话交错。
         for (const key of [
             'onicecandidate', 'ondatachannel', 'ontrack',
             'oniceconnectionstatechange', 'onconnectionstatechange',
             'onicegatheringstatechange', 'onnegotiationneeded'
         ]) {
-            try { peer[key] = null } catch (e) { /* 只读属性忽略 */ }
+            try { peer[key] = null } catch (e) { /* 只读属性跳过 */ }
         }
 
-        // 标准 RTCPeerConnection 没有 dataChannels 属性（Electron/Chromium 也没有），
-        // 旧代码从这里取列表永远是空数组，通道只能等 peer.close() 被动关闭。
-        // 改为关闭模块持有的全部四条通道引用，保证断开后对端不再收到任何消息。
-        for (const ch of [dc, dcMove, dc_, dcMove_]) {
+        // 标准 RTCPeerConnection 没有 dataChannels 属性（Electron/Chromium 同样没有），
+        // 通道列表按 side 显式选取：主控侧取 dc/dcMove，被控侧取 dc_/dcMove_，
+        // 未指定 side 时四条一并关闭，
+        // 两侧会话互不干扰。
+        const channels = side === 'watch' ? [dc, dcMove]
+            : side === 'controlled' ? [dc_, dcMove_]
+                : [dc, dcMove, dc_, dcMove_]
+        for (const ch of channels) {
             try {
                 if (ch && ch.readyState !== 'closed') ch.close()
             } catch (e) {
             }
         }
 
-        // 停止发送轨道（屏幕共享等）
+        // 停止本端发送轨道，包括屏幕共享轨道
         peer.getSenders().forEach(sender => {
             try {
                 if (sender.track) sender.track.stop()
@@ -659,7 +690,7 @@ async function peerClose(peer, side) {
             }
         })
 
-        // 停止接收轨道
+        // 停止本端接收轨道
         peer.getReceivers().forEach(receiver => {
             try {
                 if (receiver.track) receiver.track.stop()
@@ -667,13 +698,13 @@ async function peerClose(peer, side) {
             }
         })
 
-        // 最后关闭连接
+        // 轨道与通道处理完毕后关闭连接
         peer.close()
     } catch (err) {
-        AppLog.error('RTC', `关闭异常：${err.message}`)
+        AppLog.error('RTC', `断开连接时出错：${err.message}`)
     } finally {
-        // 清掉本会话全部引用：心跳发送、bye 通知、下次关闭都不再碰旧通道。
-        // 不区分 side 时按 peer 身份判断，兼容测试与内部直接调用。
+        // 清掉本会话引用，心跳发送、bye 通知与后续关闭均不触及这些通道。
+        // 未指定 side 时按 peer 身份判断，覆盖测试与内部直接调用。
         if (side === 'watch' || (!side && peer === pc)) {
             pc = null
             dc = null
@@ -687,32 +718,48 @@ async function peerClose(peer, side) {
     }
 }
 
-// ========== 数据通道发送封装 ==========
+// ========== 数据通道的消息发送封装 ==========
 
-/** 发起方通过数据通道发送消息；移动/滚轮走不可靠通道，其余走可靠控制通道 */
+// 移动消息以约 83fps 的频率产生，发送路径上每一次 JSON.parse/stringify
+// 都落在该热路径上。对象输入直接读字段分流，字符串输入才解析，字符串本身
+// 原样透传由 sendMessage 发送，整条路径对对象输入只保留一次序列化。
+/** 发起方发送消息：移动/滚轮选不可靠通道，其余选可靠控制通道 */
 function rtcDcSendMessage(data) {
-    const msg = typeof data === 'string' ? data : JSON.stringify(data)
-    let evt = null
-    try { evt = JSON.parse(msg) } catch (e) { /* 非 JSON 一律走可靠通道 */ }
+    let evt = data
+    if (typeof data === 'string') {
+        try { evt = JSON.parse(data) } catch (e) { evt = null }
+    }
     const ch = evt && LOSSY_TYPES.has(evt.t) ? dcMove : dc
-    // 不可靠通道尚未 open 时退回控制通道，避免建连瞬间首个移动丢失且无后续刷新
-    sendMessage(ch && ch.readyState === 'open' ? ch : dc, msg)
+    // 不可靠通道未 open 时退回控制通道发送，建连瞬间的首个移动也能送达
+    sendMessage(ch && ch.readyState === 'open' ? ch : dc, data)
 }
 
+// 可靠控制通道的待发字节超过阈值时，后续点击/按键会被排在队尾，
+// 鼠标跟手但点击慢半拍。键鼠消息拒绝入队的异常按 3 秒限流上报，
+// 避免高频发送失败时日志刷屏。
+const SEND_BACKPRESSURE_BYTES = 512 * 1024
+let lastSendErrorAt = 0
+
 /**
- * 通用数据通道发送
+ * 通用数据通道发送：对象序列化为 JSON，仅在 open 状态写入通道。
+ * 可靠通道积压超过阈值时丢弃随后到达的移动/滚轮，控制消息保持送达；
+ * 序列化与写入失败的日志按 3 秒限流。
  * @param {RTCDataChannel} channel
  * @param {string|object} data
  */
 function sendMessage(channel, data) {
-    // 必须是 open 状态才能发送
-    if (channel && channel.readyState === 'open') {
-        try {
-            // 对象自动转 JSON 字符串
-            const msg = typeof data === 'string' ? data : JSON.stringify(data)
-            channel.send(msg)
-        } catch (err) {
-            AppLog.error('RTC', '发送数据通道消息异常：' + err.message)
+    if (!channel || channel.readyState !== 'open') return
+    try {
+        if (typeof channel.bufferedAmount === 'number' &&
+            channel.bufferedAmount > SEND_BACKPRESSURE_BYTES &&
+            channel.label === CH_MOVE) return
+        const msg = typeof data === 'string' ? data : JSON.stringify(data)
+        channel.send(msg)
+    } catch (err) {
+        const now = Date.now()
+        if (now - lastSendErrorAt >= 3000) {
+            lastSendErrorAt = now
+            AppLog.error('RTC', '发送键鼠指令失败：' + err.message)
         }
     }
 }

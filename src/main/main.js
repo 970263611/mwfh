@@ -1,9 +1,10 @@
 'use strict'
 
 /**
- * 应用入口
- *
- * 只负责启动编排与生命周期事件，具体职责分布在：
+ * 应用入口：设置全局上下文、编排启动顺序、处理 Electron 生命周期事件。
+ * 启动时依次调用 db.start、window-manager.createWindow、message.start、http.start，
+ * 并把数据库与窗口交给 logger 绑定。
+ * 各职责由以下模块承担：
  *   args.js            参数解析
  *   db.js              数据持久化
  *   window-manager.js  窗口 / 托盘 / 屏幕捕获
@@ -12,35 +13,29 @@
  *   cursor.js          跨平台光标显隐
  */
 
-// 屏蔽 Electron 内置的 punycode 弃用英文提示，保持控制台输出整洁
+// 关闭 Electron 内置弃用提示，保持主进程控制台输出整洁
 process.noDeprecation = true
 
 const {app} = require('electron')
 
-const ctx = require('./context')
-const logger = require('./logger')
-const {parseAppArgs} = require('./args')
-const dbManager = require('./db')
+const ctx = require('../core/context')
+const logger = require('../core/logger')
+const {parseAppArgs} = require('../core/args')
+const dbManager = require('../core/db')
 const windows = require('./window-manager')
 const message = require('./message')
 const http = require('./http')
-const cursor = require('./cursor')
+const cursor = require('../control/cursor')
 
 ctx.app = app
 ctx.args = parseAppArgs()
-logger.info('MAIN', '程序启动', {
-    platform: process.platform,
-    packaged: app.isPackaged,
-    args: ctx.args,
-    debug: logger.isDebugEnabled()
-})
+ctx.cursor = cursor
 
 app.whenReady().then(async () => {
     try {
-        // 数据库必须先读完，再开放 IPC 与网络服务
+        // 先完成数据库读取，再创建窗口并开放 IPC 与网络服务
         ctx.db = await dbManager.start(ctx.args)
         logger.bindDb()
-        logger.info('MAIN', '数据库加载完成')
 
         const win = windows.createWindow()
         ctx.win = win
@@ -52,19 +47,16 @@ app.whenReady().then(async () => {
 
         message.start()
         http.start()
-
-        logger.success('MAIN', '全部服务已就绪')
     } catch (err) {
-        logger.error('MAIN', '程序启动失败', err)
+        logger.error('MAIN', '程序启动失败，请查看日志排查', err)
     }
 })
 
-// 真正退出时放行窗口关闭，并兜底恢复可能被隐藏的光标
+// 退出流程：放行窗口关闭、停止光标自动隐藏并恢复光标可见性
 app.on('before-quit', () => {
     ctx.quitting = true
     cursor.stopAutoHide()
     if (cursor.isHidden()) cursor.show()
-    logger.info('MAIN', '程序退出')
     logger.unbindWindow()
 })
 

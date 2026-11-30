@@ -1,18 +1,18 @@
 'use strict'
 
-/** 配置、文件选择与追踪日志 IPC */
+/** 配置读写、文件与目录选择、追踪日志、剪贴板与公网 IPv6 查询 IPC */
 
 const fs = require('node:fs')
 const os = require('os')
 const path = require('node:path')
 const {app, dialog, shell, ipcMain, clipboard} = require('electron')
 
-const ctx = require('../context')
-const logger = require('../logger')
+const ctx = require('../../core/context')
+const logger = require('../../core/logger')
 const http = require('../http')
-const {getMac} = require('../utils')
+const {getMac} = require('../../core/utils')
 
-/** 取得可用保存目录，失效时回退到系统下载目录 */
+/** 返回可用的保存目录；路径为空或不存在时回退到系统下载目录并写入配置 */
 async function ensureSaveFolder() {
     if (!ctx.db.data.saveFolderPath || !fs.existsSync(ctx.db.data.saveFolderPath)) {
         try {
@@ -21,7 +21,6 @@ async function ensureSaveFolder() {
             ctx.db.data.saveFolderPath = os.homedir()
         }
         await ctx.db.write()
-        logger.info('CONFIG', '保存目录已重置', ctx.db.data.saveFolderPath)
     }
     return ctx.db.data.saveFolderPath
 }
@@ -30,13 +29,11 @@ function register() {
     ipcMain.on('saveFolderPath', async (event, p) => {
         ctx.db.data.saveFolderPath = p
         await ctx.db.write()
-        logger.info('CONFIG', '保存路径已更新', p)
     })
 
     ipcMain.on('saveNodeName', async (event, nodeName) => {
         ctx.db.data.nodeName = nodeName
         await ctx.db.write()
-        logger.info('CONFIG', '节点名称已更新', nodeName)
     })
 
     ipcMain.on('addTrace', async (event, trace) => {
@@ -49,11 +46,11 @@ function register() {
         await ctx.db.write()
     })
 
-    // 仅允许定位保存目录内的文件，阻断路径穿越
+    // 仅用文件名拼接到保存目录，阻断路径穿越
     ipcMain.on('showItem', (event, fileName) => {
         const base = ctx.db.data.saveFolderPath
         if (!base) {
-            logger.warn('CONFIG', '保存目录未设置，跳过定位文件')
+            logger.warn('CONFIG', '尚未设置保存目录，无法打开文件位置')
             return
         }
         const fullPath = path.join(base, path.basename(fileName))
@@ -62,7 +59,7 @@ function register() {
         } else if (fs.existsSync(base)) {
             shell.openPath(base)
         } else {
-            logger.warn('CONFIG', '文件与保存目录均不存在', fileName)
+            logger.warn('CONFIG', '找不到该文件或保存目录', fileName)
         }
     })
 
@@ -72,21 +69,19 @@ function register() {
         if (!ctx.db.data.nodeName) {
             ctx.db.data.nodeName = getMac()
             await ctx.db.write()
-            logger.info('CONFIG', '节点名称自动生成', ctx.db.data.nodeName)
         }
         return ctx.db.data.nodeName
     })
 
     ipcMain.handle('get-traces', async () => ctx.db.data.traces)
 
-    // 走主进程系统剪贴板：渲染层 file:// 下 navigator.clipboard 非安全上下文，
-    // 窗口失焦或系统策略会抛 NotAllowedError，复制 PowerShell 指令时直接失败。
+    // 通过主进程剪贴板写入文本，供渲染层在 file:// 环境下复制命令使用。
     ipcMain.handle('copy-text', async (event, text) => {
         try {
             clipboard.writeText(String(text == null ? '' : text))
             return true
         } catch (err) {
-            logger.error('CONFIG', '复制文字到剪贴板失败', err)
+            logger.error('CONFIG', '复制文字失败，请检查系统剪贴板权限', err)
             return false
         }
     })
@@ -120,7 +115,6 @@ function register() {
         ctx.db.data.secret = secret
         await ctx.db.write()
         http.start()
-        logger.info('CONFIG', '通讯密钥已更新，传输服务已重启')
     })
 
     ipcMain.handle('get-public-ipv6', async () => ctx.ipv6)
