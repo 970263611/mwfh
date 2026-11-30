@@ -26,9 +26,12 @@ function register() {
             }).then(() => {
                 logger.success('TRANSFER', `[${node.addr}] 文字发送成功`)
             }).catch(err => {
-                // 把失败原因写入追踪面板：403 指向密钥不匹配，超时指向地址或端口不通
+                // 把失败原因与排查方向写入追踪面板：403 指向密钥，超时指向地址或在线状态
                 const reason = err && err.message ? err.message : String(err)
-                logger.error('TRANSFER', `[${node.addr}] 文字发送失败（${reason}）`)
+                const hint = reason.includes('超时')
+                    ? '对方未响应，请确认对方在线且地址端口可达'
+                    : reason.includes('403') ? '密钥不匹配，请核对通讯密钥' : ''
+                logger.error('TRANSFER', `[${node.addr}] 文字发送失败（${reason}）${hint ? '：' + hint : ''}`)
             })
         }
     })

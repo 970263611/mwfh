@@ -169,6 +169,9 @@ function handleRtcSignal(req, res) {
 
 // ===== 客户端：向对端发送文字、RTC 信令与文件 =====
 
+// 文字为小请求，等待对方响应的上限；超时后放弃该节点，不影响其他节点广播
+const TEXT_REQUEST_TIMEOUT_MS = 10000
+
 /**
  * 以 GET 请求向对端发送文字，查询参数携带发送方名称与正文。
  * 请求头带当前分钟密钥，非 200 或超时以 reject 结束；由 transfer-ipc 的文字发送处理器调用。
@@ -205,9 +208,9 @@ function sendGet(secret, baseUrl, params = {}) {
         })
 
         req.on('error', reject)
-        req.setTimeout(10000, () => {
+        req.setTimeout(TEXT_REQUEST_TIMEOUT_MS, () => {
             req.destroy()
-            reject(new Error('文字发送超时'))
+            reject(new Error(`等待对方响应超时（${TEXT_REQUEST_TIMEOUT_MS / 1000} 秒）`))
         })
     })
 }

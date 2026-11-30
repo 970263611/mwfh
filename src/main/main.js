@@ -18,6 +18,13 @@ process.noDeprecation = true
 
 const {app} = require('electron')
 
+// 被控时窗口最小化，Chromium 会把隐藏窗口的定时器节流到 1 秒以上，
+// 使渲染层的心跳检测（200ms 轮询 / 2 秒超时）严重滞后，对方断开后本机感知不到。
+// 这三个开关让隐藏窗口的定时器与页面保持活跃，保证断开能及时感知。
+app.commandLine.appendSwitch('disable-background-timer-throttling')
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+
 const ctx = require('../core/context')
 const logger = require('../core/logger')
 const {parseAppArgs} = require('../core/args')

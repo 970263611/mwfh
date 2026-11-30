@@ -1746,6 +1746,51 @@ async function runSuite() {
         }
         {
             const r = makeRtc()
+            // getParameters 带回的 ssrc/rid/transactionId 是只读字段，原样回传会触发
+            // Read-only field modified，导致码率与降级策略都写不进去
+            const applied = []
+            r.sandbox.applyVideoQuality({kind: 'video'}, {
+                getParameters: () => ({
+                    transactionId: 'tx-1',
+                    codec: [{mimeType: 'video/VP8'}],
+                    encodings: [{ssrc: 987654, rid: 'hi', maxBitrate: 1000}]
+                }),
+                setParameters: (p) => { applied.push(p); return Promise.resolve() }
+            })
+            await new Promise(resolve => setImmediate(resolve))
+            ok(applied.length === 1 && !('transactionId' in applied[0]) && !('codec' in applied[0]) &&
+                !('ssrc' in applied[0].encodings[0]) && !('rid' in applied[0].encodings[0]),
+                '编码参数下发前剔除只读字段，避免 Read-only field modified')
+            ok(applied[0].encodings[0].maxBitrate === 20000000 &&
+                applied[0].degradationPreference === 'balanced',
+                '剔除只读字段后码率与降级策略仍写入 sender')
+        }
+        {
+            const r = makeRtc()
+            // 自适应降档与初始配置共用白名单，否则日志显示降档而码率实际不变
+            const applied = []
+            r.sandbox.setSenderMaxBitrate({
+                getParameters: () => ({transactionId: 'tx-2', encodings: [{ssrc: 42, maxBitrate: 20000000}]}),
+                setParameters: (p) => { applied.push(p); return Promise.resolve() }
+            }, 14000000)
+            ok(applied.length === 1 && !('ssrc' in applied[0].encodings[0]) &&
+                !('transactionId' in applied[0]) && applied[0].encodings[0].maxBitrate === 14000000,
+                '自适应降档同样剔除只读字段且码率确实写入')
+        }
+        {
+            const r = makeRtc()
+            // Chromium 的 error 事件常是无 message 的 Event，直接拼接会输出 undefined
+            r.sandbox.heartbeatStart('watch')
+            r.sandbox.reportChannelError({type: 'error'})
+            ok(r.logs.some(l => l[0] === 'error' && l[2].includes('连接通道异常') && !l[2].includes('undefined')),
+                '通道事件无 message 时输出可读原因，不出现 undefined')
+            ok(r.timers.size === 0, '通道出错立即停掉心跳与检测定时器')
+            ok(/dc\.onerror = reportChannelError/.test(rtcCode) &&
+                /ch\.onerror = reportChannelError/.test(rtcCode),
+                '发起方与应答方的控制通道都挂上错误上报')
+        }
+        {
+            const r = makeRtc()
             // 真实调用链：采集后必须把 sender 传给 applyVideoQuality
             ok(/const sender = pc_\.addTrack\(track, localStream\)[\s\S]*?applyVideoQuality\(track, sender\)/
                 .test(rtcCode), 'addTrack 返回的 sender 传入质量配置，而非丢弃')
@@ -2444,6 +2489,33 @@ async function runSuite() {
             try { await http.sendGet('s', url, {}) } catch (e) { rejected = true; rejectMsg = e.message }
             ok(rejected, '非 200 响应触发 Promise 拒绝')
             ok(rejectMsg.includes('403'), '拒绝原因带真实状态码', rejectMsg)
+
+            // 文字请求超时：写明等待时长，配合 IPC 层给出排查方向
+            let timeoutReq = null
+            const fakeHttpTimeout = {
+                ...fakeHttp2,
+                get: () => {
+                    const req = fakeEmitter()
+                    req.setTimeout = (ms, fn) => { req.timeoutMs = ms; req.timeoutFn = fn }
+                    timeoutReq = req
+                    return req
+                }
+            }
+            withMocks({'node:http': fakeHttpTimeout}, () => {
+                delete require.cache[require.resolve('./src/main/http')]
+                http = require('./src/main/http')
+            })
+            let timeoutMsg = ''
+            const pendingText = http.sendGet('s', url, {}).catch(e => { timeoutMsg = e.message })
+            ok(timeoutReq && timeoutReq.timeoutMs === 10000, '文字请求超时阈值 10 秒')
+            timeoutReq.timeoutFn()
+            await pendingText
+            ok(timeoutMsg.includes('等待对方响应超时') && timeoutMsg.includes('10 秒'),
+                '超时原因写明等待时长，便于定位未响应节点', timeoutMsg)
+            const transferCode = fs.readFileSync(path.join(__dirname, 'src/main/ipc/transfer-ipc.js'), 'utf8')
+            ok(transferCode.includes('对方未响应，请确认对方在线且地址端口可达') &&
+                transferCode.includes('密钥不匹配，请核对通讯密钥'),
+                '文字发送失败按超时与 403 给出中文排查方向')
 
             // 文件上传非 200：在 end 回调里判定状态码，使拒绝在响应结束时生效
             const tmpFile = path.join(require('node:os').tmpdir(), 'mwfh-upload-test.txt')
@@ -3634,19 +3706,18 @@ async function runSuite() {
         const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
         const cursorSrc = fs.readFileSync(path.join(__dirname, 'src/control/cursor.js'), 'utf8')
 
-        // --- Windows：SendInput 绝对坐标原子注入，down/up 锚定同一点 ---
+        // --- Windows：SendInput 绝对坐标移动 + 独立按键，点击不再产生重复物理移动 ---
         ok(/SendInput\(/.test(inputSrc) && /MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
-            'Windows 改用 SendInput + 绝对坐标，定位与按键在同一次调用内完成')
+            'Windows 用 SendInput + 绝对坐标做移动，定位一次完成')
         ok(!/\bSetCursorPos\s*=|user32\.func\([^)]*SetCursorPos/.test(inputSrc),
             '不再声明 SetCursorPos + 无坐标 mouse_event 的两次调用组合（消除 hit-test 竞态）')
-        ok(/buttonAnchor = new Map\(\)/.test(inputSrc) &&
-            /this\.buttonAnchor\.set\(btn/.test(inputSrc) &&
-            /this\.buttonAnchor\.get\(btn\)/.test(inputSrc),
-            '按下记录物理锚点，抬起复用同一点释放窗口捕获')
-        ok(/this\.backend\.button\(btn, true, this\.pixel\.px, this\.pixel\.py\)/.test(inputSrc),
-            'down 把物理坐标传给后端')
-        ok(/this\.backend\.button\(btn, false, anchor\.px, anchor\.py\)/.test(inputSrc),
-            'up 用锚点坐标，而非当前光标位置')
+        ok(!/buttonAnchor/.test(inputSrc),
+            '不再用按下锚点在抬起时回拉光标（消除点击时的光标跳动与卡顿）')
+        ok(/button: \(btn, down\) => \{\s*const pair = BTN_FLAGS\[btn\] \|\| BTN_FLAGS\[0\]\s*sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0\)/.test(inputSrc),
+            '按键只落在当前光标位置，不再附带 MOVE|ABSOLUTE')
+        ok(/this\.backend\.button\(btn, true\)/.test(inputSrc) &&
+            /this\.backend\.button\(btn, false\)/.test(inputSrc),
+            'down/up 都只传按钮与方向，不重复传坐标')
 
         // 真实后端：注入 down 后紧跟任意 move，再 up；up 仍应落在 down 的绝对坐标
         {
@@ -3684,13 +3755,16 @@ async function runSuite() {
                     p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
                     p.play({t: 'move', qx: 0, qy: 0, s: 2})
                     p.play({t: 'up', b: 0, s: 3})
+                    const ABS = 0x8000, MOVE = 0x0001
                     const downSend = sends.find(s => (s.flags & 0x0002) !== 0)
                     const upSend = sends.find(s => (s.flags & 0x0004) !== 0)
+                    const moveSend = sends.find(s => (s.flags & MOVE) !== 0)
                     ok(downSend && upSend, 'down 与 up 都发出 SendInput')
-                    ok(downSend.dx === upSend.dx && downSend.dy === upSend.dy,
-                        'up 的绝对坐标等于 down 的落点，不被中途 move 改写',
-                        `down=(${downSend.dx},${downSend.dy}) up=(${upSend.dx},${upSend.dy})`)
-                    ok((upSend.flags & 0x8000) !== 0, '抬起事件带 ABSOLUTE 标志，命中同一窗口')
+                    ok(moveSend && (moveSend.flags & ABS) !== 0, '只有移动事件带绝对坐标')
+                    ok((downSend.flags & ABS) === 0 && (upSend.flags & ABS) === 0,
+                        '按键事件不带 ABSOLUTE，不再产生重复物理移动')
+                    ok(sends.length <= 4,
+                        '一次 down+move+up 最多三次 SendInput，不存在锚点回拉', `实际 ${sends.length} 次`)
                     p.destroy()
                 })
             } finally {
@@ -3704,6 +3778,9 @@ async function runSuite() {
         ok(/toSafeWarp/.test(inputSrc) && /workArea\(\)/.test(inputSrc) &&
             /warp\(safe\)/.test(inputSrc),
             'macOS 物理 warp 落在工作区内，事件坐标 lastPos 仍在真实目标')
+        ok(/function postAndPark/.test(inputSrc) &&
+            /postEvent\(ev\)[\s\S]{0,400}?warp\(safe\)/.test(inputSrc),
+            '点击先把真实坐标投递给系统，再立刻把物理光标拉回工作区安全点')
         ok(/function resync\(\)[\s\S]{0,200}?markInjectedAt\(\)/.test(cursorSrc) &&
             !/function resync\(\)[\s\S]{0,200}?resetInjectState\(\)/.test(cursorSrc),
             'resync 登记注入时刻而非清零基准')
@@ -3753,7 +3830,93 @@ async function runSuite() {
                         '物理指针 warp 被限制在工作区内，不进入 Dock', JSON.stringify(warps[0]))
                     ok(mouseLocs.length === 1 && mouseLocs[0].y === 1079,
                         '点击事件坐标仍是真实目标（Dock 图标可正常点击）', JSON.stringify(mouseLocs[0]))
+                    // 点击后必须再 warp 一次把物理光标从 Dock 拉回工作区，
+                    // 否则 WindowServer 接管光标，CGDisplayHideCursor 永久失效。
+                    ok(warps.length >= 2 && warps[warps.length - 1].y <= 1004,
+                        '点击后立即把物理光标拉回工作区，避免 Dock 接管光标控制权',
+                        JSON.stringify(warps))
                     p.destroy()
+                })
+            } finally {
+                Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                delete require.cache[require.resolve('./src/control/input')]
+            }
+        }
+    }
+
+    // ========== X. 断开即时感知与点击后光标兜底 ==========
+    console.log('\n[X] 隐藏窗口心跳保活与 Dock 点击兜底')
+    {
+        const mainSrc = fs.readFileSync(path.join(__dirname, 'src/main/main.js'), 'utf8')
+        const rtcSrc = fs.readFileSync(path.join(__dirname, 'src/rtc/webrtc.js'), 'utf8')
+        const sysSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
+        const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
+        const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+
+        ok(/disable-background-timer-throttling/.test(mainSrc) &&
+            /disable-backgrounding-occluded-windows/.test(mainSrc) &&
+            /disable-renderer-backgrounding/.test(mainSrc),
+            '禁用隐藏窗口的定时器节流，被控最小化后心跳检测不被拖慢')
+        ok(/dc\.onclose = \(\) => heartbeatTriggerDisconnect\(\)/.test(rtcSrc) &&
+            /ch\.onclose = \(\) => heartbeatTriggerDisconnect\(\)/.test(rtcSrc),
+            '主控与被控控制通道关闭时立即触发断连，不等待心跳轮询')
+        ok(/function heartbeatTriggerDisconnect\(\)[\s\S]{0,300}?disconnectControlled\(\)/.test(rtcSrc),
+            '被控侧断连走统一清理：停注入、恢复光标、关连接')
+        ok(/if \(!mask\.classList\.contains\('show'\)\) return/.test(htmlSrc),
+            '被控断开有幂等开关，by/心跳/通道关闭多路触发只清理一次')
+
+        ok(/parkCursor/.test(inputSrc) && /module\.exports = \{[^}]*parkCursor/.test(inputSrc),
+            '注入器导出 parkCursor，供延迟回调把物理光标拉回工作区')
+        ok(/input\.parkCursor\(\)[\s\S]{0,120}?cursor\.forceHide\(\)/.test(sysSrc),
+            '点击后延迟回调先 park 再重隐，覆盖系统异步处理把它移到 Dock 的情形')
+        ok(/function postAndPark/.test(inputSrc) &&
+            /postEvent\(ev\)[\s\S]{0,200}?warp\(safe\)/.test(inputSrc),
+            '点击先投递真实坐标事件再同步 park，兼顾 Dock 命中与光标控制权')
+        ok(/button: \(btn, down\) => \{[\s\S]{0,300}?sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0\)/.test(inputSrc),
+            'Windows 按键不带 MOVE 标志，消除每次点击的重复物理移动')
+        ok(/const inputBuf = Buffer\.alloc\(INPUT_SIZE\)/.test(inputSrc) &&
+            /let cachedW = 0/.test(inputSrc) && /function metrics\(\)/.test(inputSrc),
+            'Windows 复用 INPUT 缓冲并缓存屏幕尺寸，移动热路径不再反复跨 FFI 边界')
+
+        // 真实 Mac 后端：parkCursor 应把物理光标拉回 workArea
+        {
+            const savedPlatform = process.platform
+            const warps = []
+            const cg = {
+                func: (sig) => {
+                    if (/CGWarpMouseCursorPosition/.test(sig)) return (p) => { warps.push({x: p.x, y: p.y}); return 0 }
+                    if (/CGEventCreateMouseEvent/.test(sig)) return () => ({e: 1})
+                    if (/CGEventCreateKeyboardEvent/.test(sig)) return () => ({e: 1})
+                    if (/CGEventSetIntegerValueField/.test(sig)) return () => {}
+                    if (/CGEventPost/.test(sig)) return () => {}
+                    if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, cnt) => { ids[0] = 1; cnt[0] = 1; return 0 }
+                    if (/CGMainDisplayID/.test(sig)) return () => 1
+                    if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => 10
+                    return () => 0
+                }
+            }
+            const fakeKoffi = {
+                load: (name) => name === 'CoreFoundation' ? {func: () => () => {}} : cg,
+                struct: () => {}
+            }
+            Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+            try {
+                withMocks({
+                    'electron': {screen: {getPrimaryDisplay: () => ({
+                        size: {width: 1920, height: 1080}, scaleFactor: 1,
+                        workArea: {x: 0, y: 25, width: 1920, height: 980}
+                    })}},
+                    koffi: fakeKoffi
+                }, () => {
+                    delete require.cache[require.resolve('./src/control/input')]
+                    const input = require('./src/control/input')
+                    input.start()
+                    const before = warps.length
+                    input.parkCursor()
+                    ok(warps.length === before + 1 && warps[warps.length - 1].y <= 1004,
+                        'parkCursor 实际调用 warp，把光标落在 Dock 上方的工作区内',
+                        JSON.stringify(warps[warps.length - 1]))
+                    input.destroy()
                 })
             } finally {
                 Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})

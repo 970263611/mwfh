@@ -91,6 +91,9 @@ function register() {
                 clickReshowTimer = setTimeout(() => {
                     clickReshowTimer = null
                     if (cursor.isAutoHiding()) {
+                        // 点击坐标可能落在 Dock；系统处理完该事件后把物理光标拉回工作区，
+                        // 否则 WindowServer 接管光标，后续所有重隐调用都会失效。
+                        input.parkCursor()
                         cursor.forceHide()
                         cursor.markInjectedAt()
                     }

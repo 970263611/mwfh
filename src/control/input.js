@@ -172,54 +172,62 @@ function createWinBackend(koffi) {
     const INPUT_SIZE = x64 ? 40 : 28
     const UNION_OFF = x64 ? 8 : 4
 
-    /** 构造一个 INPUT（type=INPUT_MOUSE，联合体内按 MOUSEINPUT 布局写入） */
-    function makeInput(flags, dx, dy, data) {
-        const buf = Buffer.alloc(INPUT_SIZE)
-        buf.writeUInt32LE(INPUT_MOUSE, 0)
-        buf.writeInt32LE(dx | 0, UNION_OFF)
-        buf.writeInt32LE(dy | 0, UNION_OFF + 4)
-        buf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
-        buf.writeUInt32LE(flags >>> 0, UNION_OFF + 12)
-        buf.writeUInt32LE(0, UNION_OFF + 16)
-        if (x64) buf.writeBigUInt64LE(0n, UNION_OFF + 20)
-        else buf.writeUInt32LE(0, UNION_OFF + 20)
-        return buf
+    // 复用同一个 INPUT 缓冲区：移动事件约 83fps，每次分配 40 字节并逐字段写入
+    // 会持续产生短命对象；这里只写一次 type 与 dwExtraInfo，热路径只改四个字段。
+    const inputBuf = Buffer.alloc(INPUT_SIZE)
+    inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
+    if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 20)
+    else inputBuf.writeUInt32LE(0, UNION_OFF + 20)
+
+    function writeInput(flags, dx, dy, data) {
+        inputBuf.writeInt32LE(dx | 0, UNION_OFF)
+        inputBuf.writeInt32LE(dy | 0, UNION_OFF + 4)
+        inputBuf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
+        inputBuf.writeUInt32LE(flags >>> 0, UNION_OFF + 12)
+        return inputBuf
     }
 
     function sendMouse(flags, dx, dy, data) {
-        return SendInput(1, makeInput(flags, dx, dy, data), INPUT_SIZE) === 1
+        return SendInput(1, writeInput(flags, dx, dy, data), INPUT_SIZE) === 1
+    }
+
+    // GetSystemMetrics 是同步 FFI 调用；屏幕尺寸在一次会话内基本固定，
+    // 每次移动都查两次会让 83fps 的移动路径多出 166 次跨边界调用并拖慢注入。
+    let cachedW = 0
+    let cachedH = 0
+    function metrics() {
+        if (!cachedW || !cachedH) {
+            cachedW = Math.max(1, GetSystemMetrics(0))
+            cachedH = Math.max(1, GetSystemMetrics(1))
+        }
+        return {w: cachedW, h: cachedH}
     }
 
     /** 物理像素 → MOUSEEVENTF_ABSOLUTE 的 0..65535 归一化坐标（主屏） */
     function normalize(px, py) {
-        const w = Math.max(1, GetSystemMetrics(0) - 1)
-        const h = Math.max(1, GetSystemMetrics(1) - 1)
+        const {w, h} = metrics()
+        const spanX = Math.max(1, w - 1)
+        const spanY = Math.max(1, h - 1)
         return {
-            nx: Math.max(0, Math.min(65535, Math.round(px * 65535 / w))),
-            ny: Math.max(0, Math.min(65535, Math.round(py * 65535 / h)))
+            nx: Math.max(0, Math.min(65535, Math.round(px * 65535 / spanX))),
+            ny: Math.max(0, Math.min(65535, Math.round(py * 65535 / spanY)))
         }
     }
 
     return {
-        screenSize: () => ({
-            width: Math.max(1, GetSystemMetrics(0)),
-            height: Math.max(1, GetSystemMetrics(1))
-        }),
+        screenSize: () => {
+            const {w, h} = metrics()
+            return {width: w, height: h}
+        },
         move: (x, y) => {
             const {nx, ny} = normalize(x, y)
             return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
         },
-        // down/up 传入同一物理锚点，使两个事件命中同一个窗口并正常释放捕获。
-        // 无坐标时退化为相对按键，落在此刻光标位置。
-        button: (btn, down, px, py) => {
+        // 按键只落在当前光标位置：定位已由 move 事件完成。down/up 再带 MOVE|ABSOLUTE
+        // 会让每次点击产生两次物理移动，且抬起时把光标甩回按下点，高频下表现为卡顿与跳动。
+        button: (btn, down) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            const flag = down ? pair[0] : pair[1]
-            if (Number.isFinite(px) && Number.isFinite(py)) {
-                const {nx, ny} = normalize(px, py)
-                sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, nx, ny, 0)
-            } else {
-                sendMouse(flag, 0, 0, 0)
-            }
+            sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -325,7 +333,26 @@ function createMacBackend(koffi) {
         release(event)
     }
 
+    /**
+     * 投递带真实坐标的鼠标事件，再立刻把物理光标拉回工作区安全点。
+     * 事件坐标决定命中目标（Dock 图标照常可点）；物理落点决定光标控制权，
+     * 停在 Dock 会被 WindowServer 接管，本进程的 CGDisplayHideCursor 从此失效。
+     * 两步分离让"点得到 Dock"与"光标能隐藏"同时成立。
+     */
+    function postAndPark(ev) {
+        if (ev) postEvent(ev)
+        const safe = toSafeWarp(lastPos.x, lastPos.y)
+        if (safe.x !== lastPos.x || safe.y !== lastPos.y) {
+            try { warp(safe) } catch (e) { /* 拉回失败不影响后续事件 */ }
+        }
+    }
+
     return {
+        parkCursor: () => {
+            const safe = toSafeWarp(lastPos.x, lastPos.y)
+            try { warp(safe) } catch (e) { /* 拉回失败不影响后续事件 */ }
+            return true
+        },
         move: (x, y) => {
             lastPos.x = x
             lastPos.y = y
@@ -357,8 +384,7 @@ function createMacBackend(koffi) {
             if (btn === 2) { type = down ? RIGHT_DOWN : RIGHT_UP; button = 1 }
             else if (btn === 1) { type = down ? OTHER_DOWN : OTHER_UP; button = 2 }
             else { type = down ? LEFT_DOWN : LEFT_UP; button = 0 }
-            const ev = createMouse(null, type, lastPos, button)
-            if (ev) postEvent(ev)
+            postAndPark(createMouse(null, type, lastPos, button))
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -366,7 +392,7 @@ function createMacBackend(koffi) {
             const ev = createMouse(null, SCROLL_WHEEL, lastPos, 0)
             if (!ev) return
             setField(ev, kCGScrollWheelEventDeltaAxis1, steps)
-            postEvent(ev)
+            postAndPark(ev)
         },
         key: (code, down) => {
             const k = KEYMAP[code]
@@ -450,7 +476,6 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
-        this.buttonAnchor = new Map()        // 按钮 → 按下时的物理像素，抬起必须在同一点释放捕获
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -552,21 +577,15 @@ class RemoteInputReplayer {
                 case 'down': {
                     this.#move(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
-                    // 记下按下时的落点。抬起（包括丢包后的看门狗兜底）必须在同一点注入，
-                    // 否则按下窗口拿到 SetCapture 却收不到 WM_LBUTTONUP，捕获残留把
-                    // 后续所有点击都锁在这个窗口上。
-                    this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
-                    this.backend.button(btn, true, this.pixel.px, this.pixel.py)
+                    // 定位由紧跟的 move 完成；按键只落在当前光标位置，不再附带一次物理移动。
+                    this.backend.button(btn, true)
                     this.pressedButtons.add(btn)
                     this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 主控端的 up 不带坐标：用按下时记录的锚点，保证 down/up 命中同一窗口。
-                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
-                    this.backend.button(btn, false, anchor.px, anchor.py)
-                    this.buttonAnchor.delete(btn)
+                    this.backend.button(btn, false)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
                     break
@@ -631,13 +650,11 @@ class RemoteInputReplayer {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
-            const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
-            try { this.backend.button(btn, false, anchor.px, anchor.py) } catch (e) { /* 忽略释放异常 */ }
+            try { this.backend.button(btn, false) } catch (e) { /* 忽略释放异常 */ }
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()
         this.pressedAt.clear()
-        this.buttonAnchor.clear()
     }
 
     destroy() {
@@ -685,6 +702,15 @@ function playInput(evt) {
     player.play(evt)
 }
 
+/**
+ * 把物理光标拉回工作区安全区。CGEventPost 带坐标的点击会先把光标移到 Dock，
+ * 系统随后异步处理该事件；在点击处理完成后再调用本函数兜底拉回，
+ * 防止光标停留在 Dock 被 WindowServer 接管。仅 macOS 后端提供该能力。
+ */
+function parkCursor() {
+    if (player && typeof player.backend.parkCursor === 'function') player.backend.parkCursor()
+}
+
 /** 停止注入器，释放按键并销毁单例播放器。 */
 function destroy() {
     if (player) {
@@ -693,4 +719,4 @@ function destroy() {
     }
 }
 
-module.exports = {start, playInput, destroy, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}
+module.exports = {start, playInput, destroy, parkCursor, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}

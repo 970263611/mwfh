@@ -14,6 +14,52 @@ const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
 const LOSSY_TYPES = new Set(['move', 'wheel'])
 
+/**
+ * DataChannel 的 error 事件在 Chromium 中常为无 message 的 Event，
+ * 直接拼接 err.message 会得到 undefined；按关联错误、事件类型逐层取值。
+ * @param {*} err error 事件对象或错误文本
+ */
+function channelErrorText(err) {
+    if (err === null || err === undefined) return '未知原因'
+    if (typeof err === 'string') return err
+    if (err.error && err.error.message) return String(err.error.message)
+    if (err.message) return String(err.message)
+    if (err.type) return '通道事件 ' + String(err.type)
+    return '未知原因'
+}
+
+/**
+ * 只保留浏览器允许写入的编码字段。getParameters() 会带回 ssrc/rid/
+ * transactionId 等只读字段，原样回传会触发 Read-only field modified，
+ * 使码率与降级策略都写不进 sender。初始配置与自适应降档共用一个白名单。
+ * @param {RTCRtpSendParameters} params 浏览器返回的当前参数
+ * @param {number} [bitrate] 下发的最大码率，不传则沿用原值
+ * @param {string} [degradation] 下发的降级策略，不传则不携带该字段
+ */
+function writableVideoParams(params, bitrate, degradation) {
+    const src = params && typeof params === 'object' ? params : {}
+    const out = {}
+    if (degradation) out.degradationPreference = degradation
+    const list = Array.isArray(src.encodings) && src.encodings.length ? src.encodings : [{}]
+    out.encodings = list.map(enc => {
+        const item = {}
+        if (!enc || typeof enc !== 'object') return item
+        // 保留已在生效的播放约束，避免下发码率时把分辨率/帧率限制抹掉
+        for (const key of ['active', 'scaleResolutionDownBy', 'maxFramerate', 'priority', 'networkPriority']) {
+            if (enc[key] !== undefined) item[key] = enc[key]
+        }
+        if (bitrate !== undefined) {
+            item.maxBitrate = bitrate
+            item.minBitrate = 0
+        } else {
+            if (enc.maxBitrate !== undefined) item.maxBitrate = enc.maxBitrate
+            if (enc.minBitrate !== undefined) item.minBitrate = enc.minBitrate
+        }
+        return item
+    })
+    return out
+}
+
 // ========== 视频低延迟与码率自适应 ==========
 // 控制消息走 SCTP 小包，视频走 RTP 大帧：编码产出速率超出可用带宽时，
 // 帧堆积在发送队列，造成画面滞后。桌面内容（文字/线条）压缩率高，
@@ -102,6 +148,13 @@ function heartbeatTriggerDisconnect() {
     heartbeatStop()
     if (role === 'watch' && typeof disconnectWatch === 'function') disconnectWatch()
     else if (role === 'controlled' && typeof disconnectControlled === 'function') disconnectControlled()
+}
+
+/** 通道出错：写可读原因后走统一断连，与 onclose、心跳超时不重复清理 */
+function reportChannelError(err) {
+    if (hbClosing) return
+    AppLog.error('RTC', '连接通道异常：' + channelErrorText(err))
+    heartbeatTriggerDisconnect()
 }
 
 /** 按角色启动心跳发送与超时检测：watch 主控端 / controlled 被控端 */
@@ -289,7 +342,10 @@ async function startRtc(node, videoDom) {
     dc.onmessage = (ev) => {
         heartbeatConsume(ev.data)
     }
-    dc.onerror = (err) => AppLog.error('RTC', '连接通道异常：' + err.message)
+    // 通道关闭/出错立即触发断开，不等待心跳轮询；窗口最小化时轮询会被节流，
+    // 这条事件路径让对方断开能即时被感知。
+    dc.onclose = () => heartbeatTriggerDisconnect()
+    dc.onerror = reportChannelError
 
     // 声明只收视频的收发器，发起方不向对端发送本地画面
     pc.addTransceiver('video', {direction: 'recvonly'})
@@ -360,7 +416,7 @@ async function handleRemoteAnswer(screen, {sdp, candidates}) {
  * setParameters 在 degradationPreference 非 disabled 时会拒绝同时携带
  * scaleResolutionDownBy / maxFramerate（InvalidModificationError），
  * 采集端已按 frameRate:30 约束，这里只下发码率与降级策略。
- * 完整参数被拒时降级为仅下发码率，保证核心设置写入 sender。
+ * 下发前按白名单剔除只读字段，避免 Chromium 拒绝整组参数；仍被拒时降级为仅下发码率。
  * @param {MediaStreamTrack} track
  * @param {RTCRtpSender} sender
  */
@@ -377,45 +433,32 @@ function applyVideoQuality(track, sender) {
             try { return Promise.resolve(sender.setParameters(params)) }
             catch (e) { return Promise.reject(e) }
         }
-        const params = sender.getParameters()
-        if (!params.encodings || !params.encodings.length) params.encodings = [{}]
-        params.degradationPreference = 'balanced'
-        for (const enc of params.encodings) {
-            enc.maxBitrate = VIDEO_BITRATE_MAX
-            enc.minBitrate = 0
-        }
-        apply(params).then(() => {
+        // 白名单重建参数，剔除 getParameters 带回的 ssrc/rid/transactionId 等只读字段
+        const full = writableVideoParams(sender.getParameters(), VIDEO_BITRATE_MAX, 'balanced')
+        apply(full).then(() => {
             // 编码参数写入成功，无需向使用者播报内部细节
         }, (err) => {
-            AppLog.info('RTC', '画面编码策略已调整，改为仅设置码率：' + err.message)
+            AppLog.info('RTC', '画面编码策略已调整，改为仅设置码率：' + channelErrorText(err))
             try {
-                const minimal = sender.getParameters()
-                if (!minimal.encodings || !minimal.encodings.length) minimal.encodings = [{}]
-                for (const enc of minimal.encodings) {
-                    enc.maxBitrate = VIDEO_BITRATE_MAX
-                    enc.minBitrate = 0
-                }
-                return apply(minimal)
+                return apply(writableVideoParams(sender.getParameters(), VIDEO_BITRATE_MAX))
             } catch (e) {
                 return Promise.reject(e)
             }
         }).catch(err => {
-            AppLog.warn('RTC', '视频编码参数未生效：' + err.message)
+            AppLog.warn('RTC', '视频编码参数未生效：' + channelErrorText(err))
         })
     } catch (e) {
         // 编码接口不可用时按浏览器默认参数继续
     }
 }
 
-/** 把新码率上限写入 sender 编码参数，失败只记日志不影响画面 */
+/** 把新码率上限写入 sender 编码参数，与初始配置共用白名单，失败由下一轮重试 */
 function setSenderMaxBitrate(sender, bps) {
     if (!sender || typeof sender.getParameters !== 'function' ||
         typeof sender.setParameters !== 'function') return
     try {
-        const params = sender.getParameters()
-        if (!params.encodings || !params.encodings.length) params.encodings = [{}]
-        for (const enc of params.encodings) enc.maxBitrate = bps
-        sender.setParameters(params).catch(() => {
+        const params = writableVideoParams(sender.getParameters(), bps)
+        Promise.resolve(sender.setParameters(params)).catch(() => {
             // 单次下发失败由下一轮自适应重试，不打扰使用者
         })
     } catch (e) {
@@ -566,6 +609,9 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
             if (heartbeatConsume(ev.data)) return
             window.ea.monitorInput(ev.data)
         }
+        // 对方断开时通道先关闭，立即走统一清理，摆脱被节流的心跳轮询。
+        ch.onclose = () => heartbeatTriggerDisconnect()
+        ch.onerror = reportChannelError
     }
 
     // 1. 应用远端 offer 与候选
