@@ -35,3 +35,4 @@ db.json
 dist/**
 package-lock.json
 db/**
+tools/**

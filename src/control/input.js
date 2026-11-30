@@ -293,73 +293,18 @@ function createMacBackend(koffi) {
     const lastPos = {x: 0, y: 0}
     let warpFailed = false    // 定位失败状态标志，用于抑制高频移动时的重复日志
 
-    // macOS  Dock / 菜单栏属于系统 UI：一旦物理指针停在 Dock 上，WindowServer
-    // 就把光标控制权交给 Dock，本进程的 CGDisplayHideCursor 从此失效——这正是
-    // "点过 Dock 后光标再也藏不住"的根因。把物理落点限制在主屏工作区
-    // （Electron workArea 天然排除 Dock 与菜单栏），事件坐标仍用 lastPos 的真实
-    // 目标，点击照常命中 Dock 图标，但光标不会停在 Dock 上被系统接管。
-    let cachedArea = null
-    let areaAt = 0
-    function workArea() {
-        const now = Date.now()
-        if (cachedArea && now - areaAt < 2000) return cachedArea
-        try {
-            const d = screen.getPrimaryDisplay()
-            if (d.workArea && d.workArea.width > 0 && d.workArea.height > 0) {
-                cachedArea = d.workArea
-            } else if (d.size && d.size.width > 0) {
-                cachedArea = {x: 0, y: 0, width: d.size.width, height: d.size.height}
-            } else {
-                cachedArea = null
-            }
-        } catch (e) {
-            cachedArea = null
-        }
-        areaAt = now
-        return cachedArea
-    }
-
-    function toSafeWarp(x, y) {
-        const wa = workArea()
-        if (!wa) return {x, y}
-        return {
-            x: Math.max(wa.x, Math.min(wa.x + wa.width - 1, x)),
-            y: Math.max(wa.y, Math.min(wa.y + wa.height - 1, y))
-        }
-    }
-
     const postEvent = (event) => {
         post(kCGHIDEventTap, event)
         release(event)
     }
 
-    /**
-     * 投递带真实坐标的鼠标事件，再立刻把物理光标拉回工作区安全点。
-     * 事件坐标决定命中目标（Dock 图标照常可点）；物理落点决定光标控制权，
-     * 停在 Dock 会被 WindowServer 接管，本进程的 CGDisplayHideCursor 从此失效。
-     * 两步分离让"点得到 Dock"与"光标能隐藏"同时成立。
-     */
-    function postAndPark(ev) {
-        if (ev) postEvent(ev)
-        const safe = toSafeWarp(lastPos.x, lastPos.y)
-        if (safe.x !== lastPos.x || safe.y !== lastPos.y) {
-            try { warp(safe) } catch (e) { /* 拉回失败不影响后续事件 */ }
-        }
-    }
-
     return {
-        parkCursor: () => {
-            const safe = toSafeWarp(lastPos.x, lastPos.y)
-            try { warp(safe) } catch (e) { /* 拉回失败不影响后续事件 */ }
-            return true
-        },
         move: (x, y) => {
             lastPos.x = x
             lastPos.y = y
-            const safe = toSafeWarp(x, y)
             let rc = -1
             try {
-                rc = warp(safe)
+                rc = warp(lastPos)
             } catch (err) {
                 rc = -1
                 if (!warpFailed) {
@@ -384,7 +329,7 @@ function createMacBackend(koffi) {
             if (btn === 2) { type = down ? RIGHT_DOWN : RIGHT_UP; button = 1 }
             else if (btn === 1) { type = down ? OTHER_DOWN : OTHER_UP; button = 2 }
             else { type = down ? LEFT_DOWN : LEFT_UP; button = 0 }
-            postAndPark(createMouse(null, type, lastPos, button))
+            postEvent(createMouse(null, type, lastPos, button))
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -392,7 +337,7 @@ function createMacBackend(koffi) {
             const ev = createMouse(null, SCROLL_WHEEL, lastPos, 0)
             if (!ev) return
             setField(ev, kCGScrollWheelEventDeltaAxis1, steps)
-            postAndPark(ev)
+            postEvent(ev)
         },
         key: (code, down) => {
             const k = KEYMAP[code]
@@ -702,15 +647,6 @@ function playInput(evt) {
     player.play(evt)
 }
 
-/**
- * 把物理光标拉回工作区安全区。CGEventPost 带坐标的点击会先把光标移到 Dock，
- * 系统随后异步处理该事件；在点击处理完成后再调用本函数兜底拉回，
- * 防止光标停留在 Dock 被 WindowServer 接管。仅 macOS 后端提供该能力。
- */
-function parkCursor() {
-    if (player && typeof player.backend.parkCursor === 'function') player.backend.parkCursor()
-}
-
 /** 停止注入器，释放按键并销毁单例播放器。 */
 function destroy() {
     if (player) {
@@ -719,4 +655,4 @@ function destroy() {
     }
 }
 
-module.exports = {start, playInput, destroy, parkCursor, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}
+module.exports = {start, playInput, destroy, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}

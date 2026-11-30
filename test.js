@@ -551,44 +551,71 @@ async function runSuite() {
             } finally { e.close() }
         }
 
-        // macOS 系统会在 CGEventPost 后自动显示光标，hidden 标志不可信：
-        // forceHide 与每次注入都必须真正调用 CGDisplayHideCursor，且不能依赖 autoTimer。
+        // macOS 透明 NSCursor：hide/show 是图像赋值语义，重复 set 不累加隐藏计数
         {
-            const state = {hideCalls: 0, showCalls: 0, idleSec: 10}
-            const macKoffi = {
-                load: () => ({
-                    func: (sig) => {
-                        if (/CGDisplayHideCursor/.test(sig)) return () => { state.hideCalls++ }
-                        if (/CGDisplayShowCursor/.test(sig)) return () => { state.showCalls++ }
-                        if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, count) => {
-                            ids[0] = 1; count[0] = 1; return 0
-                        }
-                        if (/CGMainDisplayID/.test(sig)) return () => 1
-                        if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => state.idleSec
-                        return () => 0
+            const state = {setCalls: [], arrowCalls: 0, idleSec: 10, hideFfiCalls: 0}
+            const NSImage = {name: 'NSImage'}
+            const NSCursor = {name: 'NSCursor'}
+            const blank = {name: 'blankCursor'}
+            const arrow = {name: 'arrowCursor'}
+            const objcLib = {
+                func: (sig) => {
+                    if (/objc_getClass/.test(sig)) return (name) => name === 'NSImage' ? NSImage : NSCursor
+                    if (/sel_registerName/.test(sig)) return (name) => ({name})
+                    if (/NSSize/.test(sig)) return (self, cmd, size) => ({name: 'image', size})
+                    if (/NSPoint/.test(sig)) return (self, cmd, img, point) => blank
+                    return (self, cmd) => {
+                        if (cmd.name === 'alloc') return self
+                        if (cmd.name === 'arrowCursor') { state.arrowCalls++; return arrow }
+                        if (cmd.name === 'set') { state.setCalls.push(self === blank ? 'blank' : 'other'); return null }
+                        return null
                     }
-                }),
+                }
+            }
+            const cgLib = {
+                func: (sig) => {
+                    if (/CGDisplayHideCursor/.test(sig)) return () => { state.hideFfiCalls++ }
+                    if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => state.idleSec
+                    return () => 0
+                }
+            }
+            const macKoffi = {
+                load: (name) => name.indexOf('libobjc') >= 0 ? objcLib
+                    : (name.indexOf('CoreGraphics') >= 0 ? cgLib : {}),
                 struct: () => {}
             }
             const e = autoEnv('darwin', macKoffi)
             try {
-                state.hideCalls = 0
-                ok(e.mc.hide() === true && state.hideCalls === 2,
-                    'macOS hide 双次调用 CGDisplayHideCursor，给系统自动 Show 留冗余')
-                ok(e.mc.hide() === true && state.hideCalls === 2, 'hidden=true 时普通 hide 幂等跳过底层')
-                ok(e.mc.forceHide() === true && state.hideCalls === 4,
-                    'forceHide 绕过 hidden 标志，真正重隐一次')
-                const beforeInject = state.hideCalls
+                state.setCalls = []
+                ok(e.mc.hide() === true && state.setCalls[0] === 'blank',
+                    'macOS hide 把透明 NSCursor 设为当前光标')
+                ok(e.mc.hide() === true && state.setCalls.length === 1,
+                    'hidden=true 时普通 hide 幂等跳过底层')
+                state.setCalls = []
+                ok(e.mc.forceHide() === true && state.setCalls.length === 1,
+                    'forceHide 每次都真正 set，覆盖应用改写的光标图像')
+                state.setCalls = []
+                const beforeInject = state.hideFfiCalls
                 e.mc.noteInjectedInput()
-                ok(state.hideCalls > beforeInject,
-                    '每次远端注入都强制重隐（macOS 自动显示光标后不会一直露出）')
+                ok(state.setCalls.length === 1 && state.hideFfiCalls === beforeInject,
+                    '注入立即重设透明图像，不调用 CGDisplayHideCursor')
                 ok(e.mc.isAutoHiding() === false && e.mc.isHidden() === true,
-                    '未启动动态显隐时注入也能隐藏（不依赖 autoTimer）')
-                // show 按累积的 hide 层数完整回放，使指针恢复可见
-                state.showCalls = 0
-                ok(e.mc.show() === true && state.showCalls === state.hideCalls + 1,
-                    'show 按累积隐藏层数完整归零，本地物理操作立即还原光标')
+                    '未启动动态显隐时注入也能透明化（不依赖 autoTimer）')
+                state.setCalls = []
+                ok(e.mc.show() === true && state.arrowCalls > 0 && state.setCalls.length === 1,
+                    'show set 回 arrowCursor，本地物理操作立即恢复真实指针')
             } finally { e.close() }
+        }
+
+        // 透明 NSCursor 不要求后台权限，也不对抗 WindowServer 自动 Show
+        {
+            const src = fs.readFileSync(path.join(__dirname, 'src/control/cursor.js'), 'utf8')
+            ok(/initWithImageHotSpot/.test(src) && /arrowCursor/.test(src),
+                'macOS 用透明 NSCursor 替换光标图像，show 时 set 回 arrowCursor')
+            ok(!/CGDisplayHideCursor/.test(src) && !/SetsCursorInBackground/.test(src),
+                '不再使用 CGDisplayHideCursor 与后台隐藏属性，Dock 交互不再影响光标')
+            ok(!/hideDepth/.test(src) && !/CGCursorIsVisible/.test(src),
+                '不再维护隐藏计数与可见性补隐，避免长会话计数膨胀')
         }
 
         // resync：托盘 / Dock 点击后登记为注入时刻并强制重隐，仅被控态生效
@@ -674,8 +701,8 @@ async function runSuite() {
                 src.indexOf('function noteInjectedInput()'))
             ok(!/resetInjectState\(\)/.test(showSeg),
                 'show() 不清空 lastInjectAt，保留区分注入与本地物理输入的唯一基准')
-            ok(/INJECT_IDLE_TOLERANCE = 300/.test(src),
-                '注入时刻由系统时间戳反推，容差收敛到 300ms 避免吞掉本地接管')
+            ok(/INJECT_IDLE_TOLERANCE = 60/.test(src),
+                '注入时刻由系统时间戳反推，容差收敛到 60ms 使注入后本地动鼠标立即接管')
         }
         {
             const k = winKoffi()
@@ -700,6 +727,55 @@ async function runSuite() {
                 k.state.lastInput = k.state.tick - 3100
                 e.tick()
                 ok(e.mc.isHidden() === true, '本地接管后静止 3 秒仍保持隐藏')
+            } finally {
+                Date.now = savedNow
+                e.close()
+            }
+        }
+
+        // 注入前检测本地物理接管：持续注入中本地动鼠标不被后续注入盖回透明
+        {
+            const src = fs.readFileSync(path.join(__dirname, 'src/control/cursor.js'), 'utf8')
+            ok(/function checkLocalTakeover\(\)/.test(src) &&
+                /function isLocalTakeover\(\)/.test(src) &&
+                /module\.exports = \{[\s\S]{0,300}checkLocalTakeover, isLocalTakeover/.test(src),
+                '导出注入前接管检测与窗口查询，供 IPC 在 playInput 前调用')
+            ok(/function forceHide\(\)[\s\S]{0,300}?if \(isLocalTakeover\(\)\)/.test(src),
+                '本地接管窗口内 forceHide 不透明化，避免下一帧注入盖回'
+            )
+            ok(/localTakeoverUntil = now \+ IDLE_HIDE_MS/.test(src) &&
+                /resetInjectState\(\)[\s\S]{0,120}?localTakeoverUntil = 0/.test(src),
+                '接管窗口为 3 秒，会话切换时清零，本地静止后自动重新透明')
+        }
+
+        // 持续注入中本地物理接管：抑制窗口每帧刷新，不能硬跳过轮询
+        {
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick - 5000
+            const e = autoEnv('win32', k.koffi)
+            const savedNow = Date.now
+            let fakeNow = 100000
+            Date.now = () => fakeNow
+            try {
+                e.mc.startAutoHide()
+                ok(e.mc.isHidden() === true, '进入被控后隐藏')
+                // 远端持续注入 1 秒：每 100ms 一次，抑制窗口不断被刷新到未来
+                for (let i = 0; i < 10; i++) {
+                    k.state.lastInput = k.state.tick
+                    e.mc.noteInjectedInput()
+                    e.mc.markInjectedAt()
+                    fakeNow += 100
+                    k.state.tick += 100
+                    e.tick()
+                }
+                ok(e.mc.isHidden() === true, '持续注入期间保持隐藏')
+                // 本地物理动鼠标：系统最后输入时刻晚于最近注入基准
+                k.state.lastInput = k.state.tick
+                fakeNow += 40
+                k.state.tick += 40
+                e.tick()
+                ok(e.mc.isHidden() === false,
+                    '持续注入中本地物理动鼠标立即恢复指针，用户可随时接管')
             } finally {
                 Date.now = savedNow
                 e.close()
@@ -758,68 +834,69 @@ async function runSuite() {
             }
         }
 
-        // macOS Dock / 菜单栏属于系统 UI，会把光标自动显示：隐藏态在中间态也要重隐
+        // 透明光标在静止态持续覆盖；重复 set 不产生隐藏计数或恢复开销
         {
-            const state = {hideCalls: 0, showCalls: 0, idleSec: 10}
-            const macKoffi = {
-                load: () => ({
-                    func: (sig) => {
-                        if (/CGDisplayHideCursor/.test(sig)) return () => { state.hideCalls++ }
-                        if (/CGDisplayShowCursor/.test(sig)) return () => { state.showCalls++ }
-                        if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, count) => {
-                            ids[0] = 1; count[0] = 1; return 0
-                        }
-                        if (/CGMainDisplayID/.test(sig)) return () => 1
-                        if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => state.idleSec
-                        return () => 0
+            const state = {setCalls: 0, arrowCalls: 0, idleSec: 10}
+            const NSImage = {name: 'NSImage'}
+            const NSCursor = {name: 'NSCursor'}
+            const blank = {name: 'blankCursor'}
+            const arrow = {name: 'arrowCursor'}
+            const objcLib = {
+                func: (sig) => {
+                    if (/objc_getClass/.test(sig)) return (name) => name === 'NSImage' ? NSImage : NSCursor
+                    if (/sel_registerName/.test(sig)) return (name) => ({name})
+                    if (/NSSize/.test(sig)) return () => ({name: 'image'})
+                    if (/NSPoint/.test(sig)) return () => blank
+                    return (self, cmd) => {
+                        if (cmd.name === 'alloc') return self
+                        if (cmd.name === 'arrowCursor') { state.arrowCalls++; return arrow }
+                        if (cmd.name === 'set') { state.setCalls++; return null }
+                        return null
                     }
-                }),
+                }
+            }
+            const cgLib = {func: (sig) => /CGEventSourceSecondsSinceLastEventType/.test(sig)
+                ? () => state.idleSec : () => 0}
+            const macKoffi = {
+                load: (name) => name.indexOf('libobjc') >= 0 ? objcLib
+                    : (name.indexOf('CoreGraphics') >= 0 ? cgLib : {}),
                 struct: () => {}
             }
             const e = autoEnv('darwin', macKoffi)
             try {
                 ok(e.mc.startAutoHide() === true && e.mc.isHidden() === true,
-                    'macOS 进入被控静止后隐藏')
-                state.idleSec = 1.5 // 鼠标经过 Dock，系统自动显示；idle 落在中间态
-                state.hideCalls = 0
+                    'macOS 进入被控静止后设为透明光标')
+                state.idleSec = 1.5 // 鼠标经过 Dock，idle 落在中间态
+                state.setCalls = 0
                 e.tick()
-                ok(e.mc.isHidden() === true && state.hideCalls > 0,
-                    '中间态隐藏态持续调用 CGDisplayHideCursor，离开 Dock 后不露指针')
-                state.idleSec = 0.2 // 本地物理操作
-                e.tick()
-                ok(e.mc.isHidden() === false && state.showCalls > 0,
-                    '本地物理操作立即显示指针，不被 Dock 重隐逻辑吞掉')
+                ok(e.mc.isHidden() === true && state.setCalls === 1,
+                    '中间态持续覆盖透明图像，Dock 经过不露指针')
+                state.idleSec = 10
+                state.setCalls = 0
+                for (let i = 0; i < 101; i++) e.tick()
+                ok(state.setCalls === 101,
+                    '静止态每次轮询覆盖一次透明图像，不累加隐藏计数')
+                state.setCalls = 0
+                ok(e.mc.stopAutoHide() === true && state.setCalls === 1 && state.arrowCalls > 0,
+                    '退出被控只 set 一次 arrowCursor，不回放隐藏层数')
             } finally { e.close() }
         }
 
-        // 长会话 hide 计数有界：达到上限自动归零重建，断开时 show 回放次数不爆炸
+        // setParkHandler 保留兼容入口但不再执行物理归位
         {
-            const state = {hideCalls: 0, showCalls: 0, idleSec: 10}
-            const macKoffi = {
-                load: () => ({
-                    func: (sig) => {
-                        if (/CGDisplayHideCursor/.test(sig)) return () => { state.hideCalls++ }
-                        if (/CGDisplayShowCursor/.test(sig)) return () => { state.showCalls++ }
-                        if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, count) => {
-                            ids[0] = 1; count[0] = 1; return 0
-                        }
-                        if (/CGMainDisplayID/.test(sig)) return () => 1
-                        if (/CGEventSourceSecondsSinceLastEventType/.test(sig)) return () => state.idleSec
-                        return () => 0
-                    }
-                }),
-                struct: () => {}
-            }
-            const e = autoEnv('darwin', macKoffi)
+            const src = fs.readFileSync(path.join(__dirname, 'src/control/cursor.js'), 'utf8')
+            ok(/function setParkHandler/.test(src) && /void fn/.test(src),
+                'setParkHandler 保留兼容入口但忽略参数，不再拉回物理光标')
+            ok(!/parkHandler\(\)/.test(src) && !/parkHandler &&/.test(src),
+                '轮询不再调用归位回调，本地物理接管不被 warp 打断')
+            const k = winKoffi()
+            k.state.lastInput = k.state.tick - 5000
+            const e = autoEnv('win32', k.koffi)
             try {
-                // 101 次 forceHide（每次 +2 层）越过 200 层上限，触发归零重建
-                for (let i = 0; i < 101; i++) e.mc.forceHide()
-                ok(state.showCalls >= 201,
-                    'hide 深度封顶 200 层，达上限后归零重建')
-                const before = state.showCalls
-                e.mc.show()
-                ok(state.showCalls - before <= 3,
-                    '断连 show 只回放当前层数，不触发数千次 FFI 调用')
+                e.mc.setParkHandler(() => { throw new Error('不应调用归位回调') })
+                e.mc.startAutoHide()
+                for (let i = 0; i < 5; i++) e.tick()
+                ok(e.mc.isHidden() === true, '注册归位回调后轮询正常，透明光标不依赖物理归位')
             } finally { e.close() }
         }
 
@@ -1112,12 +1189,17 @@ async function runSuite() {
     // ========== F6. Linux 缺少 XScreenSaver 时保持显示 ==========
     console.log('\n[F6] Linux XScreenSaver 缺失回退')
     {
+        let xfixesHideCalls = 0
+        let xfixesShowCalls = 0
+        let xDefineCalls = 0
         const x11 = {
             func: (sig) => {
                 if (/XOpenDisplay/.test(sig)) return () => ({})
                 if (/XDefaultRootWindow/.test(sig)) return () => 1
                 if (/XFlush/.test(sig)) return () => 1
-                if (/XFixesHideCursor|XFixesShowCursor/.test(sig)) return () => 1
+                if (/XFixesHideCursor/.test(sig)) return () => { xfixesHideCalls++ }
+                if (/XFixesShowCursor/.test(sig)) return () => { xfixesShowCalls++ }
+                if (/XDefineCursor/.test(sig)) return () => { xDefineCalls++ }
                 return () => 1
             }
         }
@@ -1141,9 +1223,70 @@ async function runSuite() {
             ok(mc.isHidden() === false, '空闲时间不可用时保持显示，不卡隐藏态')
             if (cb) cb()
             ok(mc.isHidden() === false, '轮询中空闲时间恒为 0，不会自动隐藏')
+
+            // XFixes 是计数语义：40ms 轮询每轮都 hide 会让计数膨胀，退出后一次 show 归不了零。
+            // 后端按状态边沿调用，且不再走只对 root 生效的 XDefineCursor。
+            mc.forceHide()
+            mc.forceHide()
+            mc.forceHide()
+            ok(xfixesHideCalls === 1 && xDefineCalls === 0,
+                'XFixes 隐藏按状态边沿只调用一次，轮询不累加计数且不退回 root-only 方案',
+                `hide=${xfixesHideCalls} define=${xDefineCalls}`)
+            mc.show()
+            ok(xfixesShowCalls === 1, 'XFixes 恢复对称调用一次，不残留透明态', String(xfixesShowCalls))
+            mc.show()
+            ok(xfixesShowCalls === 1, '重复 show 不重复调用 XFixes，避免计数下溢', String(xfixesShowCalls))
+            mc.forceHide()
+            ok(xfixesHideCalls === 2, 'show 后再 hide 可重新透明，计数配对', String(xfixesHideCalls))
         } finally {
             if (mc && mc.isAutoHiding()) mc.stopAutoHide()
             global.setInterval = savedSI
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+            delete require.cache[require.resolve('./src/control/cursor')]
+            require('./src/control/cursor')
+        }
+    }
+
+    // ========== F6b. Linux 缺少 XFixes 时退回 root cursor 兜底 ==========
+    console.log('\n[F6b] Linux XFixes 缺失回退')
+    {
+        let defineCalls = 0
+        let undefineCalls = 0
+        const x11 = {
+            func: (sig) => {
+                if (/XOpenDisplay/.test(sig)) return () => ({})
+                if (/XDefaultRootWindow/.test(sig)) return () => 1
+                if (/XFlush/.test(sig)) return () => 1
+                if (/XDefineCursor/.test(sig)) return () => { defineCalls++ }
+                if (/XUndefineCursor/.test(sig)) return () => { undefineCalls++ }
+                return () => 1
+            }
+        }
+        const fakeKoffi = {
+            load: (n) => {
+                if (n === 'libXfixes.so.3' || n === 'libXss.so.1') throw new Error('模拟缺少可选库')
+                return x11
+            },
+            struct: () => {}
+        }
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'linux', configurable: true})
+        let mc = null
+        try {
+            let initOk = false
+            withMocks({koffi: fakeKoffi}, () => {
+                delete require.cache[require.resolve('./src/control/cursor')]
+                mc = require('./src/control/cursor')
+                // 后端懒加载必须在 mock 作用域内触发，否则会加载真实 koffi
+                initOk = mc.forceHide() === true
+            })
+            ok(initOk && mc.getError() === null,
+                'libXfixes 缺失不导致后端初始化失败，root cursor 兜底可用')
+            ok(defineCalls === 1, 'XFixes 缺失时用 XDefineCursor 设置透明 root cursor', String(defineCalls))
+            mc.show()
+            ok(undefineCalls === 1, 'XFixes 缺失时用 XUndefineCursor 恢复真实光标', String(undefineCalls))
+        } finally {
+            if (mc && mc.isAutoHiding()) mc.stopAutoHide()
             Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
             delete require.cache[require.resolve('./src/control/cursor')]
             require('./src/control/cursor')
@@ -1193,6 +1336,35 @@ async function runSuite() {
             if (inp) inp.destroy()
             Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
             delete require.cache[require.resolve('./src/control/input')]
+        }
+    }
+
+    // ========== F10b. koffi Duplicate type name 文案兼容 ==========
+    console.log('\n[F10b] koffi 同名结构体报错文案兼容')
+    {
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'darwin', configurable: true})
+        let mc = null
+        try {
+            withMocks({
+                koffi: {
+                    load: () => ({func: () => () => 1}),
+                    // 真实 koffi 对同名结构的报错是 "Duplicate type name"，
+                    // 不是 "already defined"；两种都必须吞掉，否则后端初始化失败。
+                    struct: () => { throw new Error("Duplicate type name 'NSSize'") }
+                },
+                '../core/logger': {error(){}, success(){}, info(){}, warn(){}, debug(){}}
+            }, () => {
+                delete require.cache[require.resolve('./src/control/cursor')]
+                mc = require('./src/control/cursor')
+                ok(mc.forceHide() === true && mc.getError() === null,
+                    '其他模块先注册同名结构时，Duplicate type name 报错被兼容，后端仍可用')
+                mc.show()
+            })
+        } finally {
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+            delete require.cache[require.resolve('./src/control/cursor')]
+            require('./src/control/cursor')
         }
     }
 
@@ -3513,13 +3685,11 @@ async function runSuite() {
             '显示参数未变化时跳过物理像素重算')
         ok(/this\.norm = \{x: 0, y: 0\}/.test(monitorCode), '归一化坐标复用对象')
 
-        // 显隐热路径降低 FFI 调用量
-        ok(/DISPLAY_REFRESH_MS = 2000/.test(cursorCode) &&
-            /now - displayListAt < DISPLAY_REFRESH_MS/.test(cursorCode),
-            'macOS 显示器列表按 2 秒缓存')
-        ok(/INJECT_HIDE_MIN_MS = 30/.test(cursorCode) &&
-            /now - lastInjectHideAt >= INJECT_HIDE_MIN_MS/.test(cursorCode),
-            '注入重隐按 30ms 节流，放缓 Quartz 隐藏计数累积')
+        // 透明光标为赋值语义，无需显示器列表缓存与隐藏计数节流
+        ok(!/CGDisplayHideCursor/.test(cursorCode) && !/displayListAt/.test(cursorCode),
+            'macOS 不再使用 CGDisplayHideCursor 计数对抗，无需显示器列表缓存')
+        ok(!/INJECT_HIDE_MIN_MS/.test(cursorCode) && /forceHide\(\)/.test(cursorCode),
+            '透明光标每次 set 都是幂等赋值，无需按时间节流重隐')
         ok(/const lii = Buffer\.alloc\(8\)/.test(cursorCode), 'Windows 空闲检测缓冲区复用')
         ok(/const targets = failedIds\.length \? failedIds : cursorIds/.test(cursorCode),
             'Windows 仅重试隐藏失败的形态，已隐藏项不重复替换')
@@ -3689,15 +3859,15 @@ async function runSuite() {
             capV.destroy()
         }
 
-        // macOS：点击后 WindowServer 异步显示光标，需延迟二次重隐覆盖
-        ok(/CLICK_RESHOW_MS = \d+/.test(sysSrc), '点击二次重隐有明确延迟')
-        ok(/evt\.t === 'down' \|\| evt\.t === 'up'/.test(sysSrc) &&
-            /cursor\.isAutoHiding\(\)/.test(sysSrc),
-            '仅点击事件且处于被控态时安排延迟重隐')
-        ok(/setTimeout\(\(\) => \{[\s\S]{0,300}cursor\.forceHide\(\)[\s\S]{0,100}cursor\.markInjectedAt\(\)/.test(sysSrc),
-            '延迟重隐后再登记注入基准，避免被判为本地活动')
-        ok(/stopInput'[\s\S]{0,200}?clearTimeout\(clickReshowTimer\)/.test(sysSrc),
-            '断开时清理延迟定时器，避免断开后误重隐')
+        // 透明光标方案：事件播放后单次覆盖图像，不再有延迟二次重隐与物理归位
+        ok(!/CLICK_RESHOW_MS/.test(sysSrc) && !/clickReshowTimer/.test(sysSrc),
+            '不再安排延迟二次重隐，透明光标无需对抗系统异步 Show')
+        ok(/cursor\.checkLocalTakeover\(\)[\s\S]{0,160}?input\.playInput\(evt\)[\s\S]{0,160}?cursor\.forceHide\(\)[\s\S]{0,160}?cursor\.markInjectedAt\(\)/.test(sysSrc),
+            '注入前先检测本地物理接管，早于 playInput 刷新系统时间戳')
+        ok(/input\.playInput\(evt\)[\s\S]{0,160}?cursor\.forceHide\(\)[\s\S]{0,160}?cursor\.markInjectedAt\(\)/.test(sysSrc),
+            '事件播放后重设透明并登记注入基准，区分本地接管')
+        ok(/stopInput'[\s\S]{0,400}?cursor\.stopAutoHide\(\)/.test(sysSrc),
+            '断开时直接停止动态显隐并恢复真实光标')
     }
 
     // ========== W. 任务栏/桌面点击与 Dock 光标接管 ==========
@@ -3774,22 +3944,21 @@ async function runSuite() {
             }
         }
 
-        // --- macOS：物理落点避开 Dock，resync 不清基准，抑制期内不 show ---
-        ok(/toSafeWarp/.test(inputSrc) && /workArea\(\)/.test(inputSrc) &&
-            /warp\(safe\)/.test(inputSrc),
-            'macOS 物理 warp 落在工作区内，事件坐标 lastPos 仍在真实目标')
-        ok(/function postAndPark/.test(inputSrc) &&
-            /postEvent\(ev\)[\s\S]{0,400}?warp\(safe\)/.test(inputSrc),
-            '点击先把真实坐标投递给系统，再立刻把物理光标拉回工作区安全点')
+        // --- macOS：透明光标无需物理归位，光标与事件坐标都用真实目标 ---
+        ok(!/toSafeWarp/.test(inputSrc) && !/postAndPark/.test(inputSrc) &&
+            /rc = warp\(lastPos\)/.test(inputSrc),
+            'macOS 直接 warp 到真实目标，不再 clamp 到工作区避开 Dock')
+        ok(/postEvent\(createMouse\(null, type, lastPos, button\)\)/.test(inputSrc),
+            '点击事件坐标直接取 lastPos，不再两步投递后拉回')
         ok(/function resync\(\)[\s\S]{0,200}?markInjectedAt\(\)/.test(cursorSrc) &&
             !/function resync\(\)[\s\S]{0,200}?resetInjectState\(\)/.test(cursorSrc),
             'resync 登记注入时刻而非清零基准')
-        ok(/Date\.now\(\) < injectSuppressUntil/.test(cursorSrc) &&
-            /process\.platform === 'darwin'\) forceHide\(\)/.test(cursorSrc),
-            '抑制期内 macOS 持续重隐，不把 Dock 点击误判为本地接管')
+        ok(/now < injectSuppressUntil && lastInjectAt <= 0/.test(cursorSrc) &&
+            !/process\.platform === 'darwin'\) forceHide\(\)/.test(cursorSrc),
+            '抑制期仅在无注入基准时屏蔽判定，有基准则按时间戳识别本地接管')
 
-        // 真实 Mac 后端：目标落在 Dock（工作区底部之外），warp 应被 clamp 回工作区内，
-        // 但点击事件坐标保持真实目标（仍能点到 Dock 图标）
+        // 真实 Mac 后端：目标落在 Dock 区域，warp 与事件坐标都保持真实目标，
+        // 透明光标下光标停在 Dock 不影响可见性与点击
         {
             const savedPlatform = process.platform
             const warps = []
@@ -3826,15 +3995,12 @@ async function runSuite() {
                     // qy 满量程 → 目标 y=1079，超出工作区底部 1005
                     p.play({t: 'move', qx: 32768, qy: 65535, s: 1})
                     p.play({t: 'down', b: 0, s: 2})
-                    ok(warps.length >= 1 && warps[0].y <= 1004,
-                        '物理指针 warp 被限制在工作区内，不进入 Dock', JSON.stringify(warps[0]))
+                    ok(warps.length >= 1 && warps[0].y === 1079,
+                        '物理 warp 直接进入 Dock 区域，不再 clamp 回工作区', JSON.stringify(warps[0]))
                     ok(mouseLocs.length === 1 && mouseLocs[0].y === 1079,
-                        '点击事件坐标仍是真实目标（Dock 图标可正常点击）', JSON.stringify(mouseLocs[0]))
-                    // 点击后必须再 warp 一次把物理光标从 Dock 拉回工作区，
-                    // 否则 WindowServer 接管光标，CGDisplayHideCursor 永久失效。
-                    ok(warps.length >= 2 && warps[warps.length - 1].y <= 1004,
-                        '点击后立即把物理光标拉回工作区，避免 Dock 接管光标控制权',
-                        JSON.stringify(warps))
+                        '点击事件坐标保持真实目标（Dock 图标可正常点击）', JSON.stringify(mouseLocs[0]))
+                    ok(warps.length === 1,
+                        '点击不再触发额外的物理归位 warp', JSON.stringify(warps))
                     p.destroy()
                 })
             } finally {
@@ -3865,20 +4031,19 @@ async function runSuite() {
         ok(/if \(!mask\.classList\.contains\('show'\)\) return/.test(htmlSrc),
             '被控断开有幂等开关，by/心跳/通道关闭多路触发只清理一次')
 
-        ok(/parkCursor/.test(inputSrc) && /module\.exports = \{[^}]*parkCursor/.test(inputSrc),
-            '注入器导出 parkCursor，供延迟回调把物理光标拉回工作区')
-        ok(/input\.parkCursor\(\)[\s\S]{0,120}?cursor\.forceHide\(\)/.test(sysSrc),
-            '点击后延迟回调先 park 再重隐，覆盖系统异步处理把它移到 Dock 的情形')
-        ok(/function postAndPark/.test(inputSrc) &&
-            /postEvent\(ev\)[\s\S]{0,200}?warp\(safe\)/.test(inputSrc),
-            '点击先投递真实坐标事件再同步 park，兼顾 Dock 命中与光标控制权')
+        ok(!/parkCursor/.test(inputSrc) && !/postAndPark/.test(inputSrc),
+            '注入器不再导出 parkCursor，透明光标无需物理归位')
+        ok(!/CLICK_RESHOW_MS|parkCursor/.test(sysSrc),
+            '点击后不再安排 park 与延迟重隐，透明光标无需对抗系统异步 Show')
+        ok(/input\.playInput\(evt\)[\s\S]{0,200}?cursor\.forceHide\(\)/.test(sysSrc),
+            '事件播放后重设透明光标，覆盖目标应用改写的形态')
         ok(/button: \(btn, down\) => \{[\s\S]{0,300}?sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0\)/.test(inputSrc),
             'Windows 按键不带 MOVE 标志，消除每次点击的重复物理移动')
         ok(/const inputBuf = Buffer\.alloc\(INPUT_SIZE\)/.test(inputSrc) &&
             /let cachedW = 0/.test(inputSrc) && /function metrics\(\)/.test(inputSrc),
             'Windows 复用 INPUT 缓冲并缓存屏幕尺寸，移动热路径不再反复跨 FFI 边界')
 
-        // 真实 Mac 后端：parkCursor 应把物理光标拉回 workArea
+        // 真实 Mac 后端：移动事件直接 warp 到真实目标，不再归位
         {
             const savedPlatform = process.platform
             const warps = []
@@ -3910,11 +4075,13 @@ async function runSuite() {
                 }, () => {
                     delete require.cache[require.resolve('./src/control/input')]
                     const input = require('./src/control/input')
+                    ok(typeof input.parkCursor === 'undefined',
+                        'input 不再导出 parkCursor，透明光标无需物理归位')
                     input.start()
                     const before = warps.length
-                    input.parkCursor()
-                    ok(warps.length === before + 1 && warps[warps.length - 1].y <= 1004,
-                        'parkCursor 实际调用 warp，把光标落在 Dock 上方的工作区内',
+                    input.playInput({t: 'move', qx: 32768, qy: 65535, s: 1})
+                    ok(warps.length === before + 1 && warps[warps.length - 1].y === 1079,
+                        '移动事件直接 warp 到真实目标，Dock 区域不再 clamp',
                         JSON.stringify(warps[warps.length - 1]))
                     input.destroy()
                 })
