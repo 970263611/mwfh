@@ -104,7 +104,7 @@ function createTray() {
 
     tray.on('click', () => {
         toggleWindow()
-        // 系统级点击会让目标应用改写光标图像，切换窗口后调用 resync 重设透明，保持被控态。
+        // 系统级点击会让目标应用把光标"复活"，切换窗口后调用 resync 重隐，保持被控态。
         if (ctx.cursor && typeof ctx.cursor.resync === 'function') ctx.cursor.resync()
     })
     tray.on('right-click', () => tray.popUpContextMenu(menu))
@@ -169,7 +169,7 @@ function activate() {
     } else {
         showWindow()
     }
-    // Dock 激活会让目标应用改写光标图像，重设透明以保持被控状态
+    // Dock 激活会让目标应用把光标"复活"，重隐以保持被控状态
     if (ctx.cursor && typeof ctx.cursor.resync === 'function') ctx.cursor.resync()
 }
 

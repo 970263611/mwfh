@@ -50,6 +50,12 @@
       "icon": "./icons/icon-512.png",
       "hardenedRuntime": false
     },
+    "extraResources": [
+      {
+        "from": "native/macos/screen-capture",
+        "to": "native/macos/screen-capture"
+      }
+    ],
     "linux": {
       "target": [
         {

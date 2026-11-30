@@ -1,27 +1,30 @@
 'use strict'
 
 /**
- * 跨平台透明光标模块（koffi FFI，无 C++ 原生编译产物）
+ * 跨平台光标显隐模块（koffi FFI，无 C++ 原生编译产物）
  *
- * 核心方案：被控期间把系统光标替换为一张全透明图像，而不是对抗系统隐藏计数。
- * 光标在系统层面始终可见、位置与移动完全正常，屏幕采集画面里看不到指针；
- * 本地用户物理动鼠标/键盘时立即恢复真实光标，随时接管。
- * macOS 的 Dock 自动 Show、hide 计数膨胀、物理拉回等问题在本方案下都不存在。
+ * 被控期间隐藏系统光标，本地物理输入立即恢复、随时接管；画面层另由
+ * ScreenCaptureKit showsCursor=false 从采集源头去掉指针（双保险，见 native-capture.js）。
  *
- * 三端后端统一提供 { hide, show, idleMs, getError }：
- *   Windows — user32.dll SetSystemCursor 透明 HCURSOR + GetLastInputInfo
- *   macOS   — AppKit 透明 NSCursor（1x1 空白 NSImage）
- *              + CGEventSourceSecondsSinceLastEventType(HID 状态) 判断本地活动
- *   Linux   — X11 XCreatePixmapCursor 透明 Xcursor
- *              + XScreenSaverQueryInfo().idle 判断本地活动
+ * 三端后端统一提供 { hide, show, idleMs, getError, reassert, inSystemHotZone }：
+ *   Windows — SetSystemCursor 透明 HCURSOR（TightVNC/RealVNC 同类方案）
+ *              + GetCursorInfo().hCursor 作 seed 探测，应用自绘光标/方案重载时
+ *              分级重隐；GetLastInputInfo 判定本地活动
+ *   macOS   — 三层方案（参照 TinyHand / CursorIdleHider，RustDesk 的引用计数思路）：
+ *             1) CGDisplayHideCursor / CGDisplayShowCursor 官方隐藏，引用计数、
+ *                进程退出自动清零；
+ *             2) SetsCursorInBackground 私有属性经 dlopen/dlsym 解析，让后台进程的
+ *                隐藏状态全局生效；符号缺失时优雅降级；
+ *             3) CGSCurrentCursorSeed 探测 + reassert 分级重隐，对抗 Dock/菜单栏/
+ *                切应用时 WindowServer 把光标"复活"。seed 变化立即重隐，否则按
+ *                最小间隔限速（热区每轮对抗、普通区兜底）。
+ *             HID idle 用 CGEventSourceSecondsSinceLastEventType 判断本地活动。
+ *   Linux   — XFixesHideCursor(root) 服务端隐藏 + XScreenSaverQueryInfo().idle
  *
  * 对外 API 保持原有签名，调用方无需跟随方案切换改动：
  *   hide() / forceHide() / show() / isHidden() / getError()
  *   startAutoHide() / stopAutoHide() / isAutoHiding() / resync()
- *   noteInjectedInput() / markInjectedAt() / setParkHandler()
- *
- * setParkHandler 保留兼容入口但不再执行物理归位：透明光标不依赖隐藏计数，
- * 光标停在 Dock 或菜单栏不会让系统夺取控制权，因此不需要把物理落点拉回工作区。
+ *   noteInjectedInput() / markInjectedAt() / checkLocalTakeover() / isLocalTakeover()
  */
 
 const logger = require('../core/logger')
@@ -66,7 +69,18 @@ const INJECT_WINDOW_MS = 600 // 注入停止后继续抑制系统时间戳判定
 // 与 effectiveIdleMs() 的 now - ms 同一时基；此容差只需覆盖一次轮询周期的抖动。
 const INJECT_IDLE_TOLERANCE = 60
 
-/** 创建 Windows 后端：SetSystemCursor 透明 HCURSOR 替换 + GetLastInputInfo 判定本地活动 */
+/**
+ * 创建 Windows 后端：SetSystemCursor 透明 HCURSOR + GetCursorInfo 状态探测 + GetLastInputInfo。
+ *
+ * 方案与 TightVNC / RealVNC 等同类远程控制工具一致：把系统光标形态整体替换为
+ * 1x1 全透明 HCURSOR（AND/XOR 掩码均全 0），而不是 ShowCursor(FALSE) 的进程级
+ * 显示计数——后者是共享计数，易被其他进程加减导致无法恢复。
+ *
+ * 但透明替换并非一劳永逸：全屏应用 / 游戏 / 视频播放器会用自绘光标改写当前形态，
+ * 系统方案重载（SPI_SETCURSORS）也可能把箭头写回。因此这里补上与 macOS 后端
+ * 同构的 reassert 分级重隐：用 GetCursorInfo().hCursor 当 seed 探测当前形态，
+ * 被改写成非系统句柄时立即重装透明光标，否则按最小间隔低频兜底。
+ */
 function createWinBackend() {
     const user32 = koffi.load('user32.dll')
     const kernel32 = koffi.load('kernel32.dll')
@@ -76,13 +90,20 @@ function createWinBackend() {
     const LoadCursorW = user32.func('void* LoadCursorW(void* hInstance, uintptr_t lpCursorName)')
     const CopyImage = user32.func('void* CopyImage(void* hImage, uint32_t uType, int cx, int cy, uint32_t fuFlags)')
     const SetSystemCursor = user32.func('bool SetSystemCursor(void* hcur, uint32_t id)')
+    const DestroyCursor = user32.func('bool DestroyCursor(void* hcur)')
     const SystemParametersInfoW = user32.func(
         'bool SystemParametersInfoW(uint32 uiAction, uint32 uiParam, void* pvParam, uint32 fuWinIni)'
     )
     // 结构体必须先于 func() 声明注册：koffi 在声明阶段就解析类型名，
-    // LASTINPUTINFO 未注册会抛 "Unknown or invalid type name"。
+    // LASTINPUTINFO / CURSORINFO 未注册会抛 "Unknown or invalid type name"。
     defineStruct('LASTINPUTINFO', {cbSize: 'uint32', dwTime: 'uint32'})
+    defineStruct('POINT', {x: 'int32', y: 'int32'})
+    defineStruct('CURSORINFO', {cbSize: 'uint32', flags: 'uint32', hCursor: 'void*', ptScreenPos: 'POINT'})
     const GetLastInputInfo = user32.func('bool GetLastInputInfo(LASTINPUTINFO* plii)')
+    // GetCursorInfo 读当前光标句柄，作为"是否被应用改写"的 seed。
+    // CURSORINFO 固定 24 字节（cbSize 4 + flags 4 + hCursor 8 + POINT 8），
+    // 用 Buffer 传 koffi 结构体指针并手动读取 hCursor 偏移（8）。
+    const GetCursorInfo = user32.func('bool GetCursorInfo(CURSORINFO* pci)')
     const GetTickCount = kernel32.func('uint32 GetTickCount()')
 
     // SPI_SETCURSORS=0x0057：从 HKCU\Control Panel\Cursors 方案整体重载系统光标。
@@ -104,13 +125,49 @@ function createWinBackend() {
     // 空闲检测每秒轮询多次，复用缓冲区避免反复分配指针。
     const lii = Buffer.alloc(8)
     lii.writeUInt32LE(8, 0)
-    let saved = []
+    // GetCursorInfo 的 CURSORINFO 缓冲复用：cbSize=24 预置一次，
+    // 之后每轮只读 hCursor（偏移 8，8 字节指针）。
+    const ci = Buffer.alloc(24)
+    ci.writeUInt32LE(24, 0)
+    let saved = []              // {id, backup} 已透明化形态的原始句柄备份
     let failedIds = []
     let winError = null
+    let lastHCursor = null      // 上次观测到的系统光标句柄，作为 reassert 的 seed
+    let lastReassertAt = 0
+    const REASSERT_IDLE_MS = 1200  // 普通区兜底重隐间隔；热区传 0 走每轮对抗
+
+    // seed 探测：GetCursorInfo 返回的 hCursor 若偏离隐藏瞬间记录的系统句柄，
+    // 说明应用/系统重写了光标形态（游戏自绘、SPI_SETCURSORS 重载），立即重装透明。
+    // seed 未变则按 minIntervalMs 限速，避免 40ms 轮询每轮重建 13 个 HCURSOR。
+    function reassert(minIntervalMs) {
+        if (!saved.length) return false
+        const now = Date.now()
+        let hCursor = 0
+        try {
+            if (GetCursorInfo(ci)) hCursor = Number(ci.readBigUInt64LE(8))
+        } catch (e) { /* 读不到就按 seed 未变处理，交给限速兜底 */ }
+        const changed = lastHCursor !== null && hCursor !== 0 && hCursor !== lastHCursor
+        if (!changed && now - lastReassertAt < minIntervalMs) return false
+        lastReassertAt = now
+        lastHCursor = hCursor || lastHCursor
+        // 重新覆盖全部形态：SetSystemCursor 会销毁传入的 blank 句柄，
+        // 每次必须新建，不能复用上一次的句柄。
+        let n = 0
+        for (const {id} of saved) {
+            try {
+                const blank = CreateCursor(null, 0, 0, 1, 1, andPlane, xorPlane)
+                if (blank && SetSystemCursor(blank, id)) n++
+            } catch (e) { /* 单个形态失败不影响其他形态 */ }
+        }
+        return n > 0
+    }
 
     return {
         hide: () => {
-            if (saved.length && !failedIds.length) return true
+            if (saved.length && !failedIds.length) {
+                // 已隐藏：交给 reassert 做状态探测，不在这里无条件重建
+                return true
+            }
             winError = null
             let ok = false
             // 首次覆盖全部形态，后续只重试上次失败的形态，
@@ -129,8 +186,18 @@ function createWinBackend() {
                     saved.push({id, backup})
                     ok = true
                 } else {
+                    // 透明句柄创建成功但替换失败：释放它，避免 GDI 句柄泄漏
+                    try { DestroyCursor(blank) } catch (e) { /* 尽力而为 */ }
                     failedIds.push(id)
                 }
+            }
+            if (ok) {
+                // 记录隐藏瞬间的光标句柄作为 seed 基线；读不到时保持 null，
+                // reassert 会以"未知基线 + 限速"兜底而非误判为系统夺回。
+                try {
+                    lastHCursor = GetCursorInfo(ci) ? Number(ci.readBigUInt64LE(8)) : null
+                } catch (e) { lastHCursor = null }
+                lastReassertAt = Date.now()
             }
             if (!ok) winError = '系统光标替换失败：未取得任何可恢复的原始光标'
             opError = winError
@@ -197,6 +264,11 @@ function createWinBackend() {
             opError = winError
             return ok
         },
+        /** seed 变化立即重装透明光标，否则按 minIntervalMs 限速兜底。 */
+        reassert: (minIntervalMs = REASSERT_IDLE_MS) => reassert(minIntervalMs),
+        /** Windows 无 Dock 式夺权热区：任务栏仍能命中且系统光标形态已整体透明，
+         *  不需要每轮对抗，返回 false 让轮询走 macOS 之外的通用低频兜底。 */
+        inSystemHotZone: () => false,
         /** 返回自上次本地物理输入以来的毫秒数；注入不更新它，据此区分输入来源。 */
         idleMs: () => {
             if (!GetLastInputInfo(lii)) return 0
@@ -209,69 +281,135 @@ function createWinBackend() {
 }
 
 /**
- * 创建 macOS 后端：1x1 空白 NSImage 构造透明 NSCursor + HID 空闲时间。
+ * 创建 macOS 后端：三层光标隐藏（参照 TinyHand 开源方案）+ HID 空闲时间。
  *
- * NSCursor set 写入的是系统当前光标图像，不会累加隐藏计数，也不要求调用者前台。
- * 因此鼠标经过 Dock/菜单栏时 WindowServer 不会"抵消隐藏"，光标位置与移动照常工作，
- * 屏幕采集画面里则是透明的。恢复时 set 回 arrowCursor，后续 AppKit 会按悬停控件
- * 自动换成 IBeam/手型等形态。
+ * macOS 的 Dock/菜单栏由 WindowServer 独占光标控制，透明 NSCursor、覆盖窗口、
+ * 单纯 CGDisplayHideCursor 都压不住 Dock 自己画的箭头。真机有效的方案是三层：
+ *   1) CGDisplayHideCursor 官方隐藏（引用计数，进程退出自动清零）
+ *   2) SetsCursorInBackground 私有属性：让后台进程的隐藏状态全局生效，
+ *      通过 dlopen/dlsym 动态解析 CGSMainConnectionID / CGSSetConnectionProperty，
+ *      符号缺失时优雅降级（只靠第 1、3 层）
+ *   3) reassert 分级重隐：WindowServer 会在 Dock/菜单/切应用时把光标"复活"，
+ *      用 CGSCurrentCursorSeed 探测 seed 变化并立即重隐；否则按最小间隔限速，
+ *      Dock/菜单栏热区每轮对抗、普通区低频兜底（对应 TinyHand 的 fighting / idle 档）
+ *
+ * 画面另一端的指针由 native-capture.js 的 ScreenCaptureKit showsCursor=false 从源头去掉。
  */
 function createMacBackend() {
-    const objc = koffi.load('/usr/lib/libobjc.A.dylib')
-    koffi.load('/System/Library/Frameworks/AppKit.framework/AppKit')
+    const dyld = koffi.load('/usr/lib/libSystem.B.dylib')
     const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+    const cf = koffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
 
-    // objc_msgSend 必须按参数形态声明固定签名，可变参数签名在 koffi 下无法直接调用。
-    defineStruct('NSPoint', {x: 'double', y: 'double'})
+    defineStruct('CGPoint', {x: 'double', y: 'double'})
     defineStruct('NSSize', {width: 'double', height: 'double'})
-    const getClass = objc.func('void* objc_getClass(char* name)')
-    const sel = objc.func('void* sel_registerName(char* name)')
-    const send0 = objc.func('void* objc_msgSend(void* self, void* cmd)')
-    const sendSize = objc.func('void* objc_msgSend(void* self, void* cmd, NSSize size)')
-    const sendImgPoint = objc.func('void* objc_msgSend(void* self, void* cmd, void* img, NSPoint point)')
+    defineStruct('CGRect', {origin: 'CGPoint', size: 'NSSize'})
 
-    const NSImage = getClass('NSImage')
-    const NSCursor = getClass('NSCursor')
-    if (!NSImage || !NSCursor) throw new Error('无法加载 AppKit 光标类')
-
-    const S = {
-        alloc: sel('alloc'),
-        initWithSize: sel('initWithSize:'),
-        initWithImageHotSpot: sel('initWithImage:hotSpot:'),
-        set: sel('set'),
-        arrowCursor: sel('arrowCursor'),
-        release: sel('release')
+    // ---- 私有 API 动态解析：dlopen(null)/dlsym，符号缺失则降级 ----
+    const dlopen = dyld.func('void* dlopen(char* path, int mode)')
+    const dlsym = dyld.func('void* dlsym(void* handle, char* symbol)')
+    const RTLD_NOW = 2
+    let mainConn = null
+    let setConnectionProperty = null
+    let currentCursorSeed = null
+    let bgHidingEnabled = false
+    try {
+        const h = dlopen(null, RTLD_NOW)
+        const mc = h ? dlsym(h, 'CGSMainConnectionID') : null
+        const sp = h ? dlsym(h, 'CGSSetConnectionProperty') : null
+        const cs = h ? dlsym(h, 'CGSCurrentCursorSeed') : null
+        if (mc) mainConn = koffi.func('int (*)()', mc)
+        if (sp) setConnectionProperty = koffi.func(
+            'int (*)(int cid, int target, void* key, void* value)', sp)
+        if (cs) currentCursorSeed = koffi.func('uint64_t (*)()', cs)
+        if (mainConn && setConnectionProperty) {
+            // CFSTR("SetsCursorInBackground")：用 CFStringCreateWithCString 构造键名，
+            // kCFBooleanTrue 通过 CFBooleanGetTypeID 无法取值，改用 dlsym 取全局符号地址。
+            const CFStringCreateWithCString = cf.func(
+                'void* CFStringCreateWithCString(void* alloc, char* str, uint32_t encoding)')
+            const kCFBooleanTruePtr = dlsym(h, 'kCFBooleanTrue')
+            const key = CFStringCreateWithCString(null, 'SetsCursorInBackground', 0)
+            const cid = mainConn()
+            const rc = setConnectionProperty(cid, cid, key, kCFBooleanTruePtr)
+            bgHidingEnabled = rc === 0
+            logger.info('CURSOR', ' macOS SetsCursorInBackground=' + (bgHidingEnabled ? '已启用' : '未生效'))
+        }
+    } catch (e) {
+        // 私有 API 不可用：降级为官方隐藏 + 高频 reassert，功能不受影响
+        logger.warn('CURSOR', ' 后台光标隐藏私有 API 不可用，降级：' + e.message)
     }
-    if (!S.alloc || !S.initWithSize || !S.initWithImageHotSpot || !S.set || !S.arrowCursor) {
-        throw new Error('AppKit 光标选择器缺失，无法创建透明光标')
+
+    // ---- 官方隐藏 API（引用计数）----
+    const CGMainDisplayID = cg.func('uint32_t CGMainDisplayID()')
+    const CGDisplayHideCursor = cg.func('int CGDisplayHideCursor(uint32_t display)')
+    const CGDisplayShowCursor = cg.func('int CGDisplayShowCursor(uint32_t display)')
+    const CGDisplayBounds = cg.func('CGRect CGDisplayBounds(uint32_t display)')
+    const mainDisplay = CGMainDisplayID()
+    const displayBounds = CGDisplayBounds(mainDisplay)
+    const screenTop = displayBounds.origin.y
+    const screenBottom = screenTop + displayBounds.size.height
+    const HOT_BAND = 90
+    const REASSERT_IDLE_MS = 1200  // 普通区兜底重隐间隔；热区传 0 走每轮对抗
+    let hideCount = 0
+    let lastSeed = null            // 上次观测到的光标 seed，null 表示尚未采样
+    let lastReassertAt = 0
+
+    // seed 变化说明 WindowServer 改过光标样式（Dock/菜单/切应用），立即重隐；
+    // seed 未变则按 minIntervalMs 限速，避免高频 hide 空转耗电。
+    function reassert(minIntervalMs) {
+        if (hideCount === 0) return false
+        const now = Date.now()
+        const seed = currentCursorSeed ? currentCursorSeed() : 0
+        const changed = lastSeed === null || seed !== lastSeed
+        lastSeed = seed
+        if (!changed && now - lastReassertAt < minIntervalMs) return false
+        lastReassertAt = now
+        CGDisplayHideCursor(mainDisplay)
+        return true
     }
 
+    // ---- 空闲时间：只看物理 HID 输入 ----
     const CGEventSourceSecondsSinceLastEventType = cg.func(
         'double CGEventSourceSecondsSinceLastEventType(int sourceState, uint32_t eventType)'
     )
-    // kCGEventSourceStateHIDSystemState=1，kCGAnyInputEventType=0x7fffffff：只看物理 HID 输入
+    const CGEventCreate = cg.func('void* CGEventCreate(void* source)')
+    const CGEventGetLocation = cg.func('CGPoint CGEventGetLocation(void* event)')
+    const CFReleaseEvent = cg.func('void CFRelease(void* ptr)')
     const kHIDSystemState = 1
     const kAnyInputEventType = 0x7fffffff
 
-    // 1x1 未绘制的 NSImage 天然全透明，作为光标图像即"看不见的光标"。
-    // 构造一次长期持有，hide/show 只是 set 切换，不做重复分配。
-    const img = sendSize(send0(NSImage, S.alloc), S.initWithSize, {width: 1, height: 1})
-    const blank = sendImgPoint(send0(NSCursor, S.alloc), S.initWithImageHotSpot, img, {x: 0, y: 0})
-    if (!img || !blank) throw new Error('透明 NSCursor 创建失败')
-
     return {
         hide: () => {
-            send0(blank, S.set)
+            if (hideCount === 0) {
+                CGDisplayHideCursor(mainDisplay)
+                hideCount = 1
+                // 采样隐藏瞬间 seed 作为基线，避免首次 reassert 误判为"系统夺回"
+                lastSeed = currentCursorSeed ? currentCursorSeed() : 0
+                lastReassertAt = Date.now()
+            }
             return true
         },
         show: () => {
-            // arrowCursor 是自动释放对象，set 之后由 AppKit 按悬停控件再次调整形态
-            send0(send0(NSCursor, S.arrowCursor), S.set)
+            for (let i = 0; i < hideCount; i++) CGDisplayShowCursor(mainDisplay)
+            hideCount = 0
+            lastSeed = null
             return true
         },
+        // 分级重隐：热区每轮对抗（传 0），普通区 seed 变化立即重隐、否则低频兜底。
+        reassert: (minIntervalMs = REASSERT_IDLE_MS) => reassert(minIntervalMs),
+        cursorSeed: () => currentCursorSeed ? currentCursorSeed() : 0,
         idleMs: () => Math.max(0, CGEventSourceSecondsSinceLastEventType(
             kHIDSystemState, kAnyInputEventType
         ) * 1000),
+        inSystemHotZone: () => {
+            const e = CGEventCreate(null)
+            if (!e) return false
+            try {
+                const p = CGEventGetLocation(e)
+                return p.y >= screenBottom - HOT_BAND || p.y <= screenTop + HOT_BAND
+            } finally {
+                CFReleaseEvent(e)
+            }
+        },
         getError: () => null
     }
 }
@@ -310,11 +448,18 @@ function createLinuxBackend() {
     if (!display) throw new Error('无法打开 X11 显示（检查 DISPLAY 或 Wayland 会话）')
     const root = XDefaultRootWindow(display)
 
-    // 全 0 位图生成的 pixmap cursor 不绘制任何像素，得到真正不可见的透明光标
-    const blankPixels = new Uint8Array(1)
-    const bitmap = XCreateBitmapFromData(display, root, blankPixels, 1, 1)
-    const blankCursor = XCreatePixmapCursor(display, bitmap, bitmap, null, null, 0, 0)
-    if (!blankCursor) throw new Error('透明 Xcursor 创建失败')
+    // 全 0 位图生成的 pixmap cursor 不绘制任何像素，得到真正不可见的透明光标。
+    // XFixes 可用时走服务端隐藏，这个 cursor 根本用不到；延迟到 fallback 分支
+    // 再惰性创建，避免每次后端初始化都白白占用 X 资源。
+    let blankCursor = null
+    const ensureBlankCursor = () => {
+        if (blankCursor) return blankCursor
+        const blankPixels = new Uint8Array(1)
+        const bitmap = XCreateBitmapFromData(display, root, blankPixels, 1, 1)
+        blankCursor = XCreatePixmapCursor(display, bitmap, bitmap, null, null, 0, 0)
+        if (!blankCursor) throw new Error('透明 Xcursor 创建失败')
+        return blankCursor
+    }
 
     // 空闲时间：XScreenSaverQueryInfo().idle 是用户输入空闲毫秒，注入移动不更新
     let idleMs = () => 0
@@ -353,7 +498,7 @@ function createLinuxBackend() {
                     xfixesHidden = true
                 }
             } else {
-                XDefineCursor(display, root, blankCursor)
+                XDefineCursor(display, root, ensureBlankCursor())
             }
             XFlush(display)
             return true
@@ -370,6 +515,10 @@ function createLinuxBackend() {
             XFlush(display)
             return true
         },
+        // XFixes 在 X server 端隐藏光标，应用无法通过自绘夺回，无需 reassert 对抗；
+        // 提供空实现仅为三端 API 形态一致。
+        reassert: () => false,
+        inSystemHotZone: () => false,
         idleMs,
         getError: () => null
     }
@@ -380,15 +529,17 @@ function ensureBackend() {
     if (backend) return backend
     try {
         if (!koffi) koffi = require('koffi')
+        let backendName = ''
         switch (process.platform) {
-            case 'win32': backend = createWinBackend(); break
-            case 'darwin': backend = createMacBackend(); break
-            case 'linux': backend = createLinuxBackend(); break
+            case 'win32': backend = createWinBackend(); backendName = 'Windows SetSystemCursor + GetCursorInfo seed 探测'; break
+            case 'darwin': backend = createMacBackend(); backendName = 'macOS 三层隐藏 + seed 分级重隐'; break
+            case 'linux': backend = createLinuxBackend(); backendName = 'Linux XFixes 服务端隐藏'; break
             default: throw new Error('不支持的平台：' + process.platform)
         }
         // 初始化成功后清空 initError：getError() 据此返回当前状态，
         // 页面追踪面板读取它来显示后端是否可用。
         initError = null
+        logger.info('CURSOR', ` 光标后端就绪：${backendName}`)
     } catch (err) {
         initError = err.message
         backend = null
@@ -398,11 +549,11 @@ function ensureBackend() {
 }
 
 /**
- * 强制把系统光标设为透明图像，忽略 hidden 幂等标志。
+ * 强制隐藏系统光标，忽略 hidden 幂等标志。
  *
- * 透明 NSCursor 是赋值语义而非计数语义：重复 set 同一图像不会累加层数，
- * 本地接管后的恢复只需一次 arrowCursor set。应用切换可能改写当前光标图像，
- * 因此被控态轮询仍持续调用本函数，把图像重新覆盖回透明。
+ * 后端幂等：macOS 的 CGDisplayHideCursor 有引用计数、Windows/X11 按状态边沿切换，
+ * 重复调用不会累加隐藏层数。应用切换可能把光标"复活"，因此被控态每轮注入与轮询
+ * 仍调用本函数，确保隐藏态持续有效。
  * @returns {boolean} 后端设置是否成功
  */
 function forceHide() {
@@ -561,12 +712,17 @@ function startAutoHide() {
             // 不再无条件跳过抑制窗口：持续注入时该窗口每帧刷新，硬跳过会吞掉
             // 本地物理输入。来源判定统一交给 effectiveIdleMs 的时间戳比对。
             const ms = effectiveIdleMs(b)
-            if (ms < ACTIVE_MS) {
+            // macOS：Dock/菜单栏由 WindowServer 独占光标控制，会持续把光标"复活"。
+            // 分级对抗内聚在后端 reassert：热区每轮（40ms）重隐，普通区靠 seed 变化
+            // 立即重隐、否则低频兜底。本地物理活动仍由时间戳判定接管。
+            const hotZone = typeof b.inSystemHotZone === 'function' && b.inSystemHotZone()
+            if (ms < ACTIVE_MS && !hotZone) {
                 if (hidden) show()           // 明确的本地物理活动 → 恢复真实光标、随时接管
             } else {
-                // 静止态持续覆盖：应用切换可能改写当前光标图像，重新设为透明。
-                // 透明 NSCursor 是赋值语义，重复 set 不会累加隐藏计数。
-                forceHide()
+                forceHide()                  // 确保 hideCount 有效后再重隐
+                if (typeof b.reassert === 'function') {
+                    b.reassert(hotZone ? 0 : undefined)  // 热区每轮对抗，普通区交给后端限速
+                }
             }
         } catch (e) {
             /* 单次检测失败不能中断定时器，下一轮继续 */
@@ -615,17 +771,8 @@ function getError() {
     return initError || opError
 }
 
-/**
- * 兼容旧调用的归位回调注册入口。透明光标不依赖隐藏计数，光标停在 Dock/菜单栏
- * 不会让系统夺取控制权，因此不再执行物理归位；保留入口避免调用方改动。
- * @param {Function|null} fn 无参归位函数，本方案下忽略
- */
-function setParkHandler(fn) {
-    void fn
-}
-
 module.exports = {
     hide, forceHide, show, isHidden, getError,
     startAutoHide, stopAutoHide, isAutoHiding, resync,
-    noteInjectedInput, markInjectedAt, checkLocalTakeover, isLocalTakeover, setParkHandler
+    noteInjectedInput, markInjectedAt, checkLocalTakeover, isLocalTakeover
 }

@@ -10,7 +10,8 @@ const ipcHandlers = {
     rtcRecv: null,       // rtc-recv 通道的 RTC offer 接收回调
     rtcCallback: null,   // rtc-callback 通道的 RTC answer 接收回调
     rtcExit: null,       // rtc-exit 通道的 RTC 退出回调
-    disconnectControlled: null  // disconnect-controlled 通道的被控端主动断开回调
+    disconnectControlled: null,  // disconnect-controlled 通道的被控端主动断开回调
+    nativeFrame: null    // native-frame 通道的无光标采集帧回调
 }
 
 // ========== 全局 IPC 监听：preload 加载时一次性注册，收到推送后转发给缓存回调 ==========
@@ -33,6 +34,10 @@ ipcRenderer.on('rtc-exit', () => {
 
 ipcRenderer.on('disconnect-controlled', () => {
     if (ipcHandlers.disconnectControlled) ipcHandlers.disconnectControlled()
+})
+
+ipcRenderer.on('native-frame', (_, data) => {
+    if (ipcHandlers.nativeFrame) ipcHandlers.nativeFrame(data)
 })
 
 // ========== 通过 contextBridge 暴露到 window.ea 的 API ==========
@@ -85,6 +90,9 @@ contextBridge.exposeInMainWorld('ea', {
     selectSaveFolder: () => ipcRenderer.invoke('select-save-folder'),
     getMySecret: () => ipcRenderer.invoke('get-my-secret'),
     getPublicIPv6: () => ipcRenderer.invoke('get-public-ipv6'),
+    // macOS 原生无光标采集：返回是否启动成功，失败回退 getDisplayMedia
+    nativeCaptureStart: () => ipcRenderer.invoke('native-capture-start'),
+    nativeCaptureStop: () => ipcRenderer.invoke('native-capture-stop'),
 
     // ----- 主进程推送监听：注入回调到 ipcHandlers，由全局监听器调用 -----
 
@@ -109,6 +117,10 @@ contextBridge.exposeInMainWorld('ea', {
     onDisconnectControlled: (callback) => {
         ipcHandlers.disconnectControlled = callback
     },
+    /** 设置原生无光标采集帧回调，收到主进程推送的 JPEG Buffer 时调用 */
+    onNativeFrame: (callback) => {
+        ipcHandlers.nativeFrame = callback
+    },
 
     /** 清空全部 IPC 回调，页面卸载时调用，使全局监听器持有的引用全部置空 */
     clearAllIpcCallbacks: () => {
@@ -117,6 +129,7 @@ contextBridge.exposeInMainWorld('ea', {
         ipcHandlers.rtcCallback = null
         ipcHandlers.rtcExit = null
         ipcHandlers.disconnectControlled = null
+        ipcHandlers.nativeFrame = null
     },
 
     // ----- 拖拽上传：将拖入的文件路径通过 file-drop 自定义事件交给页面 -----

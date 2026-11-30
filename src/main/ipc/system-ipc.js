@@ -4,12 +4,32 @@
 
 const {ipcMain} = require('electron')
 
+const ctx = require('../../core/context')
 const logger = require('../../core/logger')
 const input = require('../../control/input')
 const cursor = require('../../control/cursor')
+const nativeCapture = require('../../control/native-capture')
 const windows = require('../window-manager')
 
 function register() {
+    // macOS 原生无光标采集：helper 的 JPEG 帧通过 IPC 推给渲染进程绘制。
+    // 帧 sink 只注册一次，渲染进程收到 native-frame 后画到 canvas 生成视频轨。
+    nativeCapture.setFrameSink((frame) => {
+        const win = ctx.win
+        if (win && !win.isDestroyed()) {
+            // Buffer 经 Electron structured clone 零拷贝传输，避免 base64 膨胀 33%
+            win.webContents.send('native-frame', frame)
+        }
+    })
+    ipcMain.handle('native-capture-start', async () => {
+        const ok = await nativeCapture.start()
+        return ok
+    })
+    ipcMain.handle('native-capture-stop', () => {
+        nativeCapture.stop()
+        return true
+    })
+
     ipcMain.on('maximize', () => windows.maximize())
     ipcMain.on('unmaximize', () => windows.unmaximize())
 
@@ -67,7 +87,7 @@ function register() {
         }
     })
 
-    // 远端输入播放后把光标图像重新覆盖为透明（目标应用可能改写当前光标形态），
+    // 远端输入播放后重新隐藏光标（目标应用可能把光标"复活"），
     // 并登记本次注入时刻供显隐逻辑区分"远端注入"与"本地物理接管"。
     ipcMain.on('monitorInput', (event, payload) => {
         try {

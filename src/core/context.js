@@ -11,7 +11,7 @@
  *   args     命令行参数对象
  *   ipv6     公网 IPv6 地址或 null
  *   quitting 是否处于退出流程，供窗口 close 事件判断
- *   cursor   透明光标模块，托盘与 Dock 点击后调用其 resync 重设透明
+ *   cursor   光标显隐模块，托盘与 Dock 点击后调用其 resync 重隐光标
  */
 
 module.exports = {

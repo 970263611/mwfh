@@ -1,3 +1,91 @@
+// 原生无光标帧的 blob URL：每帧解码后释放上一帧，断开时清掉最后一帧
+let nativeFrameUrl = null
+
+/** 关闭原生无光标采集：断帧回调并停掉 helper 子进程 */
+function stopNativeCapture() {
+    if (nativeFrameUrl) {
+        URL.revokeObjectURL(nativeFrameUrl)
+        nativeFrameUrl = null
+    }
+    if (window.ea && typeof window.ea.onNativeFrame === 'function') {
+        window.ea.onNativeFrame(null)   // 清空帧回调，helper 停止前不再绘制
+    }
+    if (window.ea && typeof window.ea.nativeCaptureStop === 'function') {
+        window.ea.nativeCaptureStop()
+    }
+}
+
+/**
+ * 采集屏幕视频轨。macOS 优先用原生 ScreenCaptureKit 的 showsCursor=false 帧，
+ * 从源头不合成光标；主进程逐帧推 Buffer JPEG，这里画到离屏 canvas 再
+ * captureStream() 生成视频轨交给 WebRTC。失败时回退 getDisplayMedia。
+ * @returns {Promise<MediaStream>} 含视频轨的流
+ */
+async function captureScreenStream() {
+    const ea = window.ea
+    if (ea && typeof ea.nativeCaptureStart === 'function' && typeof ea.onNativeFrame === 'function') {
+        let ok = false
+        try { ok = await ea.nativeCaptureStart() } catch (e) {
+            AppLog.error('RTC', '原生采集启动异常：' + e.message)
+            ok = false
+        }
+        if (!ok) AppLog.warn('RTC', '原生无光标采集未启用，画面走系统采集（Dock 区可能看到指针）')
+        if (ok) {
+            try {
+                // 用 Image 解码每帧 JPEG，画到离屏 canvas。首帧确定画布尺寸，
+                // 后续帧按同尺寸绘制；decode() 完成才 drawImage，避免半成品帧。
+                const canvas = document.createElement('canvas')
+                const ctx = canvas.getContext('2d')
+                let sized = false
+                ea.onNativeFrame(async (data) => {
+                    try {
+                        // 主进程直接传 Buffer，构造 Blob 给 Image 解码；
+                        // URL.revokeObjectURL 在下一帧替换前调用，避免内存堆积。
+                        if (nativeFrameUrl) URL.revokeObjectURL(nativeFrameUrl)
+                        nativeFrameUrl = URL.createObjectURL(new Blob([data], {type: 'image/jpeg'}))
+                        const img = new Image()
+                        img.src = nativeFrameUrl
+                        await img.decode()
+                        if (!sized) {
+                            canvas.width = img.naturalWidth
+                            canvas.height = img.naturalHeight
+                            sized = true
+                        }
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+                    } catch (e) { /* 单帧解码失败跳过，下一帧继续 */ }
+                })
+                // 等首帧到达并完成绘制，确保 captureStream 拿到有效画面
+                await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('原生采集首帧超时')), 8000)
+                    const check = () => {
+                        if (sized) { clearTimeout(timer); resolve() }
+                        else requestAnimationFrame(check)
+                    }
+                    check()
+                })
+                if (typeof canvas.captureStream !== 'function') {
+                    throw new Error('当前环境不支持 captureStream')
+                }
+                const stream = canvas.captureStream(30)
+                if (stream.getVideoTracks().length > 0) return stream
+                throw new Error('原生采集流没有视频轨')
+            } catch (err) {
+                AppLog.error('RTC', '原生无光标采集失败，回退系统采集：' + err.message)
+                stopNativeCapture()
+            }
+        }
+    }
+    // 回退：Chromium 屏幕采集（会把光标叠进画面）
+    return navigator.mediaDevices.getDisplayMedia({
+        video: {
+            frameRate: {ideal: 30, max: 30},
+            width: {ideal: 3840},
+            height: {ideal: 2160}
+        },
+        audio: false
+    })
+}
+
 // 发起方持有的 PeerConnection 以及控制、移动两条 DataChannel
 let pc, dc, dcMove
 // 应答方持有的 PeerConnection 以及控制、移动两条 DataChannel
@@ -623,17 +711,9 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     // 2. 采集屏幕流并把轨道加入连接
     let localStream
     try {
-        // 分辨率用 ideal 请求原生 4K，不设固定上限；
-        // 屏幕更小则浏览器按实际分辨率给，
-        // 对 4K/Retina 屏不做主动降采样，保住源画面细节。
-        localStream = await navigator.mediaDevices.getDisplayMedia({
-            video: {
-                frameRate: {ideal: 30, max: 30},
-                width: {ideal: 3840},
-                height: {ideal: 2160}
-            },
-            audio: false
-        })
+        // macOS 走原生无光标采集；其它平台回退 getDisplayMedia。
+        // 原生路径已经从源头关闭光标合成，分辨率由 helper 按主屏实际尺寸采集。
+        localStream = await captureScreenStream()
         for (const track of localStream.getTracks()) {
             const sender = pc_.addTrack(track, localStream)
             if (track.kind === 'video') {
@@ -700,6 +780,8 @@ async function peerClose(peer, side) {
     // 码率自适应只属于被控侧（发送屏幕的一方），
     // 关闭主控侧时保留被控会话的码率控制。
     if (!side || side === 'controlled') stopBitrateAdaptation()
+    // 被控侧停止原生无光标采集，回收隐藏 video 与 helper 子进程
+    if (!side || side === 'controlled') stopNativeCapture()
 
     try {
         // 关闭前解绑事件回调：peer.close() 触发的 closed 终态是异步投递的，
