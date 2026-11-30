@@ -25,6 +25,10 @@ const logger = require('../core/logger')
 
 const QMAX = 65535
 
+// 按键看门狗：up 丢包或通道重建都可能让被控端残留按下态，
+// 系统级左键一旦卡在按下，后续所有点击都失效。超过此毫秒数自动释放全部按键。
+const STUCK_KEY_MS = 8000
+
 // ========== 键盘物理键位映射：浏览器 e.code → {w: Win VK, m: Mac 虚拟键, x: X11 keysym} ==========
 
 const MAC_LETTER = {
@@ -351,12 +355,15 @@ class RemoteInputReplayer {
 
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
+        this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
-        // 显示器热插拔时单次刷新失败不能让主进程崩溃
+        // 显示器热插拔时单次刷新失败不能让主进程崩溃；
+        // 同时每秒巡检一次按键看门狗，释放长时间未抬起的残留按键。
         this.screenTimer = setInterval(() => {
             try { this.#refreshScreen() } catch (e) { /* 忽略单次刷新失败 */ }
+            try { this.#releaseStuck() } catch (e) { /* 忽略单次释放失败 */ }
         }, 1000)
     }
 
@@ -452,6 +459,7 @@ class RemoteInputReplayer {
                     const btn = Number(evt.b) || 0
                     this.backend.button(btn, true)
                     this.pressedButtons.add(btn)
+                    this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
@@ -459,17 +467,24 @@ class RemoteInputReplayer {
                     const btn = Number(evt.b) || 0
                     this.backend.button(btn, false)
                     this.pressedButtons.delete(btn)
+                    this.pressedAt.delete('b' + btn)
                     break
                 }
                 case 'wheel':
                     this.backend.wheel(Number(evt.dy) || 0)
                     break
                 case 'kd': {
-                    if (this.backend.key(evt.c, true)) this.pressedKeys.add(evt.c)
+                    if (this.backend.key(evt.c, true)) {
+                        this.pressedKeys.add(evt.c)
+                        this.pressedAt.set('k' + evt.c, Date.now())
+                    }
                     break
                 }
                 case 'ku': {
-                    if (this.backend.key(evt.c, false)) this.pressedKeys.delete(evt.c)
+                    if (this.backend.key(evt.c, false)) {
+                        this.pressedKeys.delete(evt.c)
+                        this.pressedAt.delete('k' + evt.c)
+                    }
                     break
                 }
                 default:
@@ -494,6 +509,19 @@ class RemoteInputReplayer {
         return true
     }
 
+    /**
+     * 释放长时间未抬起的按键。up 丢包或通道重建后，系统级按键状态会残留在按下态，
+     * Windows 上尤其表现为左键卡死、后续点击全部失效。看门狗按按下时刻兜底释放。
+     */
+    #releaseStuck() {
+        const now = Date.now()
+        let stuck = false
+        for (const at of this.pressedAt.values()) {
+            if (now - at > STUCK_KEY_MS) { stuck = true; break }
+        }
+        if (stuck) this.releaseAll()
+    }
+
     releaseAll(extraCodes = []) {
         for (const code of this.pressedKeys) {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
@@ -506,6 +534,7 @@ class RemoteInputReplayer {
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()
+        this.pressedAt.clear()
     }
 
     destroy() {

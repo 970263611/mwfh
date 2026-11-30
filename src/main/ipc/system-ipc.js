@@ -54,6 +54,8 @@ function register() {
 
     // 断开连接时销毁注入器并释放按键，防止按键处于按下状态
     ipcMain.on('stopInput', () => {
+        clearTimeout(clickReshowTimer)
+        clickReshowTimer = null
         try {
             input.destroy()
         } catch (err) {
@@ -67,6 +69,11 @@ function register() {
         }
     })
 
+    // 点击会让 macOS WindowServer 把光标交给被点窗口并在稍后自动显示；
+    // 同步重隐发生在点击处理之前，会被这次自动 Show 抵消。延迟再重隐一次覆盖它。
+    const CLICK_RESHOW_MS = 60
+    let clickReshowTimer = null
+
     ipcMain.on('monitorInput', (event, payload) => {
         try {
             const evt = JSON.parse(payload)
@@ -76,6 +83,19 @@ function register() {
             cursor.forceHide()
             // 记录本次注入时刻并开启 600ms 抑制窗口，使后续空闲时间能区分注入操作与本地物理操作。
             cursor.markInjectedAt()
+            // 按下/抬起之后系统才处理点击并显示光标；在主进程事件循环空档再重隐一次。
+            // 只在被控动态显隐期间重隐，本地接管时 autoTimer 的 show() 不会被覆盖。
+            if (process.platform === 'darwin' && (evt.t === 'down' || evt.t === 'up') &&
+                cursor.isAutoHiding()) {
+                clearTimeout(clickReshowTimer)
+                clickReshowTimer = setTimeout(() => {
+                    clickReshowTimer = null
+                    if (cursor.isAutoHiding()) {
+                        cursor.forceHide()
+                        cursor.markInjectedAt()
+                    }
+                }, CLICK_RESHOW_MS)
+            }
         } catch (err) {
             // 非法事件载荷直接跳过，不影响后续输入
         }

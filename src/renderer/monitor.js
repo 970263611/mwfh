@@ -175,8 +175,10 @@ class ScreenInputTracker {
 
         // mouseup 监听挂在 window：鼠标移出视频区域后释放仍能被捕获。
         // up 消息不带坐标，因此不会因坐标 clamp 到边缘导致被控端光标跳到屏幕角落。
+        // 不以前一次是否按下为门控：窗口失焦时 pressedButtons 已被清空，
+        // 若此时吞掉 mouseup，被控端会残留按下态导致后续点击全部失效；
+        // 对未按下的键多发一次 up 是幂等的，能顺带清掉残留状态。
         const onMouseUp = (e) => {
-            if (!this.pressedButtons.has(e.button)) return
             e.preventDefault()
             this.pressedButtons.delete(e.button)
             this.#sendImmediate({t: 'up', b: e.button, s: ++this.seq})

@@ -3563,6 +3563,71 @@ async function runSuite() {
             '拖拽高亮色跟随主题变量')
     }
 
+    // ========== V. 被控端点击持续可用（按键看门狗与点击后重隐） ==========
+    console.log('\n[V] 被控端点击持续可用')
+    {
+        const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
+        const monSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
+        const sysSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
+
+        // Windows：up 丢包后系统左键残留按下态，看门狗超时自动释放全部按键
+        ok(/const STUCK_KEY_MS = \d+/.test(inputSrc), '按键看门狗有明确超时阈值')
+        ok(/this\.pressedAt = new Map\(\)/.test(inputSrc) &&
+            /this\.pressedAt\.set\('b' \+ btn, Date\.now\(\)\)/.test(inputSrc) &&
+            /this\.pressedAt\.delete\('b' \+ btn\)/.test(inputSrc),
+            '鼠标按下记录时刻、抬起清除，供看门狗识别残留')
+        ok(/#releaseStuck\(\)/.test(inputSrc) &&
+            /this\.screenTimer = setInterval\([\s\S]{0,300}?#releaseStuck\(\)/.test(inputSrc),
+            '看门狗挂在显示器巡检定时器上每秒执行')
+        ok(/if \(stuck\) this\.releaseAll\(\)/.test(inputSrc),
+            '检测到残留按键时释放全部，恢复系统左键可点击')
+        ok(/this\.pressedAt\.clear\(\)/.test(inputSrc), 'releaseAll 清空时刻表，避免重复释放')
+
+        // 看门狗真实行为：按下后把时刻推到阈值之外，触发定时器应发出 up
+        {
+            const stuckEvents = []
+            const stuckBackend = {
+                move: () => {},
+                button: (b, down) => stuckEvents.push([down ? 'down' : 'up', b]),
+                wheel: () => {}, key: () => true
+            }
+            const p = new InputPlayer(stuckBackend)
+            p.play({t: 'down', b: 0, qx: 0, qy: 0, s: 1})
+            ok(stuckEvents.filter(e => e[0] === 'up').length === 0, '按下后尚未抬起')
+            // 把按下时刻推到 8 秒之前，模拟 up 丢包后的残留按下态
+            for (const k of p.pressedAt.keys()) p.pressedAt.set(k, Date.now() - 20000)
+            await new Promise(r => setTimeout(r, 1200))
+            ok(stuckEvents.some(e => e[0] === 'up' && e[1] === 0),
+                '超时后看门狗自动注入抬起，解除系统左键卡死')
+            ok(p.pressedButtons.size === 0 && p.pressedAt.size === 0,
+                '看门狗释放后按键集合清空')
+            p.destroy()
+        }
+
+        // 主控端：mouseup 不再以 pressedButtons 为门控，blur 清空集合后仍能发 up
+        ok(!/if \(!this\.pressedButtons\.has\(e\.button\)\) return/.test(monSrc),
+            '抬起事件不再按集合门控，避免残留按下态')
+        {
+            const capV = makeCapture()
+            capV.setRect(1280, 720)
+            // 未先按下，直接抬起：仍应发出 up
+            capV.fireWin('mouseup', {button: 0, clientX: 100, clientY: 100})
+            ok(capV.messages.length === 1 && capV.messages[0].t === 'up' && capV.messages[0].b === 0,
+                '未按下时收到抬起也发出 up，兜住失焦后的复位')
+            capV.destroy()
+        }
+
+        // macOS：点击后 WindowServer 异步显示光标，需延迟二次重隐覆盖
+        ok(/CLICK_RESHOW_MS = \d+/.test(sysSrc), '点击二次重隐有明确延迟')
+        ok(/evt\.t === 'down' \|\| evt\.t === 'up'/.test(sysSrc) &&
+            /cursor\.isAutoHiding\(\)/.test(sysSrc),
+            '仅点击事件且处于被控态时安排延迟重隐')
+        ok(/setTimeout\(\(\) => \{[\s\S]{0,300}cursor\.forceHide\(\)[\s\S]{0,100}cursor\.markInjectedAt\(\)/.test(sysSrc),
+            '延迟重隐后再登记注入基准，避免被判为本地活动')
+        ok(/stopInput'[\s\S]{0,200}?clearTimeout\(clickReshowTimer\)/.test(sysSrc),
+            '断开时清理延迟定时器，避免断开后误重隐')
+    }
+
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)
     process.exitCode = fail === 0 ? 0 : 1
 }
