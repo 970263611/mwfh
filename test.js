@@ -2619,46 +2619,52 @@ async function runSuite() {
     {
         const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
 
-        // --- Windows：光标由 MOVE 维护，按键纯 down/up，无 Sleep/锚点回拉 ---
-        ok(/SendInput\(/.test(inputSrc) && /MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
-            'Windows 用 SendInput + 绝对坐标做移动，定位一次完成')
-        ok(!/\bSetCursorPos\s*=|user32\.func\([^)]*SetCursorPos/.test(inputSrc),
-            '不再声明 SetCursorPos + 无坐标 mouse_event 的两次调用组合（消除 hit-test 竞态）')
+        // --- Windows：一次 SendInput 原子批量完成 hover + 定位 + 按键 ---
+        ok(/SendInput\(n, buf, INPUT_SIZE\)/.test(inputSrc) &&
+            /function sendBatch\(entries\)/.test(inputSrc),
+            'Windows 用一次 SendInput 批量注入多个 INPUT，内核按序原子处理')
+        ok(/function jitter\(\)/.test(inputSrc) &&
+            /nx \+ j/.test(inputSrc),
+            '按下前注入两个物理像素的抖动，强制产生 WM_MOUSEMOVE 刷新 Explorer hover')
+        ok(/resetInputState: \(\) =>/.test(inputSrc) &&
+            /player\.backend\.resetInputState\(\)/.test(inputSrc),
+            '启动注入器时释放全部按键，清除内核残留按下态使首次点击生效')
+        ok(/clickDown: \(btn, px, py\) =>/.test(inputSrc) &&
+            /clickUp: \(btn, ax, ay, ux, uy\) =>/.test(inputSrc),
+            '按下与抬起各有原子批量后端，hover/定位/按键在同一 SendInput 内')
         ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(|kernel32/.test(inputSrc),
             '位置缓存与同步 Sleep 已移除')
         ok(/buttonAnchor/.test(inputSrc) && /this\.buttonAnchor\.set\(btn/.test(inputSrc) &&
             /this\.buttonAnchor\.get\(btn\)/.test(inputSrc) && /this\.buttonAnchor\.clear\(\)/.test(inputSrc),
             'down/up 用同一按下锚点，抬起与看门狗兜底都回到落点释放捕获')
-        ok(/button: \(btn, down\) =>/.test(inputSrc) &&
-            /sendMouse\(flag, 0, 0, 0\)/.test(inputSrc),
-            '按键是纯 SendInput，不携带 MOVE/ABSOLUTE')
-        ok(/this\.buttonAnchor\.set\(btn[\s\S]{0,200}?this\.backend\.button\(btn, true\)/.test(inputSrc) &&
-            /this\.backend\.move\(anchor\.px, anchor\.py\)/.test(inputSrc) &&
-            /this\.backend\.button\(btn, false\)/.test(inputSrc),
-            'down 记锚点后纯按下；up 先回锚点释放，再定位到抬起点')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
             '主控端 up 携带最后有效画面坐标')
-        ok(/if \(evt\.qx !== undefined && evt\.qy !== undefined\) this\.#move\(evt\.qx, evt\.qy\)/.test(inputSrc),
+        ok(/this\.backend\.clickUp\(btn, anchor\.px, anchor\.py, ux, uy\)/.test(inputSrc),
             '带坐标抬起定位到主控端最后位置，两端指针不分离')
 
-        // 真实后端：down 先定位再纯按下；move 独立定位；up 定位到抬起点再纯抬起。
-        // 全程无 Sleep、无锚点回拉，按键事件不含 MOVE/ABSOLUTE。
+        // 真实后端：一次 SendInput 批量内完成 hover 抖动 + 精确定位 + 按键。
+        // 启动先释放全部按键；down 三次 INPUT；up 先回锚点再同步抬起点。
         {
             const savedPlatform = process.platform
             const savedArch = process.arch
-            const sends = []
+            const calls = []
             const user32 = {
                 func: (sig) => {
                     // x64 MOUSEINPUT 布局：dx@8, dy@12, mouseData@16, dwFlags@20
                     if (/SendInput/.test(sig)) return (n, buf, size) => {
-                        sends.push({
-                            flags: buf.readUInt32LE(20),
-                            dx: buf.readInt32LE(8),
-                            dy: buf.readInt32LE(12)
-                        })
-                        return 1
+                        const events = []
+                        for (let i = 0; i < n; i++) {
+                            const off = i * size
+                            events.push({
+                                flags: buf.readUInt32LE(off + 20),
+                                dx: buf.readInt32LE(off + 8),
+                                dy: buf.readInt32LE(off + 12)
+                            })
+                        }
+                        calls.push({n, events})
+                        return n
                     }
                     if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}
@@ -2677,30 +2683,40 @@ async function runSuite() {
                     const P = require('./src/control/input').InputPlayer
                     const p = new P()
                     const ABS = 0x8000, MOVE = 0x0001, DOWN = 0x0002, UP = 0x0004
-                    // 非对称坐标验证字段偏移：down(21845,43690) → move(0,0) → up(21845,43690)
-                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
-                    p.play({t: 'move', qx: 0, qy: 0, s: 2})
-                    p.play({t: 'up', b: 0, qx: 21845, qy: 43690, s: 3})
-                    const absMoves = sends.filter(s => (s.flags & ABS) !== 0 && (s.flags & MOVE) !== 0 &&
-                        (s.flags & DOWN) === 0 && (s.flags & UP) === 0)
-                    const downSend = sends.find(s => (s.flags & DOWN) !== 0)
-                    const upSend = sends.find(s => (s.flags & UP) !== 0)
-                    ok(downSend && upSend && absMoves.length === 4,
-                        'down 定位、move、up 回锚、up 同步共四次 MOVE，按键两次', `MOVE=${absMoves.length}`)
-                    ok((downSend.flags & ABS) === 0 && (upSend.flags & ABS) === 0 &&
-                        (downSend.flags & MOVE) === 0 && (upSend.flags & MOVE) === 0,
-                        '按键是纯 SendInput，不带 MOVE/ABSOLUTE')
+                    p.backend.resetInputState()
+                    const RESET_FLAGS = [0x0004, 0x0010, 0x0040]
+                    const reset = calls.find(c => c.n === 3 &&
+                        c.events.every((e, i) => e.flags === RESET_FLAGS[i]))
+                    ok(reset && reset.events.length === 3,
+                        '启动时一次批量释放左/右/中三键，清除内核残留态',
+                        `重置调用=${JSON.stringify(calls.map(c => c.events.map(e => e.flags.toString(16))))}`)
+
                     // qx=21845/qy=43690 经量化→像素→归一化往返后为 21856/43730（约 0.3px 舍入）
-                    ok(Math.abs(absMoves[0].dx - 21856) <= 2 && Math.abs(absMoves[0].dy - 43730) <= 2,
-                        '按下前定位到按下坐标', `down=${absMoves[0].dx},${absMoves[0].dy}`)
-                    ok(absMoves[1].dx === 0 && absMoves[1].dy === 0, '中间 move 独立定位到左上角')
-                    ok(Math.abs(absMoves[2].dx - absMoves[0].dx) <= 2 &&
-                        Math.abs(absMoves[2].dy - absMoves[0].dy) <= 2,
-                        '抬起前先回按下锚点，与按下同点释放捕获',
-                        `anchor=${absMoves[2].dx},${absMoves[2].dy}`)
-                    ok(Math.abs(absMoves[3].dx - 21856) <= 2 && Math.abs(absMoves[3].dy - 43730) <= 2,
-                        '释放后再定位到抬起坐标，两端指针同步', `up=${absMoves[3].dx},${absMoves[3].dy}`)
-                    ok(sends.length === 6, '一次 down+move+up 恰好六次 SendInput，无 Sleep', `实际 ${sends.length} 次`)
+                    calls.length = 0
+                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
+                    const downCall = calls[0]
+                    ok(downCall && downCall.n === 3, '按下在一次 SendInput 内注入三条 INPUT', `n=${downCall && downCall.n}`)
+                    const [jitterMove, exactMove, downBtn] = downCall.events
+                    ok((jitterMove.flags & ABS) !== 0 && (jitterMove.flags & MOVE) !== 0 &&
+                        Math.abs(jitterMove.dx - exactMove.dx) >= 2 && jitterMove.dx === exactMove.dx + 68,
+                        '第一条是两像素 hover 抖动，触发 Explorer 的 WM_MOUSEMOVE')
+                    ok((exactMove.flags & ABS) !== 0 && (exactMove.flags & MOVE) !== 0 &&
+                        Math.abs(exactMove.dx - 21856) <= 2 && Math.abs(exactMove.dy - 43730) <= 2,
+                        '第二条精确定位到按下坐标', `exact=${exactMove.dx},${exactMove.dy}`)
+                    ok((downBtn.flags & DOWN) !== 0 && (downBtn.flags & ABS) === 0 &&
+                        (downBtn.flags & MOVE) === 0, '第三条是纯 LEFTDOWN，与定位同批原子送达')
+
+                    calls.length = 0
+                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 2})
+                    const upCall = calls[0]
+                    ok(upCall && upCall.n === 3, '抬起在一次 SendInput 内注入三条 INPUT', `n=${upCall && upCall.n}`)
+                    const [anchorMove, upBtn, finalMove] = upCall.events
+                    ok(Math.abs(anchorMove.dx - exactMove.dx) <= 2 && Math.abs(anchorMove.dy - exactMove.dy) <= 2,
+                        '第一条回按下锚点释放捕获', `anchor=${anchorMove.dx},${anchorMove.dy}`)
+                    ok((upBtn.flags & UP) !== 0 && (upBtn.flags & ABS) === 0 && (upBtn.flags & MOVE) === 0,
+                        '第二条是纯 LEFTUP')
+                    ok(Math.abs(finalMove.dx - 65535) <= 2 && Math.abs(finalMove.dy - 65535) <= 2,
+                        '第三条同步到主控端抬起位置，两端指针不分离', `final=${finalMove.dx},${finalMove.dy}`)
                     p.destroy()
                 })
             } finally {
@@ -3066,8 +3082,11 @@ async function runSuite() {
             const user32 = {
                 func: (sig) => {
                     if (/SendInput/.test(sig)) return (n, buf, size) => {
-                        sends.push({flags: buf.readUInt32LE(20), dx: buf.readInt32LE(8), dy: buf.readInt32LE(12)})
-                        return 1
+                        for (let i = 0; i < n; i++) {
+                            const off = i * size
+                            sends.push({flags: buf.readUInt32LE(off + 20), dx: buf.readInt32LE(off + 8), dy: buf.readInt32LE(off + 12)})
+                        }
+                        return n
                     }
                     if (/GetSystemMetrics/.test(sig)) return (i) => i === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}

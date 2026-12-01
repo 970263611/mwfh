@@ -170,6 +170,23 @@ function createWinBackend(koffi) {
         return SendInput(1, writeInput(flags, dx, dy, data), INPUT_SIZE) === 1
     }
 
+    // 一次 SendInput 连续注入多个 INPUT，内核按序处理且不被物理事件插入。
+    function sendBatch(entries) {
+        const n = entries.length
+        if (!n) return true
+        const buf = Buffer.alloc(INPUT_SIZE * n)
+        for (let i = 0; i < n; i++) {
+            const e = entries[i]
+            const off = i * INPUT_SIZE
+            buf.writeUInt32LE(INPUT_MOUSE, off)
+            buf.writeInt32LE(e.dx | 0, off + UNION_OFF)
+            buf.writeInt32LE(e.dy | 0, off + UNION_OFF + 4)
+            buf.writeUInt32LE(e.data >>> 0, off + UNION_OFF + 8)
+            buf.writeUInt32LE(e.flags >>> 0, off + UNION_OFF + 12)
+        }
+        return SendInput(n, buf, INPUT_SIZE) === n
+    }
+
     // GetSystemMetrics 是同步 FFI 调用；屏幕尺寸在一次会话内基本固定，
     // 每次移动都查两次会让 83fps 的移动路径多出 166 次跨边界调用并拖慢注入。
     let cachedW = 0
@@ -193,6 +210,17 @@ function createWinBackend(koffi) {
         }
     }
 
+    // 约两个物理像素对应的量化偏移：不足一像素的瞬移不产生 WM_MOUSEMOVE，
+    // Explorer 的 hover 状态不会更新，任务栏与桌面点击会落空。
+    let jitterCache = 0
+    function jitter() {
+        if (!jitterCache) {
+            const {w} = metrics()
+            jitterCache = Math.max(1, Math.round(65535 / Math.max(1, w - 1)) * 2)
+        }
+        return jitterCache
+    }
+
     return {
         screenSize: () => {
             const {w, h} = metrics()
@@ -207,6 +235,39 @@ function createWinBackend(koffi) {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             const flag = down ? pair[0] : pair[1]
             return sendMouse(flag, 0, 0, 0)
+        },
+        // 按下：一次调用内完成 hover 抖动、精确定位与按键，内核按序处理。
+        clickDown: (btn, px, py) => {
+            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
+            const {nx, ny} = normalize(px, py)
+            const j = jitter()
+            return sendBatch([
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: Math.min(65535, nx + j), dy: ny, data: 0},
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: nx, dy: ny, data: 0},
+                {flags: pair[0], dx: 0, dy: 0, data: 0}
+            ])
+        },
+        // 抬起：先回按下锚点释放捕获，再定位到抬起点，保持两端指针一致。
+        clickUp: (btn, ax, ay, ux, uy) => {
+            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
+            const a = normalize(ax, ay)
+            const u = normalize(ux, uy)
+            const entries = [
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: a.nx, dy: a.ny, data: 0},
+                {flags: pair[1], dx: 0, dy: 0, data: 0}
+            ]
+            if (ux !== ax || uy !== ay) {
+                entries.push({flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: u.nx, dy: u.ny, data: 0})
+            }
+            return sendBatch(entries)
+        },
+        // 连接建立时释放所有按键，清除内核残留按下态，使首次点击生效。
+        resetInputState: () => {
+            sendBatch([
+                {flags: MOUSEEVENTF_LEFTUP, dx: 0, dy: 0, data: 0},
+                {flags: MOUSEEVENTF_RIGHTUP, dx: 0, dy: 0, data: 0},
+                {flags: MOUSEEVENTF_MIDDLEUP, dx: 0, dy: 0, data: 0}
+            ])
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -492,28 +553,40 @@ class RemoteInputReplayer {
                     this.#move(evt.qx, evt.qy)
                     break
                 case 'down': {
-                    // 先定位到按下点再发纯按键，并记下按下像素供抬起时同点释放。
-                    this.#move(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
-                    this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
-                    this.backend.button(btn, true)
+                    if (typeof this.backend.clickDown === 'function') {
+                        this.#toPixel(evt.qx, evt.qy)
+                        const px = this.pixel.px
+                        const py = this.pixel.py
+                        this.buttonAnchor.set(btn, {px, py})
+                        this.backend.clickDown(btn, px, py)
+                    } else {
+                        this.#move(evt.qx, evt.qy)
+                        this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
+                        this.backend.button(btn, true)
+                    }
                     this.pressedButtons.add(btn)
                     this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 单击时 down/up 必须落在同一坐标：Explorer 窗口在 down 拿到 SetCapture，
-                    // 若 up 落到别处，按下窗口收不到同点 WM_LBUTTONUP，捕获残留使后续点击全废。
-                    // 因此先回按下锚点释放，再定位到抬起坐标，使两端指针跟随主控端。
-                    const anchor = this.buttonAnchor.get(btn)
-                    if (anchor) {
+                    // 单击时 down/up 必须落在同一坐标释放 Explorer 的 SetCapture，
+                    // 释放后再定位到抬起点，使两端指针保持同步。
+                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
+                    if (typeof this.backend.clickUp === 'function') {
+                        let ux = anchor.px
+                        let uy = anchor.py
+                        if (evt.qx !== undefined && evt.qy !== undefined) {
+                            this.#toPixel(evt.qx, evt.qy)
+                            ux = this.pixel.px
+                            uy = this.pixel.py
+                        }
+                        this.backend.clickUp(btn, anchor.px, anchor.py, ux, uy)
+                    } else {
                         this.backend.move(anchor.px, anchor.py)
                         this.backend.button(btn, false)
                         if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
-                    } else {
-                        if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
-                        this.backend.button(btn, false)
                     }
                     this.buttonAnchor.delete(btn)
                     this.pressedButtons.delete(btn)
@@ -611,6 +684,10 @@ function start() {
     if (player) return
     try {
         player = new RemoteInputReplayer()
+        // Windows 启动时释放所有按键，清除内核残留按下态，使首次点击直接生效
+        if (typeof player.backend.resetInputState === 'function') {
+            try { player.backend.resetInputState() } catch (e) { /* 忽略重置异常 */ }
+        }
         logger.success('INPUT', '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
