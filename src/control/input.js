@@ -2,7 +2,7 @@
 
 /**
  * 键鼠注入模块：把主控端的量化键鼠事件通过系统 API 注入到被控端本机。
- * Windows 用 SetCursorPos 同步定位 + SendInput 按键，macOS 用 CGWarp + CGEvent，
+ * Windows 用 SendInput 批量注入定位与按键，macOS 用 CGWarp + CGEvent，
  * Linux 用 XTestFake*。坐标从 0..65535 量化整数映射到本地物理像素。
  */
 
@@ -110,14 +110,12 @@ function wheelSteps(dy) {
 // ========== 三端 FFI 后端 ==========
 
 /**
- * Windows：SetCursorPos 同步定位 + SendInput 纯按键。
- * 定位不走输入队列，光标在按键注入前已经落到目标坐标；按键不带坐标，
- * 与 nut.js 的 setPosition + pressButton/releaseButton 行为一致。
- * INPUT 结构按偏移写入 Buffer，避免注册 koffi 结构体造成类型冲突。
+ * Windows：SendInput 批量注入。定位、hover 抖动与按键在同一批量内按序送到内核，
+ * 桌面/任务栏/托盘菜单的 hover 状态才会随 WM_MOUSEMOVE 更新；抬起回到按下锚点
+ * 释放 Explorer 的 SetCapture，再定位到抬起点。INPUT 按偏移写入 Buffer。
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
-    const SetCursorPos = user32.func('bool SetCursorPos(int x, int y)')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
@@ -126,6 +124,8 @@ function createWinBackend(koffi) {
     const scanCache = new Map()
 
     const INPUT_MOUSE = 0
+    const MOUSEEVENTF_MOVE = 0x0001
+    const MOUSEEVENTF_ABSOLUTE = 0x8000
     const MOUSEEVENTF_WHEEL = 0x0800
     const KEYEVENTF_KEYUP = 0x0002
     const KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -153,6 +153,22 @@ function createWinBackend(koffi) {
         return SendInput(1, inputBuf, INPUT_SIZE) === 1
     }
 
+    function sendBatch(entries) {
+        const n = entries.length
+        if (!n) return true
+        const buf = Buffer.alloc(INPUT_SIZE * n)
+        for (let i = 0; i < n; i++) {
+            const e = entries[i]
+            const off = i * INPUT_SIZE
+            buf.writeUInt32LE(INPUT_MOUSE, off)
+            buf.writeInt32LE(e.dx | 0, off + UNION_OFF)
+            buf.writeInt32LE(e.dy | 0, off + UNION_OFF + 4)
+            buf.writeUInt32LE(e.data >>> 0, off + UNION_OFF + 8)
+            buf.writeUInt32LE(e.flags >>> 0, off + UNION_OFF + 12)
+        }
+        return SendInput(n, buf, INPUT_SIZE) === n
+    }
+
     let cachedW = 0
     let cachedH = 0
     function metrics() {
@@ -163,9 +179,26 @@ function createWinBackend(koffi) {
         return {w: cachedW, h: cachedH}
     }
 
-    function setCursor(px, py) {
-        if (!Number.isFinite(px) || !Number.isFinite(py)) return false
-        try { return SetCursorPos(px, py) !== false } catch (e) { return false }
+    /** 物理像素 → MOUSEEVENTF_ABSOLUTE 的 0..65535 归一化坐标 */
+    function normalize(px, py) {
+        const {w, h} = metrics()
+        const spanX = Math.max(1, w - 1)
+        const spanY = Math.max(1, h - 1)
+        return {
+            nx: Math.max(0, Math.min(65535, Math.round(px * 65535 / spanX))),
+            ny: Math.max(0, Math.min(65535, Math.round(py * 65535 / spanY)))
+        }
+    }
+
+    // 约两个物理像素的量化偏移：亚像素瞬移不产生 WM_MOUSEMOVE，Explorer 的
+    // 桌面/任务栏/托盘 hover 状态不更新，点击会落空。先偏后回强制刷新。
+    let jitterCache = 0
+    function jitter() {
+        if (!jitterCache) {
+            const {w} = metrics()
+            jitterCache = Math.max(1, Math.round(65535 / Math.max(1, w - 1)) * 2)
+        }
+        return jitterCache
     }
 
     return {
@@ -173,10 +206,46 @@ function createWinBackend(koffi) {
             const {w, h} = metrics()
             return {width: w, height: h}
         },
-        move: (x, y) => setCursor(x, y),
+        move: (x, y) => {
+            const {nx, ny} = normalize(x, y)
+            return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
+        },
         button: (btn, down) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
+        },
+        // 按下：抖动刷新 hover、精确定位、按键在同一批量内按序注入
+        clickDown: (btn, px, py) => {
+            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
+            const {nx, ny} = normalize(px, py)
+            const j = jitter()
+            return sendBatch([
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: Math.min(65535, nx + j), dy: ny, data: 0},
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: nx, dy: ny, data: 0},
+                {flags: pair[0], dx: 0, dy: 0, data: 0}
+            ])
+        },
+        // 抬起：回按下锚点释放 SetCapture，再定位到抬起点保持两端同步
+        clickUp: (btn, ax, ay, ux, uy) => {
+            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
+            const a = normalize(ax, ay)
+            const u = normalize(ux, uy)
+            const entries = [
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: a.nx, dy: a.ny, data: 0},
+                {flags: pair[1], dx: 0, dy: 0, data: 0}
+            ]
+            if (ux !== ax || uy !== ay) {
+                entries.push({flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: u.nx, dy: u.ny, data: 0})
+            }
+            return sendBatch(entries)
+        },
+        // 启动时释放残留按键，使首次点击直接生效
+        resetInputState: () => {
+            sendBatch([
+                {flags: 0x0004, dx: 0, dy: 0, data: 0},
+                {flags: 0x0010, dx: 0, dy: 0, data: 0},
+                {flags: 0x0040, dx: 0, dy: 0, data: 0}
+            ])
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -363,6 +432,7 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
+        this.buttonAnchor = new Map()        // 按钮 → 按下像素，抬起须回到此点释放 Explorer 捕获
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -461,18 +531,44 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    // 移动走不可靠通道会丢包，down 自带最后坐标；按键前补一次同步定位，
-                    // 保证按下落在主控端看到的位置。MOVE 在 DOWN 之前，不构成拖拽。
-                    this.#move(evt.qx, evt.qy)
-                    if (this.backend.button(btn, true) !== false) {
+                    if (typeof this.backend.clickDown === 'function') {
+                        this.#toPixel(evt.qx, evt.qy)
+                        const px = this.pixel.px
+                        const py = this.pixel.py
+                        this.buttonAnchor.set(btn, {px, py})
+                        this.backend.clickDown(btn, px, py)
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
+                    } else {
+                        this.#move(evt.qx, evt.qy)
+                        if (this.backend.button(btn, true) !== false) {
+                            this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
+                            this.pressedButtons.add(btn)
+                            this.pressedAt.set('b' + btn, Date.now())
+                        }
                     }
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    if (this.backend.button(btn, false) !== false) {
+                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
+                    let ux = anchor.px
+                    let uy = anchor.py
+                    if (evt.qx !== undefined && evt.qy !== undefined) {
+                        this.#toPixel(evt.qx, evt.qy)
+                        ux = this.pixel.px
+                        uy = this.pixel.py
+                    }
+                    let released = false
+                    if (typeof this.backend.clickUp === 'function') {
+                        released = this.backend.clickUp(btn, anchor.px, anchor.py, ux, uy) !== false
+                    } else {
+                        this.backend.move(anchor.px, anchor.py)
+                        released = this.backend.button(btn, false) !== false
+                        if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
+                    }
+                    if (released) {
+                        this.buttonAnchor.delete(btn)
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
                     }
@@ -540,8 +636,11 @@ class RemoteInputReplayer {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
+            const anchor = this.buttonAnchor.get(btn)
             try {
+                if (anchor) this.backend.move(anchor.px, anchor.py)
                 if (this.backend.button(btn, false) !== false) {
+                    this.buttonAnchor.delete(btn)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
                 }
@@ -560,6 +659,7 @@ class RemoteInputReplayer {
             this.pressedKeys.clear()
             this.pressedButtons.clear()
             this.pressedAt.clear()
+            this.buttonAnchor.clear()
             clearInterval(this.screenTimer)
         } catch (err) {
             // 释放阶段的异常不影响注入器销毁
@@ -576,6 +676,10 @@ function start() {
     if (player) return
     try {
         player = new RemoteInputReplayer()
+        // 启动时释放内核残留按下态，使首次点击直接生效
+        if (typeof player.backend.resetInputState === 'function') {
+            try { player.backend.resetInputState() } catch (e) { /* 忽略重置异常 */ }
+        }
         logger.success('INPUT', '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
