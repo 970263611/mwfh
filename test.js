@@ -200,9 +200,10 @@ async function runSuite() {
         player.play({t: 'move', qx: q(0.8), qy: q(0.8), s: 202})
         player.play({t: 'up', b: 0, qx: q(0.8), qy: q(0.8), s: 203})
         const added = positions.slice(posBefore)
-        ok(added.length === 1, '只有拖动定位一次，按下与抬起都不插 MOVE', `新增${added.length}次`)
-        ok(added[0].x === 1536 && added[0].y === 864,
-            '拖动定位直达终点，按下/抬起是纯事件', JSON.stringify(added))
+        ok(added.length === 2 && added[0].x === 192 && added[0].y === 108,
+            '按下补位一次定位到按下坐标，移动到达终点，抬起不插 MOVE', JSON.stringify(added))
+        ok(added[1].x === 1536 && added[1].y === 864,
+            '按下补位后拖动直达终点，抬起是纯事件', JSON.stringify(added))
         ok(last().x === 1536 && last().y === 864,
             '抬起后光标停在拖动终点，up 不触发第二次 hit-test', JSON.stringify(last()))
     }
@@ -565,9 +566,9 @@ async function runSuite() {
             r.sandbox.rtcDcSendMessage({t: 'kd', c: 'KeyA', s: 3})
             ok(routed.length === 3 && routed[2][0] === 'ctrl', '键盘事件走可靠控制通道')
             r.sandbox.rtcDcSendMessage({t: 'move', qx: 100, qy: 200, s: 4})
-            ok(routed.length === 4 && routed[3][0] === 'ctrl', '移动事件走可靠控制通道，保证落点')
+            ok(routed.length === 4 && routed[3][0] === 'move', '移动事件走不可靠通道，不挤压控制队列')
             r.sandbox.rtcDcSendMessage({t: 'wheel', dy: 120, s: 5})
-            ok(routed.length === 5 && routed[4][0] === 'ctrl', '滚轮事件走可靠控制通道')
+            ok(routed.length === 5 && routed[4][0] === 'move', '滚轮事件走不可靠通道')
             // 控制通道未 open 时一律丢弃，绝不把 down/up 退到无序不可靠通道
             ctrl.readyState = 'connecting'
             move.readyState = 'open'
@@ -2207,6 +2208,8 @@ async function runSuite() {
             'RTC 信令 error 回调防重复 writeHead，主进程不会因未捕获异常崩溃')
         ok(/if \(!side \|\| side === 'controlled'\) stopBitrateAdaptation\(\)/.test(webrtcSrc),
             '关闭主控侧不误停被控会话的码率自适应，画面不会失去自适应')
+        ok(/if \(!side \|\| side === 'controlled'\) \{[\s\S]{0,300}?window\.ea\.stopInput\(\)/.test(webrtcSrc),
+            '被控侧断连立即销毁注入器释放残留按键，鼠标不会卡住')
         ok(/side === 'watch' \? \[dc, dcMove\][\s\S]{0,200}?side === 'controlled' \? \[dc_, dcMove_\]/.test(webrtcSrc),
             'peerClose 按 side 只关闭本会话通道')
         ok(/capture\.videoEl !== videoDom\) monitorDestroy\(\)/.test(monitorSrc),
@@ -2360,10 +2363,11 @@ async function runSuite() {
         r.setDc(ctrl)
         r.setDcMove(move)
         r.sandbox.rtcDcSendMessage({t: 'move', qx: 1, qy: 2, s: 1})
-        ok(routed.length === 1 && routed[0][0] === 'ctrl' && typeof routed[0][1] === 'string',
-            '对象输入经可靠控制通道发送并只在写入时序列化')
-        ok(!/function rtcDcSendMessage\(data\)[\s\S]{0,260}?JSON\.parse/.test(rtcCode),
-            '发送路径不再解析事件，键鼠消息不做类型分流')
+        ok(routed.length === 1 && routed[0][0] === 'move' && typeof routed[0][1] === 'string',
+            '移动对象输入经不可靠通道发送并只在写入时序列化')
+        ok(/function rtcDcSendMessage\(data\)[\s\S]{0,260}?JSON\.parse/.test(rtcCode) &&
+            /LOSSY_TYPES\.has\(evt\.t\)/.test(rtcCode),
+            '发送路径按类型分流，移动/滚轮进不可靠通道')
 
         // 可靠通道堆积时不追加移动消息，控制消息保持送达
         const congested = {label: 'mwfh-move', readyState: 'open', bufferedAmount: 600 * 1024,
@@ -2635,10 +2639,10 @@ async function runSuite() {
             /move: \(x, y\) => setCursor\(x, y\)/.test(inputSrc) &&
             !/MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
             'Windows 定位改用 SetCursorPos，不再把 MOVE|ABSOLUTE 塞进输入队列')
-        ok(!/case 'down': \{[\s\S]{0,200}?this\.#move\(/.test(inputSrc) &&
+        ok(/case 'down': \{[\s\S]{0,200}?this\.#move\(/.test(inputSrc) &&
             /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false\) !== false\)/.test(inputSrc) &&
             !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
-            '按下与抬起都是纯事件；注入失败保留按下态供看门狗重试')
+            '按下补位定位、抬起是纯事件；注入失败保留按下态供看门狗重试')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -2702,7 +2706,8 @@ async function runSuite() {
                     ok((downBtn.flags & DOWN) !== 0 && (downBtn.flags & ABS) === 0 &&
                         (downBtn.flags & MOVE) === 0,
                         '按下是纯 LEFTDOWN，不携带 MOVE 或 ABSOLUTE')
-                    ok(cursors.length === 1, '按下不重复定位光标')
+                    ok(cursors.length === 2 && cursors[1].x === 640 && cursors[1].y === 720,
+                        '按下补位定位到自带坐标', JSON.stringify(cursors))
 
                     // 抬起：只有一条纯 LEFTUP，不插 MOVE
                     calls.length = 0
@@ -3100,7 +3105,7 @@ async function runSuite() {
     {
         const fsAA = require('node:fs')
         const pathAA = require('node:path')
-        const LOSSY_AA = new Set()
+        const LOSSY_AA = new Set(['move', 'wheel'])
 
         // 用真实 monitor.js 采集一次"单击带微动"，按项目分流规则送入两条通道。
         function runClickReplay(upFirst) {
@@ -3192,13 +3197,14 @@ async function runSuite() {
         }
 
         const normal = runClickReplay(false)
-        ok(normal.ctrlCh.length === 4 && normal.moveCh.length === 0,
-            '真实采集把全部键鼠事件送入可靠通道，落点不丢',
+        ok(normal.ctrlCh.length === 2 && normal.moveCh.length === 2,
+            '真实采集把按键送可靠通道、移动送不可靠通道',
             `ctrl=${normal.ctrlCh.length} move=${normal.moveCh.length}`)
-        ok(normal.cursors.length === 2 &&
+        ok(normal.cursors.length === 3 &&
             normal.cursors[0].x === 480 && normal.cursors[0].y === 270 &&
-            normal.cursors[1].x === 510 && normal.cursors[1].y === 285,
-            '端到端定位：两次 move 各走一次 SetCursorPos，坐标直达画面落点',
+            normal.cursors[1].x === 480 && normal.cursors[1].y === 270 &&
+            normal.cursors[2].x === 510 && normal.cursors[2].y === 285,
+            '端到端定位：move + 按下补位 + 拖动 move 各走一次 SetCursorPos，落点直达',
             JSON.stringify(normal.cursors))
         ok(normal.sends.length === 2 &&
             (normal.sends[0].flags & 0x0002) !== 0 && (normal.sends[1].flags & 0x0004) !== 0 &&
@@ -3211,9 +3217,10 @@ async function runSuite() {
 
         const reorder = runClickReplay(true)
         ok(reorder.sends.length === normal.sends.length &&
-            reorder.cursors.length === normal.cursors.length,
-            '端到端乱序：控制事件先到仍只注入纯按键，move 后到仅更新位置',
-            `reorder=${reorder.sends.length} normal=${normal.sends.length}`)
+            reorder.cursors.length === 1 &&
+            reorder.cursors[0].x === 480 && reorder.cursors[0].y === 270,
+            '端到端乱序：控制事件先到时 down 补位保证落点，过期 move 被丢弃',
+            `reorder=${reorder.sends.length}/${JSON.stringify(reorder.cursors)} normal=${normal.sends.length}`)
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)

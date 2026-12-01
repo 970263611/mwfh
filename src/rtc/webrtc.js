@@ -95,10 +95,11 @@ let pc_, dc_, dcMove_
 // 因此不会作用于后来新建的会话。
 let sessionSeq = 0
 
-// 键鼠事件全部走可靠有序通道：down/up 一旦经无序不可靠通道丢失或乱序，
-// 就会出现首次点击无响应、up 丢失后左键卡死。移动通道只用于心跳与连接探测。
+// 控制消息走可靠有序通道，移动/滚轮走无序不可靠通道。
+// 高频坐标不进可靠队列，避免把 down/up 与心跳挤到队尾。
 const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
+const LOSSY_TYPES = new Set(['move', 'wheel'])
 
 /**
  * DataChannel 的 error 事件在 Chromium 中常为无 message 的 Event，
@@ -781,6 +782,13 @@ async function peerClose(peer, side) {
     if (!side || side === 'controlled') stopBitrateAdaptation()
     // 被控侧停止无光标采集并回收帧资源
     if (!side || side === 'controlled') stopNativeCapture()
+    // 被控侧断连立即释放所有按键：up 丢失时系统残留按下态，
+    // 不主动释放鼠标会一直卡住，直到用户手动动一次物理鼠标才恢复。
+    if (!side || side === 'controlled') {
+        if (typeof window !== 'undefined' && window.ea && typeof window.ea.stopInput === 'function') {
+            window.ea.stopInput()
+        }
+    }
 
     try {
         // 关闭前解绑事件回调：peer.close() 触发的 closed 终态是异步投递的，
@@ -850,22 +858,30 @@ async function peerClose(peer, side) {
 // 移动消息以约 83fps 的频率产生，发送路径上每一次 JSON.parse/stringify
 // 都落在该热路径上。对象输入直接读字段分流，字符串输入才解析，字符串本身
 // 原样透传由 sendMessage 发送，整条路径对对象输入只保留一次序列化。
-/** 发起方发送消息：所有键鼠事件只走可靠有序控制通道 */
+/** 发起方发送消息：移动/滚轮走不可靠通道，其余走可靠控制通道 */
 function rtcDcSendMessage(data) {
-    // 建连瞬间 dc 未 open 时直接丢弃，绝不回退到无序且不重传的 dcMove：
-    // down/up 一旦走那条通道就会丢失或乱序，表现为首次点击无效、up 丢失后左键卡死。
+    let evt = data
+    if (typeof data === 'string') {
+        try { evt = JSON.parse(data) } catch (e) { evt = null }
+    }
+    if (evt && LOSSY_TYPES.has(evt.t)) {
+        // 移动洪泛只进不可靠通道；通道未 open 直接丢弃，下一帧会补上。
+        // 绝不回退到控制通道：83fps 坐标会挤占 SCTP 队列，把按键与心跳排在队尾。
+        sendMessage(dcMove, data)
+        return
+    }
+    // down/up/键盘/releaseAll 只走可靠有序通道，未 open 时丢弃，不回退不可靠通道。
     sendMessage(dc, data)
 }
 
-// 可靠控制通道的待发字节超过阈值时，后续点击/按键会被排在队尾，
-// 鼠标跟手但点击慢半拍。键鼠消息拒绝入队的异常按 3 秒限流上报，
-// 避免高频发送失败时日志刷屏。
+// 移动通道积压超过阈值时丢弃随后到达的坐标，过期位置无需重传。
+// 发送失败按 3 秒限流上报，避免高频失败刷屏。
 const SEND_BACKPRESSURE_BYTES = 512 * 1024
 let lastSendErrorAt = 0
 
 /**
  * 通用数据通道发送：对象序列化为 JSON，仅在 open 状态写入通道。
- * 可靠通道积压超过阈值时丢弃随后到达的移动/滚轮，控制消息保持送达；
+ * 移动通道积压超过阈值时丢弃随后到达的坐标，控制消息保持送达；
  * 序列化与写入失败的日志按 3 秒限流。
  * @param {RTCDataChannel} channel
  * @param {string|object} data

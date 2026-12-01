@@ -461,8 +461,9 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    // 定位与按键分两步：move 事件已经把光标同步到目标坐标，
-                    // 这里不再插入移动，按键只落在当前光标位置。
+                    // 移动走不可靠通道会丢包，down 自带最后坐标；按键前补一次同步定位，
+                    // 保证按下落在主控端看到的位置。MOVE 在 DOWN 之前，不构成拖拽。
+                    this.#move(evt.qx, evt.qy)
                     if (this.backend.button(btn, true) !== false) {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
