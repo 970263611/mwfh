@@ -476,22 +476,22 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    // 移动走不可靠通道可能丢包或晚到，按下前用携带的坐标补一次定位，
-                    // 保证按键落在主控端看到的位置；随后发出纯按键事件。
-                    this.#move(evt.qx, evt.qy)
-                    this.backend.button(btn, true)
-                    this.pressedButtons.add(btn)
-                    this.pressedAt.set('b' + btn, Date.now())
+                    // 纯按键事件：位置由可靠的 move 事件维护，按键里不插 MOVE，
+                    // 否则 Windows 会把「MOVE+DOWN」当成拖拽起点，桌面/任务栏卡住。
+                    if (this.backend.button(btn, true) !== false) {
+                        this.pressedButtons.add(btn)
+                        this.pressedAt.set('b' + btn, Date.now())
+                    }
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 抬起同样补一次定位到主控端最后位置，两端指针不分离；
-                    // 视频外释放无坐标时保持原位，只发纯按键。
-                    this.#move(evt.qx, evt.qy)
-                    this.backend.button(btn, false)
-                    this.pressedButtons.delete(btn)
-                    this.pressedAt.delete('b' + btn)
+                    // 注入失败时保留按下态，让 8 秒看门狗重试释放；
+                    // 提前清除会让系统残留按下态永久卡住。
+                    if (this.backend.button(btn, false) !== false) {
+                        this.pressedButtons.delete(btn)
+                        this.pressedAt.delete('b' + btn)
+                    }
                     break
                 }
                 case 'wheel':
@@ -548,22 +548,34 @@ class RemoteInputReplayer {
 
     releaseAll(extraCodes = []) {
         for (const code of this.pressedKeys) {
-            try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
+            try {
+                if (this.backend.key(code, false) !== false) this.pressedKeys.delete(code)
+            } catch (e) { /* 释放失败保留状态，下一轮看门狗重试 */ }
         }
         for (const code of extraCodes) {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
-            try { this.backend.button(btn, false) } catch (e) { /* 忽略释放异常 */ }
+            try {
+                if (this.backend.button(btn, false) !== false) {
+                    this.pressedButtons.delete(btn)
+                    this.pressedAt.delete('b' + btn)
+                }
+            } catch (e) { /* 释放失败保留状态，下一轮看门狗重试 */ }
         }
-        this.pressedKeys.clear()
-        this.pressedButtons.clear()
-        this.pressedAt.clear()
+        for (const key of Array.from(this.pressedAt.keys())) {
+            if (!this.pressedKeys.has(key.slice(1)) && !this.pressedButtons.has(Number(key.slice(1)))) {
+                this.pressedAt.delete(key)
+            }
+        }
     }
 
     destroy() {
         try {
             this.releaseAll()
+            this.pressedKeys.clear()
+            this.pressedButtons.clear()
+            this.pressedAt.clear()
             clearInterval(this.screenTimer)
         } catch (err) {
             // 释放阶段的异常不影响注入器销毁

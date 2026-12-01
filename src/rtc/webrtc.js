@@ -95,11 +95,12 @@ let pc_, dc_, dcMove_
 // 因此不会作用于后来新建的会话。
 let sessionSeq = 0
 
-// 双通道按消息类型分流：控制消息（点击/键盘/心跳/释放）走可靠有序通道；
-// 高频移动/滚轮走无序不可靠通道，过期坐标不重传，不占用 SCTP 队列。
+// 键鼠事件全部走可靠有序通道：移动若走不可靠通道丢失，按键落点会停在旧位置，
+// 在按键里补 MOVE 又会让 Windows 当成拖拽，桌面/任务栏左键卡住。
+// 移动通道保留给心跳与连接探测，不再承载输入事件。
 const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
-const LOSSY_TYPES = new Set(['move', 'wheel'])
+const LOSSY_TYPES = new Set()
 
 /**
  * DataChannel 的 error 事件在 Chromium 中常为无 message 的 Event，
@@ -858,8 +859,9 @@ function rtcDcSendMessage(data) {
         try { evt = JSON.parse(data) } catch (e) { evt = null }
     }
     const ch = evt && LOSSY_TYPES.has(evt.t) ? dcMove : dc
-    // 不可靠通道未 open 时退回控制通道发送，建连瞬间的首个移动也能送达
-    sendMessage(ch && ch.readyState === 'open' ? ch : dc, data)
+    // 主通道未 open 时退回另一条通道，建连瞬间的首个输入事件也能送达。
+    const fallback = ch === dc ? dcMove : dc
+    sendMessage(ch && ch.readyState === 'open' ? ch : fallback, data)
 }
 
 // 可靠控制通道的待发字节超过阈值时，后续点击/按键会被排在队尾，
