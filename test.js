@@ -2639,10 +2639,12 @@ async function runSuite() {
             /move: \(x, y\) => setCursor\(x, y\)/.test(inputSrc) &&
             !/MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
             'Windows 定位改用 SetCursorPos，不再把 MOVE|ABSOLUTE 塞进输入队列')
-        ok(/case 'down': \{[\s\S]{0,200}?this\.#move\(/.test(inputSrc) &&
-            /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false\) !== false\)/.test(inputSrc) &&
+        ok(/case 'down': \{[\s\S]{0,1400}?this\.#move\(/.test(inputSrc) &&
+            /clickAnchor\.get\(btn\)/.test(inputSrc) &&
+            /this\.backend\.button\(btn, true, clicks\)/.test(inputSrc) &&
+            /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false, clicks\) !== false\)/.test(inputSrc) &&
             !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
-            '按下补位定位、抬起是纯事件；注入失败保留按下态供看门狗重试')
+            '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -2728,6 +2730,19 @@ async function runSuite() {
                     p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 5})
                     ok(calls.length === 1 && (calls[0].events[0].flags & 0x0010) !== 0,
                         '右键抬起是纯 RIGHTUP')
+                    // 双击：浏览器 detail=2 的第二下落回第一下锚点，位置差为 0
+                    cursors.length = 0
+                    const QMAX = 65535
+                    const qx = (px) => Math.round(px * QMAX / 1920)
+                    const qy = (py) => Math.round(py * QMAX / 1080)
+                    p.play({t: 'down', b: 0, qx: qx(500), qy: qy(400), d: 1, s: 6})
+                    p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 1, s: 7})
+                    p.play({t: 'move', qx: qx(504), qy: qy(400), s: 8})
+                    cursors.length = 0
+                    p.play({t: 'down', b: 0, qx: qx(504), qy: qy(400), d: 2, s: 9})
+                    ok(cursors.length === 1 && cursors[0].x === 500 && cursors[0].y === 400,
+                        '双击第二下落回第一下锚点 (500,400)，缩放手抖不改变命中位置',
+                        JSON.stringify(cursors))
                     p.destroy()
                 })
             } finally {
@@ -2797,20 +2812,22 @@ async function runSuite() {
         ok(/lastPos\.x = x[\s\S]{0,120}?lastPos\.y = y/.test(inputSrc) &&
             /warp\(lastPos\)/.test(inputSrc),
             '物理落点直接 warp 到真实目标（含 Dock），与事件坐标统一')
-        ok(/postEvent\(createMouse\(null, type, lastPos, button\)\)/.test(inputSrc),
-            '点击事件坐标取真实 lastPos，Dock 图标可正常命中')
+        ok(/setField\(ev, kCGMouseEventClickState, clicks\)/.test(inputSrc) &&
+            /postEvent\(ev\)/.test(inputSrc),
+            '点击事件坐标取真实 lastPos 并设置 clickState，Dock 图标可正常双击')
         // 真实 Mac 后端：目标落在 Dock 区域，warp 与事件坐标都保持真实目标，
         // 光标同步到 Dock 不影响注入与点击
         {
             const savedPlatform = process.platform
             const warps = []
             const mouseLocs = []
+            const clickStates = []
             const cg = {
                 func: (sig) => {
                     if (/CGWarpMouseCursorPosition/.test(sig)) return (p) => { warps.push({x: p.x, y: p.y}); return 0 }
                     if (/CGEventCreateMouseEvent/.test(sig)) return (src, type, loc) => { mouseLocs.push({x: loc.x, y: loc.y}); return {e: 1} }
                     if (/CGEventCreateKeyboardEvent/.test(sig)) return () => ({e: 1})
-                    if (/CGEventSetIntegerValueField/.test(sig)) return () => {}
+                    if (/CGEventSetIntegerValueField/.test(sig)) return (ev, field, val) => { clickStates.push({field, val}); return 0 }
                     if (/CGEventPost/.test(sig)) return () => {}
                     if (/CGGetOnlineDisplayList/.test(sig)) return (max, ids, cnt) => { ids[0] = 1; cnt[0] = 1; return 0 }
                     if (/CGMainDisplayID/.test(sig)) return () => 1
@@ -2843,6 +2860,18 @@ async function runSuite() {
                         '点击事件坐标与物理落点同为真实目标（Dock 图标可正常点击）', JSON.stringify(mouseLocs[0]))
                     ok(warps.length === 1,
                         '点击不再触发额外的物理归位 warp', JSON.stringify(warps))
+                    // 双击：浏览器 detail=1/2 透传为 clickState，系统据此判定双击
+                    const QMAX = 65535
+                    const qv = (px) => Math.round(px * QMAX / 1920)
+                    clickStates.length = 0
+                    p.play({t: 'down', b: 0, qx: qv(500), qy: 100, d: 1, s: 10})
+                    p.play({t: 'up', b: 0, d: 1, s: 11})
+                    p.play({t: 'down', b: 0, qx: qv(500), qy: 100, d: 2, s: 12})
+                    p.play({t: 'up', b: 0, d: 2, s: 13})
+                    ok(clickStates.length === 4 && clickStates.every(f => f.field === 1) &&
+                        clickStates.map(f => f.val).join(',') === '1,1,2,2',
+                        '双击透传 clickState=1,1,2,2，macOS 系统原生判双击',
+                        JSON.stringify(clickStates))
                     p.destroy()
                 })
             } finally {

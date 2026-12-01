@@ -174,7 +174,7 @@ function createWinBackend(koffi) {
             return {width: w, height: h}
         },
         move: (x, y) => setCursor(x, y),
-        button: (btn, down) => {
+        button: (btn, down, clicks = 1) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
         },
@@ -230,6 +230,9 @@ function createMacBackend(koffi) {
     const LEFT_DOWN = 1, LEFT_UP = 2, RIGHT_DOWN = 3, RIGHT_UP = 4
     const SCROLL_WHEEL = 22, OTHER_DOWN = 25, OTHER_UP = 26
     const kCGScrollWheelEventDeltaAxis1 = 9
+    // kCGMouseEventClickState 是系统判定双击/三击的直接字段：
+    // 1=单击，2=双击第二下。缺失时系统把每次按下都当第一次点击，双击不成立。
+    const kCGMouseEventClickState = 1
 
     // 最近一次 move 的落点，供按键/滚轮事件使用；复用同一对象避免高频分配
     const lastPos = {x: 0, y: 0}
@@ -266,12 +269,16 @@ function createMacBackend(koffi) {
             }
             return rc === 0
         },
-        button: (btn, down) => {
+        button: (btn, down, clicks = 1) => {
             let type, button
             if (btn === 2) { type = down ? RIGHT_DOWN : RIGHT_UP; button = 1 }
             else if (btn === 1) { type = down ? OTHER_DOWN : OTHER_UP; button = 2 }
             else { type = down ? LEFT_DOWN : LEFT_UP; button = 0 }
-            postEvent(createMouse(null, type, lastPos, button))
+            const ev = createMouse(null, type, lastPos, button)
+            if (!ev) return
+            // 按下与抬起都要带 clickState，系统据此维护连击计数窗口。
+            setField(ev, kCGMouseEventClickState, clicks)
+            postEvent(ev)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -363,6 +370,9 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
+        // 按钮 → 第一下按下的物理像素落点。浏览器 detail>=2 时吸附回该点，
+        // 让 Windows 的双击位置差为 0，免受主控端手抖经视频缩放放大的影响。
+        this.clickAnchor = new Map()
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -461,10 +471,27 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
+                    // 浏览器原生点击计数：单击 1、双击第二下 2。作为系统双击判定的直接信号，
+                    // 透传给后端设置 clickState（macOS）。
+                    const clicks = Number(evt.d) > 0 ? Math.min(3, Math.round(Number(evt.d))) : 1
                     // 移动走不可靠通道会丢包，down 自带最后坐标；按键前补一次同步定位，
                     // 保证按下落在主控端看到的位置。MOVE 在 DOWN 之前，不构成拖拽。
-                    this.#move(evt.qx, evt.qy)
-                    if (this.backend.button(btn, true) !== false) {
+                    const qx = evt.qx, qy = evt.qy
+                    let tx = qx, ty = qy
+                    if (qx !== undefined && qy !== undefined) {
+                        const anchor = this.clickAnchor.get(btn)
+                        if (clicks >= 2 && anchor) {
+                            // 双击第二下：浏览器已判定为连击，直接落回第一下位置，
+                            // Windows 按位置+时间判双击时位置差为 0，不受缩放手抖影响。
+                            tx = anchor.qx
+                            ty = anchor.qy
+                        } else if (clicks <= 1) {
+                            // 单击是第一下，记录原始画面量化坐标作为后续双击锚点。
+                            this.clickAnchor.set(btn, {qx, qy})
+                        }
+                    }
+                    this.#move(tx, ty)
+                    if (this.backend.button(btn, true, clicks) !== false) {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
                     }
@@ -472,7 +499,8 @@ class RemoteInputReplayer {
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    if (this.backend.button(btn, false) !== false) {
+                    const clicks = Number(evt.d) > 0 ? Math.min(3, Math.round(Number(evt.d))) : 1
+                    if (this.backend.button(btn, false, clicks) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
                     }
@@ -560,6 +588,7 @@ class RemoteInputReplayer {
             this.pressedKeys.clear()
             this.pressedButtons.clear()
             this.pressedAt.clear()
+            this.clickAnchor.clear()
             clearInterval(this.screenTimer)
         } catch (err) {
             // 释放阶段的异常不影响注入器销毁

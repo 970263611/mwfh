@@ -169,13 +169,15 @@ class ScreenInputTracker {
             const qy = quantize(y)
             // 按下前先补发所有未抬起的按钮的 up，使被控端按键状态与本地集合同步，
             // 再清空集合并记录本次按下的按钮。
+            // detail 是浏览器原生点击计数（单击 1、双击第二下 2），透传给被控端
+            // 作为系统双击判定的直接信号，避免靠网络到达时间或落点距离猜测。
             for (const btn of this.pressedButtons) {
-                this.#sendImmediate({t: 'up', b: btn, qx, qy, s: ++this.seq})
+                this.#sendImmediate({t: 'up', b: btn, qx, qy, d: e.detail, s: ++this.seq})
             }
             this.pressedButtons.clear()
             this.videoEl.focus()
             this.pressedButtons.add(e.button)
-            this.#sendImmediate({t: 'down', b: e.button, qx, qy, s: ++this.seq})
+            this.#sendImmediate({t: 'down', b: e.button, qx, qy, d: e.detail, s: ++this.seq})
         }
         this.videoEl.addEventListener('mousedown', onMouseDown)
         this.handlers.set('mousedown', onMouseDown)
@@ -191,7 +193,7 @@ class ScreenInputTracker {
             this.pressedButtons.delete(e.button)
             const qx = this.hasPointer ? quantize(this.cache.x) : undefined
             const qy = this.hasPointer ? quantize(this.cache.y) : undefined
-            this.#sendImmediate({t: 'up', b: e.button, qx, qy, s: ++this.seq})
+            this.#sendImmediate({t: 'up', b: e.button, qx, qy, d: e.detail, s: ++this.seq})
         }
         window.addEventListener('mouseup', onMouseUp)
         this.handlers.set('mouseup', onMouseUp)
