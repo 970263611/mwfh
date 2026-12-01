@@ -1,16 +1,8 @@
 'use strict'
 
-/**
- * macOS 原生无光标屏幕采集：启动 ScreenCaptureKit helper，把它的 JPEG 帧流
- * 逐帧推给渲染进程，渲染进程用 canvas 绘制 + captureStream() 生成视频轨给 WebRTC。
- *
- * getDisplayMedia 由 Chromium 合成光标且未实现 cursor:'never'（crbug 394133543），
- * 系统层隐藏（cursor.js 三层方案）只管真实屏幕、管不到视频帧里的合成指针。
- * ScreenCaptureKit 的 showsCursor=false 从采集源头不画光标，是画面层的真解。
- * 两层独立、互为保险：系统层保证被控端肉眼无箭头，采集层保证主控端画面无箭头。
- *
- * 仅 macOS 启用；其它平台返回不可用，调用方回退 getDisplayMedia。
- */
+// 三端无光标屏幕采集：抓取不含系统光标的屏幕帧，推给渲染进程编码为视频轨。
+// macOS 用 ScreenCaptureKit helper，Windows 用 GDI BitBlt，Linux 用 X11 XGetImage。
+// 三者都不绘制系统光标，因此被控端可见光标不会在画面里形成第二个指针。
 
 const path = require('node:path')
 const fs = require('node:fs')
@@ -23,23 +15,23 @@ const FRAME_END = Buffer.from('\r\n')
 
 let child = null
 let starting = null
+let timer = null
+let localCapture = null
 let lastError = null
-let frameSink = null        // 渲染进程帧消费者（由 IPC 注册时注入）
-let buf = Buffer.alloc(0)   // stdout 累积缓冲，跨 chunk 拼完整帧
+let frameSink = null
+let buf = Buffer.alloc(0)
 
-/** 解析 helper 路径：开发期在项目 native 目录，打包后由 extraResources 提供 */
 function helperPath() {
     const candidates = [
         path.join(__dirname, '../../native/macos/screen-capture'),
         path.join(process.resourcesPath || '', 'native/macos/screen-capture')
     ]
     for (const p of candidates) {
-        try { if (p && fs.existsSync(p)) return p } catch (e) { /* 路径不存在，继续下一个 */ }
+        try { if (p && fs.existsSync(p)) return p } catch (e) { /* 路径不存在 */ }
     }
     return null
 }
 
-/** 从累积缓冲里解析出所有完整 JPEG 帧，剩余不足部分留到下一 chunk */
 function extractFrames(chunk) {
     buf = buf.length ? Buffer.concat([buf, chunk]) : chunk
     const frames = []
@@ -48,31 +40,170 @@ function extractFrames(chunk) {
         if (sep < 0) { buf = Buffer.alloc(0); return frames }
         const headerStart = sep + FRAME_SEP.length
         const headerEnd = buf.indexOf(HEADER_END, headerStart)
-        if (headerEnd < 0) return frames   // 头未到齐，等待下一 chunk
+        if (headerEnd < 0) return frames
         const len = parseInt(buf.slice(headerStart, headerEnd).toString(), 10)
         if (!Number.isFinite(len) || len <= 0) { buf = buf.slice(headerEnd + 4); continue }
         const dataStart = headerEnd + 4
         const dataEnd = dataStart + len
-        if (buf.length < dataEnd + FRAME_END.length) return frames  // 帧体未到齐
+        if (buf.length < dataEnd + FRAME_END.length) return frames
         frames.push(buf.slice(dataStart, dataEnd))
         buf = buf.slice(dataEnd + FRAME_END.length)
     }
 }
 
-/** 注册帧消费者：收到完整 JPEG 帧时调用（参数为 Buffer） */
 function setFrameSink(fn) {
     frameSink = typeof fn === 'function' ? fn : null
 }
 
-/**
- * 启动采集：成功返回 true。并发调用共享同一次启动。
- * @param {number} fps 采集帧率
- * @returns {Promise<boolean>}
- */
-function start(fps = 30) {
-    if (child && !child.killed) return Promise.resolve(true)
-    if (starting) return starting
-    if (process.platform !== 'darwin') return Promise.resolve(false)
+function emitFrame(frame) {
+    if (!frameSink || !frame || !frame.length) return
+    try { frameSink(frame) } catch (e) { /* 单帧失败不影响后续帧 */ }
+}
+
+// 把 BGRA 像素编码为 JPEG，返回 Buffer
+function encodeJPEG(pixels, width, height) {
+    const {nativeImage} = require('electron')
+    return nativeImage.createFromBitmap(pixels, {width, height}).toJPEG(75)
+}
+
+// Windows：用 GDI 从屏幕 DC 抓像素。BitBlt 不含光标，光标是独立叠加层。
+function createWindowsCapture(koffi) {
+    const user32 = koffi.load('user32.dll')
+    const gdi32 = koffi.load('gdi32.dll')
+    const GetDC = user32.func('void* GetDC(void* hwnd)')
+    const ReleaseDC = user32.func('int ReleaseDC(void* hwnd, void* hdc)')
+    const GetSystemMetrics = user32.func('int GetSystemMetrics(int index)')
+    const CreateCompatibleDC = gdi32.func('void* CreateCompatibleDC(void* hdc)')
+    const CreateCompatibleBitmap = gdi32.func('void* CreateCompatibleBitmap(void* hdc, int w, int h)')
+    const SelectObject = gdi32.func('void* SelectObject(void* hdc, void* obj)')
+    const BitBlt = gdi32.func('bool BitBlt(void* dst, int x, int y, int w, int h, void* src, int sx, int sy, uint32 op)')
+    const GetDIBits = gdi32.func('int GetDIBits(void* hdc, void* bmp, uint start, uint lines, void* bits, void* info, uint usage)')
+    const DeleteObject = gdi32.func('bool DeleteObject(void* obj)')
+    const DeleteDC = gdi32.func('bool DeleteDC(void* hdc)')
+
+    const SRCCOPY = 0x00CC0020
+    const width = Math.max(1, GetSystemMetrics(0))
+    const height = Math.max(1, GetSystemMetrics(1))
+    const screenDC = GetDC(null)
+    const memDC = CreateCompatibleDC(screenDC)
+    const bitmap = CreateCompatibleBitmap(screenDC, width, height)
+    const oldBitmap = SelectObject(memDC, bitmap)
+    const pixels = Buffer.alloc(width * height * 4)
+
+    const bmi = Buffer.alloc(40)
+    bmi.writeUInt32LE(40, 0)
+    bmi.writeInt32LE(width, 4)
+    bmi.writeInt32LE(-height, 8)
+    bmi.writeUInt16LE(1, 12)
+    bmi.writeUInt16LE(32, 14)
+    bmi.writeUInt32LE(0, 16)
+    bmi.writeUInt32LE(width * height * 4, 20)
+
+    return {
+        width,
+        height,
+        grab() {
+            BitBlt(memDC, 0, 0, width, height, screenDC, 0, 0, SRCCOPY)
+            GetDIBits(memDC, bitmap, 0, height, pixels, bmi, 0)
+            return pixels
+        },
+        close() {
+            SelectObject(memDC, oldBitmap)
+            DeleteObject(bitmap)
+            DeleteDC(memDC)
+            ReleaseDC(null, screenDC)
+        }
+    }
+}
+
+// Linux：用 XGetImage 抓 root 窗口像素。光标是独立 sprite，不在像素里。
+function createLinuxCapture(koffi) {
+    const x11 = koffi.load('libX11.so.6')
+    const XOpenDisplay = x11.func('void* XOpenDisplay(char* name)')
+    const XCloseDisplay = x11.func('int XCloseDisplay(void* display)')
+    const XDefaultScreen = x11.func('int XDefaultScreen(void* display)')
+    const XDisplayWidth = x11.func('int XDisplayWidth(void* display, int screen)')
+    const XDisplayHeight = x11.func('int XDisplayHeight(void* display, int screen)')
+    const XDefaultRootWindow = x11.func('uintptr_t XDefaultRootWindow(void* display)')
+    const XGetImage = x11.func('void* XGetImage(void* display, uintptr_t drawable, int x, int y, uint w, uint h, uintptr_t mask, int format)')
+    const XDestroyImage = x11.func('int XDestroyImage(void* image)')
+
+    const display = XOpenDisplay(null)
+    if (!display) throw new Error('无法打开 X11 显示')
+    const screen = XDefaultScreen(display)
+    const width = Math.max(1, XDisplayWidth(display, screen))
+    const height = Math.max(1, XDisplayHeight(display, screen))
+    const root = XDefaultRootWindow(display)
+    const ZPixmap = 2
+    const AllPlanes = 0xffffffff
+
+    return {
+        width,
+        height,
+        grab() {
+            const image = XGetImage(display, root, 0, 0, width, height, AllPlanes, ZPixmap)
+            if (!image) return null
+            // XImage 布局（64 位）：data@16 bytesPerLine@44 depth@40
+            const dataPtr = koffi.decode(image, 16, 'void*')
+            const bytesPerLine = koffi.decode(image, 44, 'int32')
+            const depth = koffi.decode(image, 40, 'int32')
+            const src = Buffer.from(koffi.view(dataPtr, bytesPerLine * height))
+            const pixels = Buffer.alloc(width * height * 4)
+            const bpp = depth > 24 ? 4 : 3
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const si = y * bytesPerLine + x * bpp
+                    const di = (y * width + x) * 4
+                    pixels[di] = src[si + 2]
+                    pixels[di + 1] = src[si + 1]
+                    pixels[di + 2] = src[si]
+                    pixels[di + 3] = 255
+                }
+            }
+            XDestroyImage(image)
+            return pixels
+        },
+        close() {
+            XCloseDisplay(display)
+        }
+    }
+}
+
+// 创建当前平台的本地抓屏器
+function createLocalCapture() {
+    const koffi = require('koffi')
+    if (process.platform === 'win32') return createWindowsCapture(koffi)
+    if (process.platform === 'linux') return createLinuxCapture(koffi)
+    return null
+}
+
+// 启动本地抓屏定时器，按 fps 推帧
+function startLocal(fps) {
+    if (localCapture) return Promise.resolve(true)
+    try {
+        localCapture = createLocalCapture()
+    } catch (err) {
+        lastError = err.message
+        logger.error('SCREEN', '本地无光标采集初始化失败：' + err.message)
+        return Promise.resolve(false)
+    }
+    if (!localCapture) return Promise.resolve(false)
+    const interval = Math.max(1, Math.round(1000 / fps))
+    timer = setInterval(() => {
+        try {
+            const pixels = localCapture.grab()
+            if (!pixels) return
+            emitFrame(encodeJPEG(pixels, localCapture.width, localCapture.height))
+        } catch (err) {
+            lastError = err.message
+        }
+    }, interval)
+    logger.info('SCREEN', `本地无光标采集已启动（${process.platform}，${fps}fps）`)
+    return Promise.resolve(true)
+}
+
+// 启动 macOS ScreenCaptureKit helper
+function startHelper(fps) {
     const bin = helperPath()
     if (!bin) {
         lastError = '未找到原生采集 helper'
@@ -84,13 +215,11 @@ function start(fps = 30) {
             if (settled) return
             settled = true
             starting = null
-            if (!ok) logger.error('SCREEN', '原生无光标采集不可用：' + (lastError || '未知原因') +
-                '；画面将回退到带光标的系统采集')
+            if (!ok) logger.error('SCREEN', '原生无光标采集不可用：' + (lastError || '未知原因'))
             else logger.info('SCREEN', '原生无光标采集已启动（ScreenCaptureKit showsCursor=false）')
             resolve(ok)
         }
         try {
-            logger.info('SCREEN', '正在启动原生采集 helper：' + bin)
             child = spawn(bin, [String(fps)], {stdio: ['ignore', 'pipe', 'pipe']})
             child.on('error', (err) => {
                 lastError = err.message
@@ -98,12 +227,7 @@ function start(fps = 30) {
                 finish(false)
             })
             child.stdout.on('data', (chunk) => {
-                const frames = extractFrames(chunk)
-                for (const frame of frames) {
-                    if (frameSink) {
-                        try { frameSink(frame) } catch (e) { /* 单帧消费失败不影响后续 */ }
-                    }
-                }
+                for (const frame of extractFrames(chunk)) emitFrame(frame)
             })
             child.stderr.on('data', (data) => {
                 const text = data.toString().trim()
@@ -119,10 +243,9 @@ function start(fps = 30) {
             lastError = err.message
             finish(false)
         }
-        // 启动超时：8 秒内没有 READY 视为权限或系统不支持
         setTimeout(() => {
             if (!settled) {
-                lastError = '原生采集启动超时（检查屏幕录制权限）'
+                lastError = '原生采集启动超时'
                 logger.warn('SCREEN', lastError)
                 finish(false)
             }
@@ -131,18 +254,37 @@ function start(fps = 30) {
     return starting
 }
 
-/** 停止采集：终止 helper 并清空帧缓冲 */
+function start(fps = 30) {
+    if (running()) return Promise.resolve(true)
+    if (starting) return starting
+    lastError = null
+    if (process.platform === 'darwin') return startHelper(fps)
+    return startLocal(fps)
+}
+
 function stop() {
     if (child) {
         try { child.kill('SIGTERM') } catch (e) { /* 已退出 */ }
         child = null
     }
+    if (timer) {
+        clearInterval(timer)
+        timer = null
+    }
+    if (localCapture) {
+        try { localCapture.close() } catch (e) { /* 已关闭 */ }
+        localCapture = null
+    }
     buf = Buffer.alloc(0)
     lastError = null
 }
 
-function available() { return process.platform === 'darwin' && !!helperPath() }
+function available() {
+    if (process.platform === 'darwin') return !!helperPath()
+    return process.platform === 'win32' || process.platform === 'linux'
+}
+
 function getError() { return lastError }
-function running() { return !!(child && !child.killed) }
+function running() { return !!(child && !child.killed) || !!timer }
 
 module.exports = {start, stop, available, getError, running, setFrameSink}

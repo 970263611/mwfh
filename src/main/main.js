@@ -10,7 +10,6 @@
  *   window-manager.js  窗口 / 托盘 / 屏幕捕获
  *   message.js         IPC 注册中心
  *   http.js            HTTP 信令与文件传输
- *   cursor.js          跨平台光标显隐
  */
 
 // 关闭 Electron 内置弃用提示，保持主进程控制台输出整洁
@@ -32,11 +31,9 @@ const dbManager = require('../core/db')
 const windows = require('./window-manager')
 const message = require('./message')
 const http = require('./http')
-const cursor = require('../control/cursor')
 
 ctx.app = app
 ctx.args = parseAppArgs()
-ctx.cursor = cursor
 
 app.whenReady().then(async () => {
     try {
@@ -59,11 +56,9 @@ app.whenReady().then(async () => {
     }
 })
 
-// 退出流程：放行窗口关闭、停止光标自动隐藏并恢复光标可见性
+// 退出流程：放行窗口关闭
 app.on('before-quit', () => {
     ctx.quitting = true
-    cursor.stopAutoHide()
-    if (cursor.isHidden()) cursor.show()
     logger.unbindWindow()
 })
 

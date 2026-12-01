@@ -16,9 +16,8 @@ function stopNativeCapture() {
 }
 
 /**
- * 采集屏幕视频轨。macOS 优先用原生 ScreenCaptureKit 的 showsCursor=false 帧，
- * 从源头不合成光标；主进程逐帧推 Buffer JPEG，这里画到离屏 canvas 再
- * captureStream() 生成视频轨交给 WebRTC。失败时回退 getDisplayMedia。
+ * 采集屏幕视频轨：优先用主进程推送的无光标 JPEG 帧，画到离屏 canvas 后
+ * captureStream() 生成视频轨；失败时回退 getDisplayMedia。
  * @returns {Promise<MediaStream>} 含视频轨的流
  */
 async function captureScreenStream() {
@@ -29,7 +28,7 @@ async function captureScreenStream() {
             AppLog.error('RTC', '原生采集启动异常：' + e.message)
             ok = false
         }
-        if (!ok) AppLog.warn('RTC', '原生无光标采集未启用，画面走系统采集（Dock 区可能看到指针）')
+        if (!ok) AppLog.warn('RTC', '无光标采集未启用，画面走系统采集')
         if (ok) {
             try {
                 // 用 Image 解码每帧 JPEG，画到离屏 canvas。首帧确定画布尺寸，
@@ -711,8 +710,7 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     // 2. 采集屏幕流并把轨道加入连接
     let localStream
     try {
-        // macOS 走原生无光标采集；其它平台回退 getDisplayMedia。
-        // 原生路径已经从源头关闭光标合成，分辨率由 helper 按主屏实际尺寸采集。
+        // 三端统一走无光标采集，失败回退 getDisplayMedia
         localStream = await captureScreenStream()
         for (const track of localStream.getTracks()) {
             const sender = pc_.addTrack(track, localStream)
@@ -759,10 +757,7 @@ function rtcPcClose() {
 async function rtcPc_Close() {
     heartbeatNotifyPeer()
     const closingSession = sessionSeq
-    // 用 finally 保证无论关闭过程是否异常，窗口与光标都能回到正常态。
-    // peerClose 异步执行，期间可能已新建会话并预热注入器；
-    // 代次校验让迟到的 restore 只在仍属同一会话时调用，
-    // 不触碰新会话的 player。
+    // 代次校验让迟到的 restore 只在仍属同一会话时调用，不触碰新会话的 player
     peerClose(pc_, 'controlled').finally(() => {
         if (closingSession !== sessionSeq) return
         window.ea.restore()
@@ -780,7 +775,7 @@ async function peerClose(peer, side) {
     // 码率自适应只属于被控侧（发送屏幕的一方），
     // 关闭主控侧时保留被控会话的码率控制。
     if (!side || side === 'controlled') stopBitrateAdaptation()
-    // 被控侧停止原生无光标采集，回收隐藏 video 与 helper 子进程
+    // 被控侧停止无光标采集并回收帧资源
     if (!side || side === 'controlled') stopNativeCapture()
 
     try {

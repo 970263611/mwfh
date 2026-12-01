@@ -1,23 +1,9 @@
 'use strict'
 
 /**
- * 键鼠注入模块（koffi FFI，无 C++ 原生编译产物）
- *
- * 职责：把主控端发来的量化键鼠事件通过系统 API 同步注入到被控端本机。
- * 采用 koffi 直接调用系统 API，注入为同步 syscall，单次耗时 <0.1ms。
- *
- * 三端 FFI 后端，各自负责定位、按键与滚轮注入：
- *   Windows — user32.dll  SetCursorPos / mouse_event / keybd_event
- *   macOS   — CoreGraphics CGWarpMouseCursorPosition / CGEventPost
- *   Linux   — libXtst XTestFakeMotionEvent / XTestFakeButtonEvent / XTestFakeKeyEvent
- *
- * 坐标协议：主控端发送 0..65535 量化整数（qx/qy），被控端线性映射到本地物理像素。
- * 全链路只有一次浮点乘法，量化误差在 1920 宽下约 0.029px，远小于 1px。
- *
- * 坐标系：Electron 的 screen.size 是 DIP（逻辑像素），而 Windows 的 SetCursorPos
- * 在 DPI-aware 进程里用物理像素。缩放不为 100% 时直接使用 DIP 会让指针按比例偏移；
- * Windows 后端因此提供 screenSize()（GetSystemMetrics 取物理像素）供播放器优先采用；
- * macOS 的 CGWarpMouseCursorPosition 用逻辑点，保持不乘缩放系数。
+ * 键鼠注入模块：把主控端的量化键鼠事件通过系统 API 注入到被控端本机。
+ * 三端后端：Windows 用 SendInput，macOS 用 CGWarpMouseCursorPosition + CGEventPost，
+ * Linux 用 XTestFake*。坐标从 0..65535 量化整数映射到本地物理像素。
  */
 
 const {screen} = require('electron')
@@ -25,8 +11,7 @@ const logger = require('../core/logger')
 
 const QMAX = 65535
 
-// 按键看门狗：up 丢包或通道重建都可能让被控端残留按下态，
-// 系统级左键一旦卡在按下，后续所有点击都失效。超过此毫秒数自动释放全部按键。
+// 按键看门狗：超过此毫秒数未抬起就释放所有残留按键
 const STUCK_KEY_MS = 8000
 
 // ========== 键盘物理键位映射：浏览器 e.code → {w: Win VK, m: Mac 虚拟键, x: X11 keysym} ==========
@@ -125,18 +110,8 @@ function wheelSteps(dy) {
 // ========== 三端 FFI 后端 ==========
 
 /**
- * Windows：SendInput 原子注入。
- *
- * 用一次 SendInput 同时完成"定位 + 按键"，down 与 up 都锚定到按键发生时
- * 的同一绝对坐标。旧做法先 SetCursorPos 再 mouse_event（不带 ABSOLUTE），
- * 两次调用之间隔着系统输入队列：down 命中窗口 A 后该窗口 SetCapture，
- * 期间高频 move 把光标挪到任务栏，up 便落在 explorer 窗口，A 收不到
- * WM_LBUTTONUP、永不 ReleaseCapture。此后所有注入点击都被路由回 A，
- * 表现为"只能点前台程序，任务栏和桌面点不了"。物理动一下鼠标会释放
- * 捕获，于是又"恢复一会"，与该现象完全吻合。
- *
- * INPUT 结构含 union，x64 下 40 字节、x86 下 28 字节；这里直接按偏移写
- * Buffer，避免在进程内注册 koffi 结构体造成同名类型冲突。
+ * Windows：SendInput 注入。down/up 锚定到同一绝对坐标，保证按键命中同一窗口。
+ * INPUT 结构按偏移写入 Buffer，避免注册 koffi 结构体造成类型冲突。
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
@@ -176,7 +151,10 @@ function createWinBackend(koffi) {
     // 会持续产生短命对象；这里只写一次 type 与 dwExtraInfo，热路径只改四个字段。
     const inputBuf = Buffer.alloc(INPUT_SIZE)
     inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
-    if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 20)
+    // MOUSEINPUT 尾部为 time(4) + dwExtraInfo(指针宽)。
+    // x64: time@16、pad@20、dwExtraInfo@24（8 字节）；x86: time@16、dwExtraInfo@20（4 字节）。
+    // Buffer.alloc 已全零，这里显式写入使布局意图可读。
+    if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 24)
     else inputBuf.writeUInt32LE(0, UNION_OFF + 20)
 
     function writeInput(flags, dx, dy, data) {
@@ -223,11 +201,16 @@ function createWinBackend(koffi) {
             const {nx, ny} = normalize(x, y)
             return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
         },
-        // 按键只落在当前光标位置：定位已由 move 事件完成。down/up 再带 MOVE|ABSOLUTE
-        // 会让每次点击产生两次物理移动，且抬起时把光标甩回按下点，高频下表现为卡顿与跳动。
-        button: (btn, down) => {
+        // down/up 锚定同一坐标；无坐标时退化为相对按键
+        button: (btn, down, px, py) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
+            const flag = down ? pair[0] : pair[1]
+            if (Number.isFinite(px) && Number.isFinite(py)) {
+                const {nx, ny} = normalize(px, py)
+                sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, nx, ny, 0)
+            } else {
+                sendMouse(flag, 0, 0, 0)
+            }
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -283,15 +266,7 @@ function createMacBackend(koffi) {
     const SCROLL_WHEEL = 22, OTHER_DOWN = 25, OTHER_UP = 26
     const kCGScrollWheelEventDeltaAxis1 = 9
 
-    // CGEventCreateMouseEvent 的 loc 参数决定按钮/滚轮落在哪个坐标。
-    // 按键与滚轮事件使用 lastPos 作为该坐标：warp 定位时同步写入 lastPos，
-    // 因此点击/滚轮始终对应最近一次 move。
-    // 这里不读取 CGEventCreate(null) 的位置，它取的是"最近一次鼠标事件"坐标，
-    // 在没有新事件时会是过期值。
-    // 移动事件约 83fps，复用同一个坐标对象承载最近落点，
-    // 避免每个事件都产生一份短命对象进入垃圾回收。
-    // 物理落点与事件坐标统一：三层隐藏 + 原生无光标采集已能从源头去掉 Dock/菜单栏
-    // 的指针，无需再把物理落点钳回工作区（旧方案的 workaround 已移除）。
+    // 最近一次 move 的落点，供按键/滚轮事件使用；复用同一对象避免高频分配
     const lastPos = {x: 0, y: 0}
     let warpFailed = false    // 定位失败状态标志，用于抑制高频移动时的重复日志
 
@@ -423,11 +398,11 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
+        this.buttonAnchor = new Map()        // 按钮 → 按下时的物理像素，抬起必须在同一点释放捕获
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
-        // 显示器热插拔时单次刷新失败不能让主进程崩溃；
-        // 同时每秒巡检一次按键看门狗，释放长时间未抬起的残留按键。
+        // 每秒刷新显示器参数并巡检残留按键
         this.screenTimer = setInterval(() => {
             try { this.#refreshScreen() } catch (e) { /* 忽略单次刷新失败 */ }
             try { this.#releaseStuck() } catch (e) { /* 忽略单次释放失败 */ }
@@ -458,8 +433,7 @@ class RemoteInputReplayer {
         const next = screen.getPrimaryDisplay()
         if (!next) return
         const prev = this.display
-        // 显示参数未变化时跳过物理像素重算，避免每秒多次 FFI 查询；
-        // 热插拔、缩放比例或尺寸变化都会触发重新计算。
+        // 显示参数变化时重算物理像素
         if (prev && prev.id === next.id && prev.scaleFactor === next.scaleFactor &&
             prev.size.width === next.size.width && prev.size.height === next.size.height) return
         this.display = next
@@ -524,15 +498,20 @@ class RemoteInputReplayer {
                 case 'down': {
                     this.#move(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
-                    // 定位由紧跟的 move 完成；按键只落在当前光标位置，不再附带一次物理移动。
-                    this.backend.button(btn, true)
+                    // 记下按下落点：主控端 up 不带坐标，抬起必须回到同一点注入，
+                    // 否则按下窗口拿到 SetCapture 却收不到 WM_LBUTTONUP，捕获残留会把
+                    // 后续所有点击锁死在该窗口（Windows 上表现为"点击不生效"）。
+                    this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
+                    this.backend.button(btn, true, this.pixel.px, this.pixel.py)
                     this.pressedButtons.add(btn)
                     this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    this.backend.button(btn, false)
+                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
+                    this.backend.button(btn, false, anchor.px, anchor.py)
+                    this.buttonAnchor.delete(btn)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
                     break
@@ -597,11 +576,14 @@ class RemoteInputReplayer {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
-            try { this.backend.button(btn, false) } catch (e) { /* 忽略释放异常 */ }
+            // 看门狗兜底释放也用按下锚点，避免残留捕获（同 up 分支）。
+            const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
+            try { this.backend.button(btn, false, anchor.px, anchor.py) } catch (e) { /* 忽略释放异常 */ }
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()
         this.pressedAt.clear()
+        this.buttonAnchor.clear()
     }
 
     destroy() {

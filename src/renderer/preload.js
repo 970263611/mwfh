@@ -90,7 +90,7 @@ contextBridge.exposeInMainWorld('ea', {
     selectSaveFolder: () => ipcRenderer.invoke('select-save-folder'),
     getMySecret: () => ipcRenderer.invoke('get-my-secret'),
     getPublicIPv6: () => ipcRenderer.invoke('get-public-ipv6'),
-    // macOS 原生无光标采集：返回是否启动成功，失败回退 getDisplayMedia
+    // 无光标采集：返回是否启动成功，失败回退 getDisplayMedia
     nativeCaptureStart: () => ipcRenderer.invoke('native-capture-start'),
     nativeCaptureStop: () => ipcRenderer.invoke('native-capture-stop'),
 

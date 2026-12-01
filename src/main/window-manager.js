@@ -2,7 +2,7 @@
 
 /**
  * 窗口与托盘管理：负责窗口创建、托盘菜单、Dock 图标、屏幕共享处理器与激活逻辑。
- * 窗口引用写入 ctx.win 供各 IPC 模块与 logger 使用，光标同步交由 ctx.cursor.resync 处理。
+ * 窗口引用写入 ctx.win 供各 IPC 模块与 logger 使用。
  * 由 main.js 在启动与退出流程中调用。
  */
 
@@ -82,7 +82,7 @@ function createWindow() {
     return win
 }
 
-/** 创建系统托盘及显示窗口、退出程序菜单，点击托盘时切换窗口并同步光标显隐 */
+/** 创建系统托盘及显示窗口、退出程序菜单，点击托盘时切换窗口 */
 function createTray() {
     if (tray) return tray
 
@@ -102,11 +102,7 @@ function createTray() {
         }
     ])
 
-    tray.on('click', () => {
-        toggleWindow()
-        // 系统级点击会让目标应用把光标"复活"，切换窗口后调用 resync 重隐，保持被控态。
-        if (ctx.cursor && typeof ctx.cursor.resync === 'function') ctx.cursor.resync()
-    })
+    tray.on('click', () => toggleWindow())
     tray.on('right-click', () => tray.popUpContextMenu(menu))
     return tray
 }
@@ -161,7 +157,7 @@ function setupDisplayMediaHandler() {
     }, {useSystemPicker: false})
 }
 
-/** 处理 Electron activate 事件：无窗口时重建并绑定日志，有窗口时显示并同步光标 */
+/** 处理 Electron activate 事件：无窗口时重建并绑定日志，有窗口时显示 */
 function activate() {
     if (BrowserWindow.getAllWindows().length === 0) {
         ctx.win = createWindow()
@@ -169,8 +165,6 @@ function activate() {
     } else {
         showWindow()
     }
-    // Dock 激活会让目标应用把光标"复活"，重隐以保持被控状态
-    if (ctx.cursor && typeof ctx.cursor.resync === 'function') ctx.cursor.resync()
 }
 
 /** 窗口尺寸控制：macOS 走全屏接口，其他平台走最大化接口 */
