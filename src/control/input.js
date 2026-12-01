@@ -459,6 +459,11 @@ class RemoteInputReplayer {
                 this.lastSeq = evt.s
             }
         }
+        // 逐条记录按键/点击/释放，落库到 db.json 供卡死回溯；
+        // 高频 move/wheel 不记录，避免刷屏淹没关键事件。
+        if (evt.t === 'down' || evt.t === 'up' || evt.t === 'kd' || evt.t === 'ku' || evt.t === 'releaseAll') {
+            logger.info('INPUT', `注入 ${evt.t} b=${evt.b} d=${evt.d} s=${evt.s}`)
+        }
         try {
             switch (evt.t) {
                 case 'screen':
