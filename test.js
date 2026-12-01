@@ -2639,8 +2639,12 @@ async function runSuite() {
             /btn === 0 && typeof this\.backend\.activateAt === 'function'/.test(inputSrc) &&
             /this\.backend\.activateAt\(px, py\)/.test(inputSrc),
             '左键按下前激活目标窗口，绕开前台锁吞掉首次点击')
-        ok(/btn !== 2 && \(ux !== ax \|\| uy !== ay\)/.test(inputSrc),
-            '右键抬起不追加移动，避免弹菜单后光标移动误选项')
+        ok(/if \(ux !== ax \|\| uy !== ay\)/.test(inputSrc) &&
+            !/btn !== 2 && \(ux !== ax/.test(inputSrc),
+            '右键抬起也同步到抬起点，托盘菜单弹出后指针可移动到菜单项')
+        ok(/now - lastActivateAt < 600 && root === lastActivateRoot/.test(inputSrc) &&
+            /GetAncestor\(fg, 2\) === root/.test(inputSrc),
+            '同一窗口 600ms 内重复 down 不重复置前，双击不被 AttachThreadInput 打断')
         ok(/buttonAnchor/.test(inputSrc) && /this\.buttonAnchor\.set\(btn/.test(inputSrc) &&
             /this\.buttonAnchor\.get\(btn\)/.test(inputSrc) && /this\.buttonAnchor\.clear\(\)/.test(inputSrc),
             'down/up 用同一按下锚点，抬起与看门狗兜底都回到落点释放捕获')
@@ -2658,6 +2662,9 @@ async function runSuite() {
             const savedArch = process.arch
             const calls = []
             const activations = []
+            const focusCalls = []
+            const keyCalls = []
+            const showCalls = []
             const user32 = {
                 func: (sig) => {
                     // x64 MOUSEINPUT 布局：dx@8, dy@12, mouseData@16, dwFlags@20
@@ -2675,20 +2682,20 @@ async function runSuite() {
                         return n
                     }
                     if (/WindowFromPoint/.test(sig)) return (point) => {
-                        activations.push({
-                            x: Number(BigInt.asIntN(32, point & 0xffffffffn)),
-                            y: Number(BigInt.asIntN(32, point >> 32n))
-                        })
-                        return 1234
+                        const x = Number(BigInt.asIntN(32, point & 0xffffffffn))
+                        const y = Number(BigInt.asIntN(32, point >> 32n))
+                        activations.push({x, y})
+                        return x >= 900 ? 5678 : 1234
                     }
-                    if (/GetAncestor/.test(sig)) return () => 1234
+                    if (/GetAncestor/.test(sig)) return (hwnd) => hwnd === 9999 ? 9999 : hwnd
                     if (/GetForegroundWindow/.test(sig)) return () => 9999
-                    if (/SetForegroundWindow/.test(sig)) return () => true
+                    if (/ShowWindow/.test(sig)) return (hwnd, cmd) => { showCalls.push({hwnd, cmd}); return true }
+                    if (/SetForegroundWindow/.test(sig)) return () => { focusCalls.push('set'); return true }
                     if (/GetWindowThreadProcessId/.test(sig)) return () => 7
-                    if (/AttachThreadInput/.test(sig)) return () => true
+                    if (/AttachThreadInput/.test(sig)) return () => { focusCalls.push('attach'); return true }
                     if (/GetCurrentThreadId/.test(sig)) return () => 7
                     if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
-                    if (/keybd_event/.test(sig)) return () => {}
+                    if (/keybd_event/.test(sig)) return (vk, scan, flags) => { keyCalls.push({vk, flags}); return {} }
                     if (/MapVirtualKeyA/.test(sig)) return () => 0
                     return () => 0
                 }
@@ -2739,30 +2746,60 @@ async function runSuite() {
                     ok(Math.abs(finalMove.dx - 65535) <= 2 && Math.abs(finalMove.dy - 65535) <= 2,
                         '第三条同步到主控端抬起位置，两端指针不分离', `final=${finalMove.dx},${finalMove.dy}`)
 
-                    // 首次左键：按下前激活目标窗口；右键不抢焦点
+                    // 首次左键：按下前还原窗口 + 模拟 Alt + 置前，绕开前台锁
                     activations.length = 0
+                    focusCalls.length = 0
+                    keyCalls.length = 0
+                    showCalls.length = 0
                     calls.length = 0
-                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 10})
-                    ok(activations.length === 1 && activations[0].x === 640 && activations[0].y === 720,
-                        '左键按下前激活目标窗口，绕开前台锁吞掉首次点击', JSON.stringify(activations))
-                    activations.length = 0
-                    calls.length = 0
-                    p.play({t: 'down', b: 2, qx: 21845, qy: 43690, s: 11})
-                    ok(activations.length === 0, '右键按下不激活窗口，避免抢走当前焦点')
+                    p.play({t: 'down', b: 0, qx: 32768, qy: 21845, s: 10})
+                    ok(activations.length === 1 && activations[0].x === 960 && activations[0].y === 360 &&
+                        focusCalls.includes('set'),
+                        '左键按下前激活目标窗口，绕开前台锁吞掉首次点击',
+                        JSON.stringify({activations, focusCalls}))
+                    ok(showCalls.length === 1 && showCalls[0].hwnd === 5678 && showCalls[0].cmd === 9,
+                        '置前前先 ShowWindow(SW_RESTORE) 还原目标窗口', JSON.stringify(showCalls))
+                    ok(keyCalls.length === 2 && keyCalls[0].vk === 0x12 && keyCalls[0].flags === 0 &&
+                        keyCalls[1].vk === 0x12 && keyCalls[1].flags === 2,
+                        '置前前模拟一次 Alt 完整按下/抬起，触发前台锁放行', JSON.stringify(keyCalls))
 
-                    // 右键抬起：只回锚点+纯 RIGHTUP，不追加移动到抬起点
+                    // 左键双击：同一窗口第二次 down 在 600ms 内不重复激活，否则打断内核双击判定
+                    activations.length = 0
+                    focusCalls.length = 0
+                    keyCalls.length = 0
+                    showCalls.length = 0
                     calls.length = 0
-                    p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 12})
-                    ok(calls.length === 1 && calls[0].n === 2,
-                        '右键抬起只回锚点+释放两条 INPUT，菜单弹出后不移动光标',
+                    p.play({t: 'down', b: 0, qx: 32768, qy: 21845, s: 11})
+                    ok(focusCalls.length === 0 && keyCalls.length === 0 && showCalls.length === 0,
+                        '双击第二次 down 不还原不模拟 Alt 不置前，保留内核双击判定',
+                        JSON.stringify({focusCalls, keyCalls, showCalls}))
+                    p.play({t: 'up', b: 0, qx: 32768, qy: 21845, s: 12})
+
+                    activations.length = 0
+                    focusCalls.length = 0
+                    keyCalls.length = 0
+                    showCalls.length = 0
+                    calls.length = 0
+                    p.play({t: 'down', b: 2, qx: 21845, qy: 43690, s: 13})
+                    ok(focusCalls.length === 0 && keyCalls.length === 0 && showCalls.length === 0,
+                        '右键按下不激活窗口，避免抢走当前焦点')
+
+                    // 右键抬起：回锚点+纯 RIGHTUP+同步抬起点，指针能移动到托盘菜单
+                    calls.length = 0
+                    p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 14})
+                    ok(calls.length === 1 && calls[0].n === 3,
+                        '右键抬起三条 INPUT，抬起后同步光标到菜单位置',
                         `n=${calls[0] && calls[0].n}`)
                     {
-                        const [anchorMove, upBtn] = calls[0].events
+                        const [anchorMove, upBtn, finalMove] = calls[0].events
                         ok((anchorMove.flags & ABS) !== 0 &&
                             Math.abs(anchorMove.dx - 21856) <= 2 &&
                             (upBtn.flags & 0x0010) !== 0 && (upBtn.flags & ABS) === 0,
                             '右键抬起锚点为按下坐标，第二条为纯 RIGHTUP',
                             JSON.stringify(calls[0].events))
+                        ok(Math.abs(finalMove.dx - 65535) <= 2 && Math.abs(finalMove.dy - 65535) <= 2,
+                            '右键抬起后光标同步到主控端位置，可移动到托盘菜单项',
+                            `final=${finalMove.dx},${finalMove.dy}`)
                     }
                     p.destroy()
                 })

@@ -130,6 +130,7 @@ function createWinBackend(koffi) {
     const GetWindowThreadProcessId = user32.func('uint32 GetWindowThreadProcessId(uintptr hwnd, void* pid)')
     const AttachThreadInput = user32.func('bool AttachThreadInput(uint32 idAttach, uint32 idAttachTo, bool attach)')
     const GetCurrentThreadId = kernel32.func('uint32 GetCurrentThreadId()')
+    const ShowWindow = user32.func('bool ShowWindow(uintptr hwnd, int nCmdShow)')
 
     // 键码到扫描码的映射在同一会话内固定，缓存 MapVirtualKeyA 结果避免
     // 每次按键都跨 FFI 边界查询一次。
@@ -234,14 +235,34 @@ function createWinBackend(koffi) {
     // 按下前把点击位置的顶层窗口置前：Windows 前台锁会让非前台窗口的第一次左键
     // 只用于激活窗口，控件收不到 down/up，表现为首次点击无效、被控端物理点一次后才生效。
     // POINT 是 {int32 x; int32 y}，x64 按值走寄存器，用 uint64 按小端打包。
-    // 先直接 SetForegroundWindow；被前台锁拒绝时用 AttachThreadInput 共享输入队列后重试。
+    // 前台锁放行条件：本进程收到过真实键盘输入，或与目标窗口共享输入队列。
+    // 因此先 ShowWindow(SW_RESTORE) 还原最小化窗口，再用 keybd_event 模拟一次 Alt
+    // 按下/抬起让系统认为有用户输入，然后 SetForegroundWindow；仍被拒时
+    // AttachThreadInput 共享输入队列后重试。
+    // 双击两次 down 间隔默认 < 500ms：窗口已在前台时绝不重复置前，否则
+    // SetForegroundWindow/AttachThreadInput 会打断内核的双击判定，第二次 down 只算单击。
+    const SW_RESTORE = 9
+    const VK_MENU = 0x12
+    let lastActivateAt = 0
+    let lastActivateRoot = 0
     function activateAt(px, py) {
         try {
             const point = BigInt(px | 0) | (BigInt(py | 0) << 32n)
             const hwnd = WindowFromPoint(point)
             if (!hwnd) return false
             const root = GetAncestor(hwnd, 2) // GA_ROOT
-            if (!root || root === GetForegroundWindow()) return false
+            if (!root) return false
+            const fg = GetForegroundWindow()
+            if (fg && (root === fg || GetAncestor(fg, 2) === root)) return false
+            // 同一窗口 600ms 内的重复 down 属于双击，跳过激活。
+            const now = Date.now()
+            if (now - lastActivateAt < 600 && root === lastActivateRoot) return false
+            lastActivateAt = now
+            lastActivateRoot = root
+            ShowWindow(root, SW_RESTORE)
+            // 模拟一次 Alt 完整按下/抬起，触发前台锁的用户输入放行
+            keybdEvent(VK_MENU, 0, 0, 0)
+            keybdEvent(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
             if (SetForegroundWindow(root)) return true
             const targetTid = GetWindowThreadProcessId(root, null)
             const myTid = GetCurrentThreadId()
@@ -286,8 +307,8 @@ function createWinBackend(koffi) {
         },
         activateAt,
         // 抬起：先回按下锚点释放捕获，再定位到抬起点，保持两端指针一致。
-        // 右键例外：抬起会弹出上下文菜单，菜单捕获鼠标后再移动光标会改变高亮或误选项，
-        // 所以右键只回锚点并释放，把光标留在菜单弹出位置。
+        // 右键同样要同步抬起点：托盘/任务栏右键弹出菜单后，光标必须能跟随主控端
+        // 移动到菜单项；只回锚点不同步会让指针卡在按下位置，菜单项无法命中。
         clickUp: (btn, ax, ay, ux, uy) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             const a = normalize(ax, ay)
@@ -296,7 +317,7 @@ function createWinBackend(koffi) {
                 {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: a.nx, dy: a.ny, data: 0},
                 {flags: pair[1], dx: 0, dy: 0, data: 0}
             ]
-            if (btn !== 2 && (ux !== ax || uy !== ay)) {
+            if (ux !== ax || uy !== ay) {
                 entries.push({flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: u.nx, dy: u.ny, data: 0})
             }
             return sendBatch(entries)
