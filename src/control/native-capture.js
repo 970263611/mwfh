@@ -213,7 +213,8 @@ function startLocal(fps) {
             lastError = err.message
         }
     }, interval)
-    logger.info('SCREEN', `本地无光标采集已启动（${process.platform}，${fps}fps）`)
+    logger.info('SCREEN', `本地无光标采集已启动（${process.platform}，${fps}fps` +
+        (process.platform === 'win32' ? '，菜单 CAPTUREBLT v2' : '') + '）')
     return Promise.resolve(true)
 }
 

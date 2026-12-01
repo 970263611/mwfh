@@ -394,7 +394,7 @@ class RemoteInputReplayer {
         // 主控端 100ms 内的两次 down 经网络到达后可能相隔超过 500ms，时间条件被破坏。
         // detail 是浏览器在主控端本地判定的权威信号，d=1 先暂存，窗口内收到 d=2 就把
         // 两次 DOWN 压进同一批次（间隔 0ms）；窗口到期仍无 d=2 则按单击发出。
-        this.clickMergeMs = 120
+        this.clickMergeMs = 300
         this.pendingClick = null
         this.pendingUp = null
         this.clickMergeTimer = null
@@ -470,13 +470,14 @@ class RemoteInputReplayer {
      * 只在 Windows 且事件带 detail 时启用，其它平台/旧事件格式行为不变。
      * @returns {boolean} 事件是否已被合并逻辑接管
      */
-    #mergeWinClick(btn, clicks, tx, ty) {
+    #mergeWinClick(btn, clicks, tx, ty, seq) {
         if (process.platform !== 'win32' || typeof this.backend.doubleClick !== 'function') return false
         if (clicks === 1) {
             this.#flushWinClick()
             this.pendingClick = {btn, tx, ty}
             this.pendingUp = false
             this.clickMergeTimer = setTimeout(() => this.#flushWinClick(), this.clickMergeMs)
+            logger.info('INPUT', `Windows 单击暂存 b=${btn} s=${seq} 等待第二下`)
             return true
         }
         if (clicks >= 2 && this.pendingClick && this.pendingClick.btn === btn) {
@@ -488,10 +489,12 @@ class RemoteInputReplayer {
                 this.clickMergeTimer = null
             }
             this.#move(first.tx, first.ty)
-            if (this.backend.doubleClick(btn) !== false) {
+            const merged = this.backend.doubleClick(btn) !== false
+            if (merged) {
                 this.pressedButtons.add(btn)
                 this.pressedAt.set('b' + btn, Date.now())
             }
+            logger.info('INPUT', `Windows 双击合并 b=${btn} s=${seq} 批次=${merged ? '已投递' : '失败'}`)
             return true
         }
         return false
@@ -508,6 +511,7 @@ class RemoteInputReplayer {
         this.pendingClick = null
         const hasUp = this.pendingUp
         this.pendingUp = false
+        logger.info('INPUT', `Windows 单击补发 b=${p.btn}（未等到第二下）`)
         this.#move(p.tx, p.ty)
         if (this.backend.button(p.btn, true, 1) !== false) {
             this.pressedButtons.add(p.btn)
@@ -574,7 +578,7 @@ class RemoteInputReplayer {
                             this.clickAnchor.set(btn, {qx, qy})
                         }
                     }
-                    if (typeof evt.d === 'number' && this.#mergeWinClick(btn, clicks, tx, ty)) break
+                    if (typeof evt.d === 'number' && this.#mergeWinClick(btn, clicks, tx, ty, evt.s)) break
                     this.#move(tx, ty)
                     if (this.backend.button(btn, true, clicks) !== false) {
                         this.pressedButtons.add(btn)
@@ -706,7 +710,9 @@ function start() {
     if (player) return
     try {
         player = new RemoteInputReplayer()
-        logger.success('INPUT', '键鼠注入已就绪')
+        logger.success('INPUT', process.platform === 'win32'
+            ? '键鼠注入已就绪（Windows 双击合并 v2）'
+            : '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
     }
