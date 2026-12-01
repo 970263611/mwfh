@@ -14,10 +14,6 @@ const QMAX = 65535
 // 按键看门狗：超过此毫秒数未抬起就释放所有残留按键
 const STUCK_KEY_MS = 8000
 
-// 点击微动容差（物理像素）：在此范围内视为点击，抬键拉回按下锚点；
-// 超出则视为拖拽，抬键停在抬起点。Windows 双击判定默认容差为 4px。
-const CLICK_SLOP_PX = 6
-
 // ========== 键盘物理键位映射：浏览器 e.code → {w: Win VK, m: Mac 虚拟键, x: X11 keysym} ==========
 
 const MAC_LETTER = {
@@ -367,7 +363,6 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
-        this.buttonAnchor = new Map()        // 按钮 → 按下像素坐标，抬起前拉回以保证 down/up 命中同一窗口
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -466,12 +461,10 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    // 按下锚点取本事件的量化坐标快照：#move 内部会复用 this.pixel，
-                    // 必须先解构出数值，避免锚点被后续定位覆盖。
-                    const {px, py} = this.#toPixel(evt.qx, evt.qy)
+                    // 移动走不可靠通道会丢包，down 自带最后坐标；按键前补一次同步定位，
+                    // 保证按下落在主控端看到的位置。MOVE 在 DOWN 之前，不构成拖拽。
                     this.#move(evt.qx, evt.qy)
                     if (this.backend.button(btn, true) !== false) {
-                        this.buttonAnchor.set(btn, {px, py})
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
                     }
@@ -479,21 +472,7 @@ class RemoteInputReplayer {
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // Windows 的抬键事件不带坐标，系统按当时光标位置命中窗口。
-                    // 主控端 mouseup 会先 flush 节流窗口内的 move，把光标移开
-                    // 1-2px，导致抬键落到另一个窗口：双击失效、托盘/右键菜单的
-                    // SetCapture 不释放而卡死。微动范围内拉回按下锚点保证
-                    // DOWN/UP 命中同一窗口；超出容差说明是拖拽，停在抬起点。
-                    const anchor = this.buttonAnchor.get(btn)
-                    if (anchor && evt.qx !== undefined && evt.qy !== undefined) {
-                        const {px, py} = this.#toPixel(evt.qx, evt.qy)
-                        if (Math.abs(px - anchor.px) <= CLICK_SLOP_PX &&
-                            Math.abs(py - anchor.py) <= CLICK_SLOP_PX) {
-                            this.backend.move(anchor.px, anchor.py)
-                        }
-                    }
                     if (this.backend.button(btn, false) !== false) {
-                        this.buttonAnchor.delete(btn)
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
                     }
@@ -565,7 +544,6 @@ class RemoteInputReplayer {
                 if (this.backend.button(btn, false) !== false) {
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
-                    this.buttonAnchor.delete(btn)
                 }
             } catch (e) { /* 释放失败保留状态，下一轮看门狗重试 */ }
         }
