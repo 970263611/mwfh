@@ -164,12 +164,14 @@ const VIDEO_HIGH_LOSS = 0.05
 let bitrateTimer = null
 
 // ========== 心跳保活与掉线检测 ==========
-// 数据通道每 1 秒互发心跳，超过 HB_TIMEOUT 未收到即判定对方掉线，
-// 由应用层独立完成感知，与 ICE 状态变化互为补充。
+// 数据通道每 1 秒互发心跳，控制通道与移动通道同时发送；
+// 被控窗口最小化后 Chromium 仍可能出现秒级定时器抖动，
+// 10 秒未收到心跳才判定掉线，避免点击 Shell 或窗口隐藏时误断。
 const HB_INTERVAL = 1000
-const HB_TIMEOUT = 2000
-const HB_CHECK_INTERVAL = 200
-const HB_HANDSHAKE_TIMEOUT = 5000   // 建连初期预留 5 秒握手窗口，窗口内不做超时判定
+const HB_TIMEOUT = 10000
+const HB_CHECK_INTERVAL = 500
+const HB_HANDSHAKE_TIMEOUT = 15000  // 建连初期预留 15 秒握手窗口
+const ICE_DISCONNECT_GRACE_MS = 15000 // ICE 瞬时断开的复查宽限
 
 let hbSendTimer = null
 let hbCheckTimer = null
@@ -257,7 +259,10 @@ function heartbeatStart(role) {
             heartbeatTriggerDisconnect()
             return
         }
-        sendMessage(ch, {t: 'hb', ts: Date.now()})
+        const msg = {t: 'hb', ts: Date.now()}
+        const extra = role === 'watch' ? dcMove : dcMove_
+        sendMessage(ch, msg)
+        if (extra && extra.readyState === 'open') sendMessage(extra, msg)
     }, HB_INTERVAL)
     hbCheckTimer = setInterval(heartbeatCheck, HB_CHECK_INTERVAL)
 }
@@ -398,7 +403,7 @@ function watchPeerState(peer, onDisconnect) {
                 disconnectTimer = null
                 if (peer.iceConnectionState === 'disconnected' ||
                     peer.connectionState === 'disconnected') fire()
-            }, 5000)
+            }, ICE_DISCONNECT_GRACE_MS)
         } else if (state === 'connected' && disconnectTimer) {
             clearTimeout(disconnectTimer)
             disconnectTimer = null

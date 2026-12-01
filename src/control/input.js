@@ -110,12 +110,15 @@ function wheelSteps(dy) {
 // ========== 三端 FFI 后端 ==========
 
 /**
- * Windows：SendInput 注入。down/up 锚定到同一绝对坐标，保证按键命中同一窗口。
+ * Windows：SendInput 注入。按键先独立绝对定位到锚点，再发纯按键事件，
+ * 让桌面、任务栏等 Shell 窗口按正常鼠标序列处理点击。
  * INPUT 结构按偏移写入 Buffer，避免注册 koffi 结构体造成类型冲突。
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
+    const kernel32 = koffi.load('kernel32.dll')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
+    const Sleep = kernel32.func('void Sleep(uint32 ms)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
@@ -201,16 +204,16 @@ function createWinBackend(koffi) {
             const {nx, ny} = normalize(x, y)
             return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
         },
-        // down/up 锚定同一坐标；无坐标时退化为相对按键
+        // 先绝对定位到锚点，再发不带 MOVE 的纯按键，兼容桌面和任务栏点击
         button: (btn, down, px, py) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             const flag = down ? pair[0] : pair[1]
             if (Number.isFinite(px) && Number.isFinite(py)) {
                 const {nx, ny} = normalize(px, py)
-                sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, nx, ny, 0)
-            } else {
-                sendMouse(flag, 0, 0, 0)
+                sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
+                Sleep(5)
             }
+            return sendMouse(flag, 0, 0, 0)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -457,14 +460,19 @@ class RemoteInputReplayer {
         return this.pixel
     }
 
-    #move(qx, qy) {
-        if (qx === undefined || qy === undefined) return
+    #track(qx, qy) {
+        if (qx === undefined || qy === undefined) return false
         const {px, py} = this.#toPixel(qx, qy)
         this.pointer.px = px
         this.pointer.py = py
         this.hasPointer = true
+        return true
+    }
+
+    #move(qx, qy) {
+        if (!this.#track(qx, qy)) return
         try {
-            this.backend.move(px, py)
+            this.backend.move(this.pointer.px, this.pointer.py)
         } catch (err) {
             // 单次定位失败不影响后续事件，跳过即可
         }
@@ -501,7 +509,7 @@ class RemoteInputReplayer {
                     this.#move(evt.qx, evt.qy)
                     break
                 case 'down': {
-                    this.#move(evt.qx, evt.qy)
+                    this.#track(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
                     // 记下按下落点：主控端 up 不带坐标，抬起必须回到同一点注入，
                     // 否则按下窗口拿到 SetCapture 却收不到 WM_LBUTTONUP，捕获残留会把
