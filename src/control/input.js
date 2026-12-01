@@ -14,12 +14,6 @@ const QMAX = 65535
 // 按键看门狗：超过此毫秒数未抬起就释放所有残留按键
 const STUCK_KEY_MS = 8000
 
-// 双击判定：两次按下间隔与落点距离阈值。系统双击容差约 4px，但主控端视频
-// 缩放会把手抖放大数倍，第二次按下必须在这些范围内才吸附到第一次的落点，
-// 否则系统按两次单击处理，表现为双击失效。
-const DOUBLE_CLICK_MS = 500
-const DOUBLE_CLICK_SLOP_PX = 32
-
 // ========== 键盘物理键位映射：浏览器 e.code → {w: Win VK, m: Mac 虚拟键, x: X11 keysym} ==========
 
 const MAC_LETTER = {
@@ -369,7 +363,6 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
-        this.lastClick = new Map()           // 按钮 → {px,py,t}，双击第二下吸附到第一下落点
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -468,35 +461,12 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    const hasPos = evt.qx !== undefined && evt.qy !== undefined
-                    const now = Date.now()
-                    // 双击第二下：主控端微动经视频缩放放大后通常超过系统 4px 双击容差，
-                    // 直接按原始落点按下会被判成两次单击。短时间内同按钮、落点接近时
-                    // 吸附到第一次落点，让系统识别为双击。超出范围视为另一次独立点击。
-                    const prev = this.lastClick.get(btn)
-                    let tx = 0, ty = 0
-                    if (hasPos) {
-                        const {px, py} = this.#toPixel(evt.qx, evt.qy)
-                        tx = px
-                        ty = py
-                        if (prev && now - prev.t <= DOUBLE_CLICK_MS &&
-                            Math.abs(px - prev.px) <= DOUBLE_CLICK_SLOP_PX &&
-                            Math.abs(py - prev.py) <= DOUBLE_CLICK_SLOP_PX) {
-                            tx = prev.px
-                            ty = prev.py
-                        } else if (prev) {
-                            // 超时或落点差过大，旧锚点作废
-                            this.lastClick.delete(btn)
-                        }
-                        this.backend.move(tx, ty)
-                    } else if (prev) {
-                        // 无坐标的 down 沿用后端当前位置，旧锚点作废
-                        this.lastClick.delete(btn)
-                    }
+                    // 移动走不可靠通道会丢包，down 自带最后坐标；按键前补一次同步定位，
+                    // 保证按下落在主控端看到的位置。MOVE 在 DOWN 之前，不构成拖拽。
+                    this.#move(evt.qx, evt.qy)
                     if (this.backend.button(btn, true) !== false) {
-                        if (hasPos) this.lastClick.set(btn, {px: tx, py: ty, t: Date.now()})
                         this.pressedButtons.add(btn)
-                        this.pressedAt.set('b' + btn, now)
+                        this.pressedAt.set('b' + btn, Date.now())
                     }
                     break
                 }
@@ -574,7 +544,6 @@ class RemoteInputReplayer {
                 if (this.backend.button(btn, false) !== false) {
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
-                    this.lastClick.delete(btn)
                 }
             } catch (e) { /* 释放失败保留状态，下一轮看门狗重试 */ }
         }
@@ -591,7 +560,6 @@ class RemoteInputReplayer {
             this.pressedKeys.clear()
             this.pressedButtons.clear()
             this.pressedAt.clear()
-            this.lastClick.clear()
             clearInterval(this.screenTimer)
         } catch (err) {
             // 释放阶段的异常不影响注入器销毁
