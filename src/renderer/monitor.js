@@ -205,8 +205,11 @@ class ScreenInputTracker {
         this.videoEl.addEventListener('wheel', onWheel, {passive: false})
         this.handlers.set('wheel', onWheel)
 
+        // 右键菜单拦截挂到 window：视频黑边、工具栏等 video 之外的区域同样不能弹出
+        // 浏览器原生菜单。原生菜单会抢走窗口焦点，触发 handleBlur 向被控端发 releaseAll，
+        // 表现为右键之后所有输入卡死。
         const onContextMenu = (e) => e.preventDefault()
-        this.videoEl.addEventListener('contextmenu', onContextMenu)
+        window.addEventListener('contextmenu', onContextMenu)
         this.handlers.set('contextmenu', onContextMenu)
 
         const onKeyDown = (e) => {
@@ -232,7 +235,7 @@ class ScreenInputTracker {
         this.flushTimer = null
         this.pending = null
         for (const [eventName, handler] of this.handlers) {
-            const target = eventName === 'mouseup' ? window : this.videoEl
+            const target = (eventName === 'mouseup' || eventName === 'contextmenu') ? window : this.videoEl
             target.removeEventListener(eventName, handler)
         }
         this.handlers.clear()

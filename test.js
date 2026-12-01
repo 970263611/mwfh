@@ -2642,7 +2642,7 @@ async function runSuite() {
         ok(/case 'down': \{[\s\S]{0,1400}?this\.#move\(/.test(inputSrc) &&
             /clickAnchor\.get\(btn\)/.test(inputSrc) &&
             /this\.backend\.button\(btn, true, clicks\)/.test(inputSrc) &&
-            /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false, clicks\) !== false\)/.test(inputSrc) &&
+            /case 'up': \{[\s\S]{0,1200}?if \(this\.backend\.button\(btn, false, clicks\) !== false\)/.test(inputSrc) &&
             !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
             '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
@@ -2730,8 +2730,9 @@ async function runSuite() {
                     p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 5})
                     ok(calls.length === 1 && (calls[0].events[0].flags & 0x0010) !== 0,
                         '右键抬起是纯 RIGHTUP')
-                    // 双击：浏览器 detail=2 的第二下落回第一下锚点，位置差为 0
+                    // 双击：浏览器 detail=2 的第二下落回第一下锚点，两次 DOWN 压进同一批次
                     cursors.length = 0
+                    calls.length = 0
                     const QMAX = 65535
                     const qx = (px) => Math.round(px * QMAX / 1920)
                     const qy = (py) => Math.round(py * QMAX / 1080)
@@ -2743,6 +2744,12 @@ async function runSuite() {
                     ok(cursors.length === 1 && cursors[0].x === 500 && cursors[0].y === 400,
                         '双击第二下落回第一下锚点 (500,400)，缩放手抖不改变命中位置',
                         JSON.stringify(cursors))
+                    ok(calls.length === 1 && calls[0].n === 3 &&
+                        (calls[0].events[0].flags & DOWN) !== 0 &&
+                        (calls[0].events[1].flags & UP) !== 0 &&
+                        (calls[0].events[2].flags & DOWN) !== 0,
+                        '双击两次 DOWN 压进同一次 SendInput，间隔 0ms',
+                        JSON.stringify(calls))
                     p.destroy()
                 })
             } finally {

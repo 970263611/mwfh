@@ -178,6 +178,23 @@ function createWinBackend(koffi) {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
         },
+        // 双击：DOWN → UP → DOWN 三条 INPUT 一次投递，间隔 0ms。
+        // Windows 用「两次 DOWN 的时间差 < GetDoubleClickTime」判双击，
+        // 远程链路上两次真实 down 的到达间隔受网络影响可能超过该阈值，
+        // 合并后时间差为 0，系统必定生成 WM_*BUTTONDBLCLK。
+        doubleClick: (btn) => {
+            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
+            const flags = [pair[0], pair[1], pair[0]]
+            const buf = Buffer.alloc(INPUT_SIZE * flags.length)
+            for (let i = 0; i < flags.length; i++) {
+                const off = i * INPUT_SIZE
+                buf.writeUInt32LE(INPUT_MOUSE, off)
+                buf.writeUInt32LE(flags[i], off + UNION_OFF + 12)
+                if (x64) buf.writeBigUInt64LE(0n, off + UNION_OFF + 24)
+                else buf.writeUInt32LE(0, off + UNION_OFF + 20)
+            }
+            return SendInput(flags.length, buf, INPUT_SIZE) === flags.length
+        },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
             if (steps !== 0) sendMouse(MOUSEEVENTF_WHEEL, 0, 0, steps * 120 >>> 0)
@@ -373,6 +390,14 @@ class RemoteInputReplayer {
         // 按钮 → 第一下按下的物理像素落点。浏览器 detail>=2 时吸附回该点，
         // 让 Windows 的双击位置差为 0，免受主控端手抖经视频缩放放大的影响。
         this.clickAnchor = new Map()
+        // Windows 双击合并窗口：系统按「两次 DOWN 的时间差 < GetDoubleClickTime」判双击。
+        // 主控端 100ms 内的两次 down 经网络到达后可能相隔超过 500ms，时间条件被破坏。
+        // detail 是浏览器在主控端本地判定的权威信号，d=1 先暂存，窗口内收到 d=2 就把
+        // 两次 DOWN 压进同一批次（间隔 0ms）；窗口到期仍无 d=2 则按单击发出。
+        this.clickMergeMs = 120
+        this.pendingClick = null
+        this.pendingUp = null
+        this.clickMergeTimer = null
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -440,7 +465,61 @@ class RemoteInputReplayer {
     }
 
     /**
-     * 播放单个远端输入事件，按事件类型分派到后端或状态集合。
+     * Windows 单击延迟合并：先把 detail=1 的按下暂存，等待同一按钮 detail>=2 的第二下。
+     * 收到第二下就把两次 DOWN 用后端 doubleClick 压进 0ms 批次发出；超时未收到则按单击补发。
+     * 只在 Windows 且事件带 detail 时启用，其它平台/旧事件格式行为不变。
+     * @returns {boolean} 事件是否已被合并逻辑接管
+     */
+    #mergeWinClick(btn, clicks, tx, ty) {
+        if (process.platform !== 'win32' || typeof this.backend.doubleClick !== 'function') return false
+        if (clicks === 1) {
+            this.#flushWinClick()
+            this.pendingClick = {btn, tx, ty}
+            this.pendingUp = false
+            this.clickMergeTimer = setTimeout(() => this.#flushWinClick(), this.clickMergeMs)
+            return true
+        }
+        if (clicks >= 2 && this.pendingClick && this.pendingClick.btn === btn) {
+            const first = this.pendingClick
+            this.pendingClick = null
+            this.pendingUp = false
+            if (this.clickMergeTimer) {
+                clearTimeout(this.clickMergeTimer)
+                this.clickMergeTimer = null
+            }
+            this.#move(first.tx, first.ty)
+            if (this.backend.doubleClick(btn) !== false) {
+                this.pressedButtons.add(btn)
+                this.pressedAt.set('b' + btn, Date.now())
+            }
+            return true
+        }
+        return false
+    }
+
+    /** 把暂存的单击补发出去；up 已先到时紧接着发出，保持一次完整点击。 */
+    #flushWinClick() {
+        const p = this.pendingClick
+        if (!p) return
+        if (this.clickMergeTimer) {
+            clearTimeout(this.clickMergeTimer)
+            this.clickMergeTimer = null
+        }
+        this.pendingClick = null
+        const hasUp = this.pendingUp
+        this.pendingUp = false
+        this.#move(p.tx, p.ty)
+        if (this.backend.button(p.btn, true, 1) !== false) {
+            this.pressedButtons.add(p.btn)
+            this.pressedAt.set('b' + p.btn, Date.now())
+        }
+        if (hasUp && this.backend.button(p.btn, false, 1) !== false) {
+            this.pressedButtons.delete(p.btn)
+            this.pressedAt.delete('b' + p.btn)
+        }
+    }
+
+    /** 播放单个远端输入事件，按事件类型分派到后端或状态集合。
      * 仅移动通道事件做 seq 过滤，防止重复/乱序导致位置回退。
      * @param {object} evt 事件对象，t 为类型，s 为序号，其余字段按类型携带参数
      * @returns {boolean} 事件是否被接受
@@ -495,6 +574,7 @@ class RemoteInputReplayer {
                             this.clickAnchor.set(btn, {qx, qy})
                         }
                     }
+                    if (typeof evt.d === 'number' && this.#mergeWinClick(btn, clicks, tx, ty)) break
                     this.#move(tx, ty)
                     if (this.backend.button(btn, true, clicks) !== false) {
                         this.pressedButtons.add(btn)
@@ -505,6 +585,15 @@ class RemoteInputReplayer {
                 case 'up': {
                     const btn = Number(evt.b) || 0
                     const clicks = Number(evt.d) > 0 ? Math.min(3, Math.round(Number(evt.d))) : 1
+                    if (process.platform === 'win32' && this.pendingClick &&
+                        this.pendingClick.btn === btn && clicks <= 1) {
+                        // 第一下的 up 先到：暂存，等合并窗口内是否出现 detail>=2 的第二下，
+                        // 并重启窗口计时（人手双击的间隔从 up 之后算起）。
+                        this.pendingUp = true
+                        if (this.clickMergeTimer) clearTimeout(this.clickMergeTimer)
+                        this.clickMergeTimer = setTimeout(() => this.#flushWinClick(), this.clickMergeMs)
+                        break
+                    }
                     if (this.backend.button(btn, false, clicks) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
@@ -564,6 +653,13 @@ class RemoteInputReplayer {
     }
 
     releaseAll(extraCodes = []) {
+        // 断连/失焦时丢弃尚未发出的暂存点击，避免补发一条迟到的单击。
+        if (this.clickMergeTimer) {
+            clearTimeout(this.clickMergeTimer)
+            this.clickMergeTimer = null
+        }
+        this.pendingClick = null
+        this.pendingUp = false
         for (const code of this.pressedKeys) {
             try {
                 if (this.backend.key(code, false) !== false) this.pressedKeys.delete(code)
