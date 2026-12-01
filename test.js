@@ -2624,12 +2624,12 @@ async function runSuite() {
     {
         const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
 
-        // --- Windows：SetCursorPos 定位 + 微动回锚点，按键纯事件、无批量抖动 ---
+        // --- Windows：nut.js 模型，按键纯事件、无窗口激活、无批量抖动锚点 ---
         ok(/SendInput\(1, inputBuf, INPUT_SIZE\)/.test(inputSrc) &&
             !/function sendBatch\(/.test(inputSrc),
             'Windows 每条 SendInput 只注入一个 INPUT，无批量补偿')
-        ok(!/function jitter\(|activateAt|clickDown|clickUp|resetInputState|kernel32|SetForegroundWindow|AttachThreadInput|ShowWindow/.test(inputSrc),
-            '抖动、窗口激活、启动清键态全部移除')
+        ok(!/function jitter\(|activateAt|clickDown|clickUp|resetInputState|buttonAnchor|kernel32|SetForegroundWindow|AttachThreadInput|ShowWindow/.test(inputSrc),
+            '抖动、窗口激活、锚点回拉、启动清键态全部移除')
         ok(/button: \(btn, down\) =>/.test(inputSrc) &&
             /sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0\)/.test(inputSrc),
             '鼠标按键是纯 down/up 事件，不携带定位')
@@ -2639,11 +2639,10 @@ async function runSuite() {
             /move: \(x, y\) => setCursor\(x, y\)/.test(inputSrc) &&
             !/MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
             'Windows 定位改用 SetCursorPos，不再把 MOVE|ABSOLUTE 塞进输入队列')
-        ok(/case 'down': \{[\s\S]{0,400}?this\.#move\(/.test(inputSrc) &&
-            /buttonAnchor\.set\(btn, \{px, py\}\)/.test(inputSrc) &&
-            /case 'up': \{[\s\S]{0,900}?CLICK_SLOP_PX/.test(inputSrc) &&
-            /case 'up': \{[\s\S]{0,900}?this\.backend\.move\(anchor\.px, anchor\.py\)/.test(inputSrc),
-            '按下补位定位并记录锚点；微动抬起拉回锚点保证 DOWN/UP 同窗口，失败保留按下态供看门狗重试')
+        ok(/case 'down': \{[\s\S]{0,200}?this\.#move\(/.test(inputSrc) &&
+            /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false\) !== false\)/.test(inputSrc) &&
+            !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
+            '按下补位定位、抬起是纯事件；注入失败保留按下态供看门狗重试')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -2710,29 +2709,15 @@ async function runSuite() {
                     ok(cursors.length === 2 && cursors[1].x === 640 && cursors[1].y === 720,
                         '按下补位定位到自带坐标', JSON.stringify(cursors))
 
-                    // 抬起微动（≤6px）：先 SetCursorPos 回按下锚点，再一条纯 LEFTUP。
-                    // 这保证 DOWN/UP 命中同一窗口，是双击与菜单不卡死的关键。
+                    // 抬起：只有一条纯 LEFTUP，不插 MOVE
                     calls.length = 0
-                    cursors.length = 0
-                    p.play({t: 'up', b: 0, qx: 22016, qy: 43690, s: 3})
-                    ok(cursors.length === 1 && cursors[0].x === 640 && cursors[0].y === 720,
-                        '微动抬起拉回按下锚点，DOWN/UP 同窗口', JSON.stringify(cursors))
-                    ok(calls.length === 1 && calls[0].n === 1 &&
-                        (calls[0].events[0].flags & UP) !== 0 &&
-                        (calls[0].events[0].flags & ABS) === 0 &&
-                        (calls[0].events[0].flags & MOVE) === 0,
-                        '回锚点后只发一条纯 LEFTUP，不触发 Windows 重新 hit-test')
-
-                    // 大位移抬起（拖拽）：不回锚点，抬键停在抬起点
-                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 6})
-                    calls.length = 0
-                    cursors.length = 0
-                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 7})
-                    ok(cursors.length === 0,
-                        '大位移视为拖拽，抬键不回锚点', JSON.stringify(cursors))
-                    ok(calls.length === 1 && calls[0].n === 1 &&
-                        (calls[0].events[0].flags & UP) !== 0,
-                        '拖拽抬起仍是纯 LEFTUP')
+                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 3})
+                    ok(calls.length === 1 && calls[0].n === 1,
+                        '抬起只发一条纯 LEFTUP', JSON.stringify(calls.map(c => c.n)))
+                    const upBtn = calls[0].events[0]
+                    ok((upBtn.flags & UP) !== 0 && (upBtn.flags & ABS) === 0 &&
+                        (upBtn.flags & MOVE) === 0,
+                        '抬起是纯 LEFTUP，不触发 Windows 重新 hit-test')
 
                     // 右键：纯 RIGHTDOWN / RIGHTUP，两端都不插 MOVE
                     calls.length = 0
