@@ -95,12 +95,10 @@ let pc_, dc_, dcMove_
 // 因此不会作用于后来新建的会话。
 let sessionSeq = 0
 
-// 键鼠事件全部走可靠有序通道：移动若走不可靠通道丢失，按键落点会停在旧位置，
-// 在按键里补 MOVE 又会让 Windows 当成拖拽，桌面/任务栏左键卡住。
-// 移动通道保留给心跳与连接探测，不再承载输入事件。
+// 键鼠事件全部走可靠有序通道：down/up 一旦经无序不可靠通道丢失或乱序，
+// 就会出现首次点击无响应、up 丢失后左键卡死。移动通道只用于心跳与连接探测。
 const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
-const LOSSY_TYPES = new Set()
 
 /**
  * DataChannel 的 error 事件在 Chromium 中常为无 message 的 Event，
@@ -852,16 +850,11 @@ async function peerClose(peer, side) {
 // 移动消息以约 83fps 的频率产生，发送路径上每一次 JSON.parse/stringify
 // 都落在该热路径上。对象输入直接读字段分流，字符串输入才解析，字符串本身
 // 原样透传由 sendMessage 发送，整条路径对对象输入只保留一次序列化。
-/** 发起方发送消息：移动/滚轮选不可靠通道，其余选可靠控制通道 */
+/** 发起方发送消息：所有键鼠事件只走可靠有序控制通道 */
 function rtcDcSendMessage(data) {
-    let evt = data
-    if (typeof data === 'string') {
-        try { evt = JSON.parse(data) } catch (e) { evt = null }
-    }
-    const ch = evt && LOSSY_TYPES.has(evt.t) ? dcMove : dc
-    // 主通道未 open 时退回另一条通道，建连瞬间的首个输入事件也能送达。
-    const fallback = ch === dc ? dcMove : dc
-    sendMessage(ch && ch.readyState === 'open' ? ch : fallback, data)
+    // 建连瞬间 dc 未 open 时直接丢弃，绝不回退到无序且不重传的 dcMove：
+    // down/up 一旦走那条通道就会丢失或乱序，表现为首次点击无效、up 丢失后左键卡死。
+    sendMessage(dc, data)
 }
 
 // 可靠控制通道的待发字节超过阈值时，后续点击/按键会被排在队尾，

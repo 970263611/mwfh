@@ -487,9 +487,10 @@ class RemoteInputReplayer {
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 抬起补位到主控端最后位置，两端指针一致。
-                    // 注入失败时保留按下态，让 8 秒看门狗重试释放，避免系统永久卡住。
-                    this.#move(evt.qx, evt.qy)
+                    // 抬起是纯事件：up 之前插 MOVE 会让 Windows 对光标重新 hit-test，
+                    // LEFTUP 落到与 LEFTDOWN 不同的窗口，桌面/任务栏点击落空且
+                    // Explorer 的 SetCapture 不释放，左键卡死。与 nut.js 的 releaseButton 一致。
+                    // 注入失败时保留按下态，让 8 秒看门狗重试释放。
                     if (this.backend.button(btn, false) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
