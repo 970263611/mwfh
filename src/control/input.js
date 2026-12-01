@@ -116,21 +116,10 @@ function wheelSteps(dy) {
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
-    const kernel32 = koffi.load('kernel32.dll')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
-    // 前台锁：进程最小化后失去设置前台窗口的权限，第一次左键只激活目标窗口，
-    // 控件收不到点击。用数值句柄而非 void*，保证句柄比较不会因为包装对象而永远不等。
-    const WindowFromPoint = user32.func('uintptr WindowFromPoint(uint64 point)')
-    const GetAncestor = user32.func('uintptr GetAncestor(uintptr hwnd, uint32 flags)')
-    const GetForegroundWindow = user32.func('uintptr GetForegroundWindow()')
-    const SetForegroundWindow = user32.func('bool SetForegroundWindow(uintptr hwnd)')
-    const GetWindowThreadProcessId = user32.func('uint32 GetWindowThreadProcessId(uintptr hwnd, void* pid)')
-    const AttachThreadInput = user32.func('bool AttachThreadInput(uint32 idAttach, uint32 idAttachTo, bool attach)')
-    const GetCurrentThreadId = kernel32.func('uint32 GetCurrentThreadId()')
-    const ShowWindow = user32.func('bool ShowWindow(uintptr hwnd, int nCmdShow)')
 
     // 键码到扫描码的映射在同一会话内固定，缓存 MapVirtualKeyA 结果避免
     // 每次按键都跨 FFI 边界查询一次。
@@ -139,67 +128,35 @@ function createWinBackend(koffi) {
     const INPUT_MOUSE = 0
     const MOUSEEVENTF_MOVE = 0x0001
     const MOUSEEVENTF_ABSOLUTE = 0x8000
-    const MOUSEEVENTF_LEFTDOWN = 0x0002
-    const MOUSEEVENTF_LEFTUP = 0x0004
-    const MOUSEEVENTF_RIGHTDOWN = 0x0008
-    const MOUSEEVENTF_RIGHTUP = 0x0010
-    const MOUSEEVENTF_MIDDLEDOWN = 0x0020
-    const MOUSEEVENTF_MIDDLEUP = 0x0040
     const MOUSEEVENTF_WHEEL = 0x0800
     const KEYEVENTF_KEYUP = 0x0002
     const KEYEVENTF_EXTENDEDKEY = 0x0001
 
     const BTN_FLAGS = [
-        [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP],
-        [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP],
-        [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
+        [0x0002, 0x0004], // 左键 down/up
+        [0x0020, 0x0040], // 中键
+        [0x0008, 0x0010]  // 右键
     ]
 
     const x64 = process.arch === 'x64'
     const INPUT_SIZE = x64 ? 40 : 28
     const UNION_OFF = x64 ? 8 : 4
 
-    // 复用同一个 INPUT 缓冲区：移动事件约 83fps，每次分配 40 字节并逐字段写入
-    // 会持续产生短命对象；这里只写一次 type 与 dwExtraInfo，热路径只改四个字段。
+    // 复用同一个 INPUT 缓冲区：每次注入只发一个事件，热路径只改四个字段。
     const inputBuf = Buffer.alloc(INPUT_SIZE)
     inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
-    // MOUSEINPUT 尾部为 time(4) + dwExtraInfo(指针宽)。
-    // x64: time@16、pad@20、dwExtraInfo@24（8 字节）；x86: time@16、dwExtraInfo@20（4 字节）。
-    // Buffer.alloc 已全零，这里显式写入使布局意图可读。
     if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 24)
     else inputBuf.writeUInt32LE(0, UNION_OFF + 20)
 
-    function writeInput(flags, dx, dy, data) {
+    function sendMouse(flags, dx, dy, data) {
         inputBuf.writeInt32LE(dx | 0, UNION_OFF)
         inputBuf.writeInt32LE(dy | 0, UNION_OFF + 4)
         inputBuf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
         inputBuf.writeUInt32LE(flags >>> 0, UNION_OFF + 12)
-        return inputBuf
+        return SendInput(1, inputBuf, INPUT_SIZE) === 1
     }
 
-    function sendMouse(flags, dx, dy, data) {
-        return SendInput(1, writeInput(flags, dx, dy, data), INPUT_SIZE) === 1
-    }
-
-    // 一次 SendInput 连续注入多个 INPUT，内核按序处理且不被物理事件插入。
-    function sendBatch(entries) {
-        const n = entries.length
-        if (!n) return true
-        const buf = Buffer.alloc(INPUT_SIZE * n)
-        for (let i = 0; i < n; i++) {
-            const e = entries[i]
-            const off = i * INPUT_SIZE
-            buf.writeUInt32LE(INPUT_MOUSE, off)
-            buf.writeInt32LE(e.dx | 0, off + UNION_OFF)
-            buf.writeInt32LE(e.dy | 0, off + UNION_OFF + 4)
-            buf.writeUInt32LE(e.data >>> 0, off + UNION_OFF + 8)
-            buf.writeUInt32LE(e.flags >>> 0, off + UNION_OFF + 12)
-        }
-        return SendInput(n, buf, INPUT_SIZE) === n
-    }
-
-    // GetSystemMetrics 是同步 FFI 调用；屏幕尺寸在一次会话内基本固定，
-    // 每次移动都查两次会让 83fps 的移动路径多出 166 次跨边界调用并拖慢注入。
+    // GetSystemMetrics 是同步 FFI 调用；屏幕尺寸在一次会话内基本固定，缓存结果。
     let cachedW = 0
     let cachedH = 0
     function metrics() {
@@ -221,64 +178,6 @@ function createWinBackend(koffi) {
         }
     }
 
-    // 约两个物理像素对应的量化偏移：不足一像素的瞬移不产生 WM_MOUSEMOVE，
-    // Explorer 的 hover 状态不会更新，任务栏与桌面点击会落空。
-    let jitterCache = 0
-    function jitter() {
-        if (!jitterCache) {
-            const {w} = metrics()
-            jitterCache = Math.max(1, Math.round(65535 / Math.max(1, w - 1)) * 2)
-        }
-        return jitterCache
-    }
-
-    // 按下前把点击位置的顶层窗口置前：Windows 前台锁会让非前台窗口的第一次左键
-    // 只用于激活窗口，控件收不到 down/up，表现为首次点击无效、被控端物理点一次后才生效。
-    // POINT 是 {int32 x; int32 y}，x64 按值走寄存器，用 uint64 按小端打包。
-    // 前台锁放行条件：本进程收到过真实键盘输入，或与目标窗口共享输入队列。
-    // 因此先 ShowWindow(SW_RESTORE) 还原最小化窗口，再用 keybd_event 模拟一次 Alt
-    // 按下/抬起让系统认为有用户输入，然后 SetForegroundWindow；仍被拒时
-    // AttachThreadInput 共享输入队列后重试。
-    // 双击两次 down 间隔默认 < 500ms：窗口已在前台时绝不重复置前，否则
-    // SetForegroundWindow/AttachThreadInput 会打断内核的双击判定，第二次 down 只算单击。
-    const SW_RESTORE = 9
-    const VK_MENU = 0x12
-    let lastActivateAt = 0
-    let lastActivateRoot = 0
-    function activateAt(px, py) {
-        try {
-            const point = BigInt(px | 0) | (BigInt(py | 0) << 32n)
-            const hwnd = WindowFromPoint(point)
-            if (!hwnd) return false
-            const root = GetAncestor(hwnd, 2) // GA_ROOT
-            if (!root) return false
-            const fg = GetForegroundWindow()
-            if (fg && (root === fg || GetAncestor(fg, 2) === root)) return false
-            // 同一窗口 600ms 内的重复 down 属于双击，跳过激活。
-            const now = Date.now()
-            if (now - lastActivateAt < 600 && root === lastActivateRoot) return false
-            lastActivateAt = now
-            lastActivateRoot = root
-            ShowWindow(root, SW_RESTORE)
-            // 模拟一次 Alt 完整按下/抬起，触发前台锁的用户输入放行
-            keybdEvent(VK_MENU, 0, 0, 0)
-            keybdEvent(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-            if (SetForegroundWindow(root)) return true
-            const targetTid = GetWindowThreadProcessId(root, null)
-            const myTid = GetCurrentThreadId()
-            if (!targetTid || targetTid === myTid) return false
-            if (!AttachThreadInput(myTid, targetTid, true)) return false
-            try {
-                return SetForegroundWindow(root)
-            } finally {
-                AttachThreadInput(myTid, targetTid, false)
-            }
-        } catch (e) {
-            // 激活失败不阻断点击注入，后续事件照常发送
-            return false
-        }
-    }
-
     return {
         screenSize: () => {
             const {w, h} = metrics()
@@ -288,47 +187,10 @@ function createWinBackend(koffi) {
             const {nx, ny} = normalize(x, y)
             return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
         },
-        // 纯按键事件：光标位置由 move 事件维护，按键不做定位或回拉
+        // 按键是纯事件，与 nut.js 一致：不携带定位、不做抖动、不做回拉。
         button: (btn, down) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            const flag = down ? pair[0] : pair[1]
-            return sendMouse(flag, 0, 0, 0)
-        },
-        // 按下：一次调用内完成 hover 抖动、精确定位与按键，内核按序处理。
-        clickDown: (btn, px, py) => {
-            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            const {nx, ny} = normalize(px, py)
-            const j = jitter()
-            return sendBatch([
-                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: Math.min(65535, nx + j), dy: ny, data: 0},
-                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: nx, dy: ny, data: 0},
-                {flags: pair[0], dx: 0, dy: 0, data: 0}
-            ])
-        },
-        activateAt,
-        // 抬起：先回按下锚点释放捕获，再定位到抬起点，保持两端指针一致。
-        // 右键同样要同步抬起点：托盘/任务栏右键弹出菜单后，光标必须能跟随主控端
-        // 移动到菜单项；只回锚点不同步会让指针卡在按下位置，菜单项无法命中。
-        clickUp: (btn, ax, ay, ux, uy) => {
-            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            const a = normalize(ax, ay)
-            const u = normalize(ux, uy)
-            const entries = [
-                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: a.nx, dy: a.ny, data: 0},
-                {flags: pair[1], dx: 0, dy: 0, data: 0}
-            ]
-            if (ux !== ax || uy !== ay) {
-                entries.push({flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: u.nx, dy: u.ny, data: 0})
-            }
-            return sendBatch(entries)
-        },
-        // 连接建立时释放所有按键，清除内核残留按下态，使首次点击生效。
-        resetInputState: () => {
-            sendBatch([
-                {flags: MOUSEEVENTF_LEFTUP, dx: 0, dy: 0, data: 0},
-                {flags: MOUSEEVENTF_RIGHTUP, dx: 0, dy: 0, data: 0},
-                {flags: MOUSEEVENTF_MIDDLEUP, dx: 0, dy: 0, data: 0}
-            ])
+            return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -516,7 +378,6 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
-        this.buttonAnchor = new Map()        // 按钮 → 按下像素，抬起须回到此点释放 Explorer 捕获
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -615,45 +476,20 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    if (typeof this.backend.clickDown === 'function') {
-                        this.#toPixel(evt.qx, evt.qy)
-                        const px = this.pixel.px
-                        const py = this.pixel.py
-                        // 左键按下前先激活目标顶层窗口，避免前台锁让首次点击只激活窗口
-                        if (btn === 0 && typeof this.backend.activateAt === 'function') {
-                            this.backend.activateAt(px, py)
-                        }
-                        this.buttonAnchor.set(btn, {px, py})
-                        this.backend.clickDown(btn, px, py)
-                    } else {
-                        this.#move(evt.qx, evt.qy)
-                        this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
-                        this.backend.button(btn, true)
-                    }
+                    // 移动走不可靠通道可能丢包或晚到，按下前用携带的坐标补一次定位，
+                    // 保证按键落在主控端看到的位置；随后发出纯按键事件。
+                    this.#move(evt.qx, evt.qy)
+                    this.backend.button(btn, true)
                     this.pressedButtons.add(btn)
                     this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 单击时 down/up 必须落在同一坐标释放 Explorer 的 SetCapture，
-                    // 释放后再定位到抬起点，使两端指针保持同步。
-                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
-                    if (typeof this.backend.clickUp === 'function') {
-                        let ux = anchor.px
-                        let uy = anchor.py
-                        if (evt.qx !== undefined && evt.qy !== undefined) {
-                            this.#toPixel(evt.qx, evt.qy)
-                            ux = this.pixel.px
-                            uy = this.pixel.py
-                        }
-                        this.backend.clickUp(btn, anchor.px, anchor.py, ux, uy)
-                    } else {
-                        this.backend.move(anchor.px, anchor.py)
-                        this.backend.button(btn, false)
-                        if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
-                    }
-                    this.buttonAnchor.delete(btn)
+                    // 抬起同样补一次定位到主控端最后位置，两端指针不分离；
+                    // 视频外释放无坐标时保持原位，只发纯按键。
+                    this.#move(evt.qx, evt.qy)
+                    this.backend.button(btn, false)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
                     break
@@ -718,16 +554,11 @@ class RemoteInputReplayer {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
-            const anchor = this.buttonAnchor.get(btn)
-            try {
-                if (anchor) this.backend.move(anchor.px, anchor.py)
-                this.backend.button(btn, false)
-            } catch (e) { /* 忽略释放异常 */ }
+            try { this.backend.button(btn, false) } catch (e) { /* 忽略释放异常 */ }
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()
         this.pressedAt.clear()
-        this.buttonAnchor.clear()
     }
 
     destroy() {
@@ -749,10 +580,6 @@ function start() {
     if (player) return
     try {
         player = new RemoteInputReplayer()
-        // Windows 启动时释放所有按键，清除内核残留按下态，使首次点击直接生效
-        if (typeof player.backend.resetInputState === 'function') {
-            try { player.backend.resetInputState() } catch (e) { /* 忽略重置异常 */ }
-        }
         logger.success('INPUT', '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
