@@ -582,6 +582,7 @@ class RemoteInputReplayer {
             this.pressedKeys.clear()
             this.pressedButtons.clear()
             this.pressedAt.clear()
+            this.buttonAnchor.clear()
             clearInterval(this.screenTimer)
         } catch (err) {
             // 释放阶段的异常不影响注入器销毁
