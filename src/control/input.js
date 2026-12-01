@@ -116,10 +116,20 @@ function wheelSteps(dy) {
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
+    const kernel32 = koffi.load('kernel32.dll')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
+    // 前台锁：进程最小化后失去设置前台窗口的权限，第一次左键只激活目标窗口，
+    // 控件收不到点击。用数值句柄而非 void*，保证句柄比较不会因为包装对象而永远不等。
+    const WindowFromPoint = user32.func('uintptr WindowFromPoint(uint64 point)')
+    const GetAncestor = user32.func('uintptr GetAncestor(uintptr hwnd, uint32 flags)')
+    const GetForegroundWindow = user32.func('uintptr GetForegroundWindow()')
+    const SetForegroundWindow = user32.func('bool SetForegroundWindow(uintptr hwnd)')
+    const GetWindowThreadProcessId = user32.func('uint32 GetWindowThreadProcessId(uintptr hwnd, void* pid)')
+    const AttachThreadInput = user32.func('bool AttachThreadInput(uint32 idAttach, uint32 idAttachTo, bool attach)')
+    const GetCurrentThreadId = kernel32.func('uint32 GetCurrentThreadId()')
 
     // 键码到扫描码的映射在同一会话内固定，缓存 MapVirtualKeyA 结果避免
     // 每次按键都跨 FFI 边界查询一次。
@@ -221,6 +231,33 @@ function createWinBackend(koffi) {
         return jitterCache
     }
 
+    // 按下前把点击位置的顶层窗口置前：Windows 前台锁会让非前台窗口的第一次左键
+    // 只用于激活窗口，控件收不到 down/up，表现为首次点击无效、被控端物理点一次后才生效。
+    // POINT 是 {int32 x; int32 y}，x64 按值走寄存器，用 uint64 按小端打包。
+    // 先直接 SetForegroundWindow；被前台锁拒绝时用 AttachThreadInput 共享输入队列后重试。
+    function activateAt(px, py) {
+        try {
+            const point = BigInt(px | 0) | (BigInt(py | 0) << 32n)
+            const hwnd = WindowFromPoint(point)
+            if (!hwnd) return false
+            const root = GetAncestor(hwnd, 2) // GA_ROOT
+            if (!root || root === GetForegroundWindow()) return false
+            if (SetForegroundWindow(root)) return true
+            const targetTid = GetWindowThreadProcessId(root, null)
+            const myTid = GetCurrentThreadId()
+            if (!targetTid || targetTid === myTid) return false
+            if (!AttachThreadInput(myTid, targetTid, true)) return false
+            try {
+                return SetForegroundWindow(root)
+            } finally {
+                AttachThreadInput(myTid, targetTid, false)
+            }
+        } catch (e) {
+            // 激活失败不阻断点击注入，后续事件照常发送
+            return false
+        }
+    }
+
     return {
         screenSize: () => {
             const {w, h} = metrics()
@@ -247,7 +284,10 @@ function createWinBackend(koffi) {
                 {flags: pair[0], dx: 0, dy: 0, data: 0}
             ])
         },
+        activateAt,
         // 抬起：先回按下锚点释放捕获，再定位到抬起点，保持两端指针一致。
+        // 右键例外：抬起会弹出上下文菜单，菜单捕获鼠标后再移动光标会改变高亮或误选项，
+        // 所以右键只回锚点并释放，把光标留在菜单弹出位置。
         clickUp: (btn, ax, ay, ux, uy) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             const a = normalize(ax, ay)
@@ -256,7 +296,7 @@ function createWinBackend(koffi) {
                 {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: a.nx, dy: a.ny, data: 0},
                 {flags: pair[1], dx: 0, dy: 0, data: 0}
             ]
-            if (ux !== ax || uy !== ay) {
+            if (btn !== 2 && (ux !== ax || uy !== ay)) {
                 entries.push({flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: u.nx, dy: u.ny, data: 0})
             }
             return sendBatch(entries)
@@ -558,6 +598,10 @@ class RemoteInputReplayer {
                         this.#toPixel(evt.qx, evt.qy)
                         const px = this.pixel.px
                         const py = this.pixel.py
+                        // 左键按下前先激活目标顶层窗口，避免前台锁让首次点击只激活窗口
+                        if (btn === 0 && typeof this.backend.activateAt === 'function') {
+                            this.backend.activateAt(px, py)
+                        }
                         this.buttonAnchor.set(btn, {px, py})
                         this.backend.clickDown(btn, px, py)
                     } else {

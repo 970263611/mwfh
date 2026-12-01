@@ -2632,8 +2632,15 @@ async function runSuite() {
         ok(/clickDown: \(btn, px, py\) =>/.test(inputSrc) &&
             /clickUp: \(btn, ax, ay, ux, uy\) =>/.test(inputSrc),
             '按下与抬起各有原子批量后端，hover/定位/按键在同一 SendInput 内')
-        ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(|kernel32/.test(inputSrc),
+        ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(/.test(inputSrc),
             '位置缓存与同步 Sleep 已移除')
+        ok(/const kernel32 = koffi\.load\('kernel32\.dll'\)/.test(inputSrc) &&
+            /GetCurrentThreadId\(\)/.test(inputSrc) &&
+            /btn === 0 && typeof this\.backend\.activateAt === 'function'/.test(inputSrc) &&
+            /this\.backend\.activateAt\(px, py\)/.test(inputSrc),
+            '左键按下前激活目标窗口，绕开前台锁吞掉首次点击')
+        ok(/btn !== 2 && \(ux !== ax \|\| uy !== ay\)/.test(inputSrc),
+            '右键抬起不追加移动，避免弹菜单后光标移动误选项')
         ok(/buttonAnchor/.test(inputSrc) && /this\.buttonAnchor\.set\(btn/.test(inputSrc) &&
             /this\.buttonAnchor\.get\(btn\)/.test(inputSrc) && /this\.buttonAnchor\.clear\(\)/.test(inputSrc),
             'down/up 用同一按下锚点，抬起与看门狗兜底都回到落点释放捕获')
@@ -2650,6 +2657,7 @@ async function runSuite() {
             const savedPlatform = process.platform
             const savedArch = process.arch
             const calls = []
+            const activations = []
             const user32 = {
                 func: (sig) => {
                     // x64 MOUSEINPUT 布局：dx@8, dy@12, mouseData@16, dwFlags@20
@@ -2666,6 +2674,19 @@ async function runSuite() {
                         calls.push({n, events})
                         return n
                     }
+                    if (/WindowFromPoint/.test(sig)) return (point) => {
+                        activations.push({
+                            x: Number(BigInt.asIntN(32, point & 0xffffffffn)),
+                            y: Number(BigInt.asIntN(32, point >> 32n))
+                        })
+                        return 1234
+                    }
+                    if (/GetAncestor/.test(sig)) return () => 1234
+                    if (/GetForegroundWindow/.test(sig)) return () => 9999
+                    if (/SetForegroundWindow/.test(sig)) return () => true
+                    if (/GetWindowThreadProcessId/.test(sig)) return () => 7
+                    if (/AttachThreadInput/.test(sig)) return () => true
+                    if (/GetCurrentThreadId/.test(sig)) return () => 7
                     if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}
                     if (/MapVirtualKeyA/.test(sig)) return () => 0
@@ -2717,6 +2738,32 @@ async function runSuite() {
                         '第二条是纯 LEFTUP')
                     ok(Math.abs(finalMove.dx - 65535) <= 2 && Math.abs(finalMove.dy - 65535) <= 2,
                         '第三条同步到主控端抬起位置，两端指针不分离', `final=${finalMove.dx},${finalMove.dy}`)
+
+                    // 首次左键：按下前激活目标窗口；右键不抢焦点
+                    activations.length = 0
+                    calls.length = 0
+                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 10})
+                    ok(activations.length === 1 && activations[0].x === 640 && activations[0].y === 720,
+                        '左键按下前激活目标窗口，绕开前台锁吞掉首次点击', JSON.stringify(activations))
+                    activations.length = 0
+                    calls.length = 0
+                    p.play({t: 'down', b: 2, qx: 21845, qy: 43690, s: 11})
+                    ok(activations.length === 0, '右键按下不激活窗口，避免抢走当前焦点')
+
+                    // 右键抬起：只回锚点+纯 RIGHTUP，不追加移动到抬起点
+                    calls.length = 0
+                    p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 12})
+                    ok(calls.length === 1 && calls[0].n === 2,
+                        '右键抬起只回锚点+释放两条 INPUT，菜单弹出后不移动光标',
+                        `n=${calls[0] && calls[0].n}`)
+                    {
+                        const [anchorMove, upBtn] = calls[0].events
+                        ok((anchorMove.flags & ABS) !== 0 &&
+                            Math.abs(anchorMove.dx - 21856) <= 2 &&
+                            (upBtn.flags & 0x0010) !== 0 && (upBtn.flags & ABS) === 0,
+                            '右键抬起锚点为按下坐标，第二条为纯 RIGHTUP',
+                            JSON.stringify(calls[0].events))
+                    }
                     p.destroy()
                 })
             } finally {
@@ -2815,7 +2862,7 @@ async function runSuite() {
             '点击后无 park 与光标重隐残留')
         ok(/button: \(btn, down\) =>/.test(inputSrc) &&
             /sendMouse\(flag, 0, 0, 0\)/.test(inputSrc) &&
-            !/Sleep\(|kernel32/.test(inputSrc),
+            !/Sleep\(/.test(inputSrc),
             'Windows 按键是纯 SendInput，无定位回拉与同步 Sleep')
         ok(/const inputBuf = Buffer\.alloc\(INPUT_SIZE\)/.test(inputSrc) &&
             /let cachedW = 0/.test(inputSrc) && /function metrics\(\)/.test(inputSrc),
