@@ -194,6 +194,15 @@ async function runSuite() {
     ok(events.some(e => e[0] === 'down' && e[1] === 0), '鼠标左键按下映射为按钮 0')
     player.play({t: 'up', b: 2, qx: q(0.5), qy: q(0.5)})
     ok(events.some(e => e[0] === 'up' && e[1] === 2), '鼠标右键抬起映射为按钮 2')
+    {
+        const posBefore = positions.length
+        player.play({t: 'down', b: 0, qx: q(0.1), qy: q(0.1), s: 201})
+        player.play({t: 'move', qx: q(0.8), qy: q(0.8), s: 202})
+        player.play({t: 'up', b: 0, qx: q(0.8), qy: q(0.8), s: 203})
+        ok(positions.length - posBefore === 3, '按下、拖动、抬起各定位一次', `新增${positions.length - posBefore}次`)
+        ok(last().x === 1536 && last().y === 864,
+            '抬起后光标回到主控端抬起位置，两端指针不分离', JSON.stringify(last()))
+    }
     player.play({t: 'wheel', dy: 200})
     ok(events.some(e => e[0] === 'wheel' && e[1] === 200), 'wheel 事件 deltaY 原样传入后端')
     player.play({t: 'wheel', dy: -200})
@@ -446,8 +455,14 @@ async function runSuite() {
         capUp.fireWin('mouseup', {button: 0, clientX: 2000, clientY: 900})
         const up = capUp.messages[capUp.messages.length - 1]
         ok(up.t === 'up' && up.b === 0, '鼠标移出视频后在 window 释放仍能抬起按钮')
-        ok(up.qx === undefined && up.qy === undefined,
-            'up 不带坐标，避免视频外释放被 clamp 到边缘后光标跳到角落')
+        ok(up.qx === 32768 && up.qy === 32768,
+            'up 携带最后有效坐标，视频外释放不跳边缘', `(${up.qx},${up.qy})`)
+        capUp.fire('mousemove', {clientX: 1024, clientY: 576})
+        await new Promise(r => setTimeout(r, 25))
+        capUp.fireWin('mouseup', {button: 0, clientX: 2000, clientY: 900})
+        const upMoved = capUp.messages[capUp.messages.length - 1]
+        ok(upMoved.qx > 48000 && upMoved.qy > 48000,
+            '拖拽后抬起携带末次有效位置，被控端可恢复同步', `(${upMoved.qx},${upMoved.qy})`)
         capUp.destroy()
 
         const capLost = makeCapture()
@@ -2603,6 +2618,14 @@ async function runSuite() {
         ok(/this\.backend\.button\(btn, true, this\.pixel\.px, this\.pixel\.py\)/.test(inputSrc) &&
             /this\.backend\.button\(btn, false, anchor\.px, anchor\.py\)/.test(inputSrc),
             'down 传真实落点、up 传按下锚点，两事件命中同一窗口')
+        const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
+        ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
+            /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
+            '主控端 up 携带最后有效画面坐标')
+        ok(/if \(evt\.qx !== undefined && evt\.qy !== undefined\) this\.#move\(evt\.qx, evt\.qy\)/.test(inputSrc) &&
+            /else if \(this\.hasPointer\) this\.backend\.move\(this\.pointer\.px, this\.pointer\.py\)/.test(inputSrc) &&
+            /if \(this\.hasPointer\)[\s\S]{0,160}?this\.backend\.move\(this\.pointer\.px, this\.pointer\.py\)/.test(inputSrc),
+            '抬起与看门狗释放后恢复最近目标位置')
 
         // 真实后端：注入 down 后紧跟任意 move，再 up；up 仍应落在 down 的绝对坐标
         {
@@ -2653,8 +2676,23 @@ async function runSuite() {
                         `down=${downSend.dx},${downSend.dy} up=${upSend.dx},${upSend.dy}`)
                     ok(moveSend.dx === 0 && moveSend.dy === 0,
                         '中间的 move 才落在左上角，与 up 锚点分离')
-                    ok(sends.length <= 4,
-                        '一次 down+move+up 最多三次 SendInput，无额外回拉', `实际 ${sends.length} 次`)
+                    ok(sends.length <= 5,
+                        '一次 down+move+up 加释放后复位的 SendInput 次数可控', `实际 ${sends.length} 次`)
+
+                    sends.length = 0
+                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 10})
+                    p.play({t: 'move', qx: 65535, qy: 65535, s: 11})
+                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 12})
+                    const upSend2 = sends.find(s => (s.flags & 0x0004) !== 0)
+                    const finalSend = sends[sends.length - 1]
+                    ok(upSend2 && Math.abs(upSend2.dx - downSend.dx) <= 2 &&
+                        Math.abs(upSend2.dy - downSend.dy) <= 2,
+                        '带坐标抬起仍在按下锚点释放捕获',
+                        `up=${upSend2 ? upSend2.dx + ',' + upSend2.dy : 'none'}`)
+                    ok(finalSend !== upSend2 && Math.abs(finalSend.dx - 65535) <= 2 &&
+                        Math.abs(finalSend.dy - 65535) <= 2,
+                        '抬起后立即同步到主控端抬起位置，两端指针不分离',
+                        `final=${finalSend.dx},${finalSend.dy}`)
                     p.destroy()
                 })
             } finally {

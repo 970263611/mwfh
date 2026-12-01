@@ -399,6 +399,8 @@ class RemoteInputReplayer {
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
         this.buttonAnchor = new Map()        // 按钮 → 按下时的物理像素，抬起必须在同一点释放捕获
+        this.pointer = {px: 0, py: 0}        // 最近一次有效目标位置，释放后恢复两端指针同步
+        this.hasPointer = false
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -458,6 +460,9 @@ class RemoteInputReplayer {
     #move(qx, qy) {
         if (qx === undefined || qy === undefined) return
         const {px, py} = this.#toPixel(qx, qy)
+        this.pointer.px = px
+        this.pointer.py = py
+        this.hasPointer = true
         try {
             this.backend.move(px, py)
         } catch (err) {
@@ -511,6 +516,8 @@ class RemoteInputReplayer {
                     const btn = Number(evt.b) || 0
                     const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
                     this.backend.button(btn, false, anchor.px, anchor.py)
+                    if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
+                    else if (this.hasPointer) this.backend.move(this.pointer.px, this.pointer.py)
                     this.buttonAnchor.delete(btn)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
@@ -579,6 +586,9 @@ class RemoteInputReplayer {
             // 看门狗兜底释放也用按下锚点，避免残留捕获（同 up 分支）。
             const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
             try { this.backend.button(btn, false, anchor.px, anchor.py) } catch (e) { /* 忽略释放异常 */ }
+        }
+        if (this.hasPointer) {
+            try { this.backend.move(this.pointer.px, this.pointer.py) } catch (e) { /* 忽略恢复异常 */ }
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()

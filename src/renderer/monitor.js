@@ -25,6 +25,7 @@ class ScreenInputTracker {
         this.flushTimer = null
         this.seq = 0                                         // 全局单调递增的事件序号，供对端去重与排序
         this.cache = {x: -999, y: -999}
+        this.hasPointer = false                          // 是否已经收到过有效画面内坐标
         // mousemove 每秒约 83 次，归一化结果复用同一对象，减少短命对象分配
         this.norm = {x: 0, y: 0}
         this.pressedButtons = new Set()              // 当前按下且尚未抬起的鼠标键集合，决定哪些 up 需要补发
@@ -152,6 +153,7 @@ class ScreenInputTracker {
                 Math.abs(y - this.cache.y) < this.minMoveDelta) return
             this.cache.x = x
             this.cache.y = y
+            this.hasPointer = true
             this.#sendThrottled({t: 'move', qx: quantize(x), qy: quantize(y), s: ++this.seq})
         }
         this.videoEl.addEventListener('mousemove', onMouseMove)
@@ -159,29 +161,37 @@ class ScreenInputTracker {
 
         const onMouseDown = (e) => {
             e.preventDefault()
+            const {x, y} = this.#getNormalizedPos(e)
+            this.cache.x = x
+            this.cache.y = y
+            this.hasPointer = true
+            const qx = quantize(x)
+            const qy = quantize(y)
             // 按下前先补发所有未抬起的按钮的 up，使被控端按键状态与本地集合同步，
             // 再清空集合并记录本次按下的按钮。
             for (const btn of this.pressedButtons) {
-                this.#sendImmediate({t: 'up', b: btn, s: ++this.seq})
+                this.#sendImmediate({t: 'up', b: btn, qx, qy, s: ++this.seq})
             }
             this.pressedButtons.clear()
-            const {x, y} = this.#getNormalizedPos(e)
             this.videoEl.focus()
             this.pressedButtons.add(e.button)
-            this.#sendImmediate({t: 'down', b: e.button, qx: quantize(x), qy: quantize(y), s: ++this.seq})
+            this.#sendImmediate({t: 'down', b: e.button, qx, qy, s: ++this.seq})
         }
         this.videoEl.addEventListener('mousedown', onMouseDown)
         this.handlers.set('mousedown', onMouseDown)
 
         // mouseup 监听挂在 window：鼠标移出视频区域后释放仍能被捕获。
-        // up 消息不带坐标，因此不会因坐标 clamp 到边缘导致被控端光标跳到屏幕角落。
+        // up 携带最后有效画面坐标，释放后把被控端光标拉回主控端位置；
+        // 鼠标已移出视频时沿用缓存坐标，不按窗口外坐标 clamp 到边缘。
         // 不以前一次是否按下为门控：窗口失焦时 pressedButtons 已被清空，
         // 若此时吞掉 mouseup，被控端会残留按下态导致后续点击全部失效；
         // 对未按下的键多发一次 up 是幂等的，能顺带清掉残留状态。
         const onMouseUp = (e) => {
             e.preventDefault()
             this.pressedButtons.delete(e.button)
-            this.#sendImmediate({t: 'up', b: e.button, s: ++this.seq})
+            const qx = this.hasPointer ? quantize(this.cache.x) : undefined
+            const qy = this.hasPointer ? quantize(this.cache.y) : undefined
+            this.#sendImmediate({t: 'up', b: e.button, qx, qy, s: ++this.seq})
         }
         window.addEventListener('mouseup', onMouseUp)
         this.handlers.set('mouseup', onMouseUp)
