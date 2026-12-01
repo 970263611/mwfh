@@ -2569,7 +2569,7 @@ async function runSuite() {
         // Windows：up 丢包后系统左键残留按下态，看门狗超时自动释放全部按键
         ok(/const STUCK_KEY_MS = \d+/.test(inputSrc), '按键看门狗有明确超时阈值')
         ok(/this\.pressedAt = new Map\(\)/.test(inputSrc) &&
-            /this\.pressedAt\.set\('b' \+ btn, Date\.now\(\)\)/.test(inputSrc) &&
+            /this\.pressedAt\.set\('b' \+ btn, now\)/.test(inputSrc) &&
             /this\.pressedAt\.delete\('b' \+ btn\)/.test(inputSrc),
             '鼠标按下记录时刻、抬起清除，供看门狗识别残留')
         ok(/#releaseStuck\(\)/.test(inputSrc) &&
@@ -2639,10 +2639,11 @@ async function runSuite() {
             /move: \(x, y\) => setCursor\(x, y\)/.test(inputSrc) &&
             !/MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
             'Windows 定位改用 SetCursorPos，不再把 MOVE|ABSOLUTE 塞进输入队列')
-        ok(/case 'down': \{[\s\S]{0,200}?this\.#move\(/.test(inputSrc) &&
+        ok(/case 'down': \{[\s\S]{0,1400}?this\.backend\.move\(tx, ty\)/.test(inputSrc) &&
+            /DOUBLE_CLICK_MS/.test(inputSrc) && /DOUBLE_CLICK_SLOP_PX/.test(inputSrc) &&
             /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false\) !== false\)/.test(inputSrc) &&
-            !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
-            '按下补位定位、抬起是纯事件；注入失败保留按下态供看门狗重试')
+            !/case 'up': \{[\s\S]{0,600}?this\.backend\.move\(/.test(inputSrc),
+            '按下定位含双击落点吸附、抬起是纯事件；注入失败保留按下态供看门狗重试')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -2728,6 +2729,26 @@ async function runSuite() {
                     p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 5})
                     ok(calls.length === 1 && (calls[0].events[0].flags & 0x0010) !== 0,
                         '右键抬起是纯 RIGHTUP')
+
+                    // 双击：主控端微动经缩放放大后，第二次 down 吸附到第一次落点，
+                    // 两次 DOWN 落在同一像素，系统才能判定双击。
+                    p.releaseAll()
+                    cursors.length = 0
+                    p.play({t: 'down', b: 0, qx: 20480, qy: 27306, s: 10})
+                    p.play({t: 'up', b: 0, qx: 20480, qy: 27306, s: 11})
+                    p.play({t: 'down', b: 0, qx: 20684, qy: 27488, s: 12})
+                    ok(cursors.length === 2 &&
+                        cursors[0].x === cursors[1].x && cursors[0].y === cursors[1].y,
+                        '双击第二下吸附到第一次落点，系统判定成立', JSON.stringify(cursors))
+
+                    // 反例：远距两次独立点击不吸附，各自落自己的坐标
+                    p.releaseAll()
+                    cursors.length = 0
+                    p.play({t: 'down', b: 0, qx: 10923, qy: 10923, s: 20})
+                    p.play({t: 'up', b: 0, qx: 10923, qy: 10923, s: 21})
+                    p.play({t: 'down', b: 0, qx: 32768, qy: 10923, s: 22})
+                    ok(cursors.length === 2 && cursors[0].x !== cursors[1].x,
+                        '远距独立点击不吸附，落点保持各自坐标', JSON.stringify(cursors))
                     p.destroy()
                 })
             } finally {
