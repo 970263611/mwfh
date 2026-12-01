@@ -2,7 +2,7 @@
 
 /**
  * 键鼠注入模块：把主控端的量化键鼠事件通过系统 API 注入到被控端本机。
- * 三端后端：Windows 用 SendInput，macOS 用 CGWarpMouseCursorPosition + CGEventPost，
+ * Windows 用 SetCursorPos 同步定位 + SendInput 按键，macOS 用 CGWarp + CGEvent，
  * Linux 用 XTestFake*。坐标从 0..65535 量化整数映射到本地物理像素。
  */
 
@@ -110,39 +110,36 @@ function wheelSteps(dy) {
 // ========== 三端 FFI 后端 ==========
 
 /**
- * Windows：SendInput 注入。光标位置由独立的 MOVE|ABSOLUTE 事件维护，
- * 按键只发纯 down/up，不携带 MOVE，也不做回拉与延迟。
+ * Windows：SetCursorPos 同步定位 + SendInput 纯按键。
+ * 定位不走输入队列，光标在按键注入前已经落到目标坐标；按键不带坐标，
+ * 与 nut.js 的 setPosition + pressButton/releaseButton 行为一致。
  * INPUT 结构按偏移写入 Buffer，避免注册 koffi 结构体造成类型冲突。
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
+    const SetCursorPos = user32.func('bool SetCursorPos(int x, int y)')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
 
-    // 键码到扫描码的映射在同一会话内固定，缓存 MapVirtualKeyA 结果避免
-    // 每次按键都跨 FFI 边界查询一次。
     const scanCache = new Map()
 
     const INPUT_MOUSE = 0
-    const MOUSEEVENTF_MOVE = 0x0001
-    const MOUSEEVENTF_ABSOLUTE = 0x8000
     const MOUSEEVENTF_WHEEL = 0x0800
     const KEYEVENTF_KEYUP = 0x0002
     const KEYEVENTF_EXTENDEDKEY = 0x0001
 
     const BTN_FLAGS = [
-        [0x0002, 0x0004], // 左键 down/up
-        [0x0020, 0x0040], // 中键
-        [0x0008, 0x0010]  // 右键
+        [0x0002, 0x0004],
+        [0x0020, 0x0040],
+        [0x0008, 0x0010]
     ]
 
     const x64 = process.arch === 'x64'
     const INPUT_SIZE = x64 ? 40 : 28
     const UNION_OFF = x64 ? 8 : 4
 
-    // 复用同一个 INPUT 缓冲区：每次注入只发一个事件，热路径只改四个字段。
     const inputBuf = Buffer.alloc(INPUT_SIZE)
     inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
     if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 24)
@@ -156,7 +153,6 @@ function createWinBackend(koffi) {
         return SendInput(1, inputBuf, INPUT_SIZE) === 1
     }
 
-    // GetSystemMetrics 是同步 FFI 调用；屏幕尺寸在一次会话内基本固定，缓存结果。
     let cachedW = 0
     let cachedH = 0
     function metrics() {
@@ -167,14 +163,9 @@ function createWinBackend(koffi) {
         return {w: cachedW, h: cachedH}
     }
 
-    // 与 nut.js/libnut 的 CalculateAbsoluteCoordinates 一致：
-    // ceil(物理像素 * 65536 / 屏幕尺寸)。span 用屏幕尺寸而非 size-1。
-    function normalize(px, py) {
-        const {w, h} = metrics()
-        return {
-            nx: Math.max(0, Math.min(65535, Math.ceil(px * 65536 / w))),
-            ny: Math.max(0, Math.min(65535, Math.ceil(py * 65536 / h)))
-        }
+    function setCursor(px, py) {
+        if (!Number.isFinite(px) || !Number.isFinite(py)) return false
+        try { return SetCursorPos(px, py) !== false } catch (e) { return false }
     }
 
     return {
@@ -182,18 +173,13 @@ function createWinBackend(koffi) {
             const {w, h} = metrics()
             return {width: w, height: h}
         },
-        move: (x, y) => {
-            const {nx, ny} = normalize(x, y)
-            return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
-        },
-        // 按键是纯事件，与 nut.js 一致：不携带定位、不做抖动、不做回拉。
+        move: (x, y) => setCursor(x, y),
         button: (btn, down) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
-            // 滚轮用相对事件，dx/dy 必须为 0；带 ABSOLUTE 会把光标甩到左上角。
             if (steps !== 0) sendMouse(MOUSEEVENTF_WHEEL, 0, 0, steps * 120 >>> 0)
         },
         key: (code, down) => {
@@ -475,10 +461,8 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    // 主控端 minDelta 会过滤微小位移，move 事件可能停在目标前一两像素。
-                    // 按下前补一次精确定位，保证任务栏图标、桌面文件、托盘按钮的 hit-test
-                    // 落在主控端看到的位置。MOVE 在 DOWN 之前发，不构成拖拽序列。
-                    this.#move(evt.qx, evt.qy)
+                    // 定位与按键分两步：move 事件已经把光标同步到目标坐标，
+                    // 这里不再插入移动，按键只落在当前光标位置。
                     if (this.backend.button(btn, true) !== false) {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
@@ -487,10 +471,6 @@ class RemoteInputReplayer {
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 抬起是纯事件：up 之前插 MOVE 会让 Windows 对光标重新 hit-test，
-                    // LEFTUP 落到与 LEFTDOWN 不同的窗口，桌面/任务栏点击落空且
-                    // Explorer 的 SetCapture 不释放，左键卡死。与 nut.js 的 releaseButton 一致。
-                    // 注入失败时保留按下态，让 8 秒看门狗重试释放。
                     if (this.backend.button(btn, false) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)

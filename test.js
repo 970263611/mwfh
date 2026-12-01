@@ -200,9 +200,9 @@ async function runSuite() {
         player.play({t: 'move', qx: q(0.8), qy: q(0.8), s: 202})
         player.play({t: 'up', b: 0, qx: q(0.8), qy: q(0.8), s: 203})
         const added = positions.slice(posBefore)
-        ok(added.length === 2, '只有按下补位与拖动定位，抬起是纯事件不再插 MOVE', `新增${added.length}次`)
-        ok(added[0].x === 192 && added[0].y === 108,
-            '按下补位到按下坐标，任务栏/桌面图标 hit-test 精确', JSON.stringify(added))
+        ok(added.length === 1, '只有拖动定位一次，按下与抬起都不插 MOVE', `新增${added.length}次`)
+        ok(added[0].x === 1536 && added[0].y === 864,
+            '拖动定位直达终点，按下/抬起是纯事件', JSON.stringify(added))
         ok(last().x === 1536 && last().y === 864,
             '抬起后光标停在拖动终点，up 不触发第二次 hit-test', JSON.stringify(last()))
     }
@@ -1045,10 +1045,11 @@ async function runSuite() {
                 key: (c, d) => { flowEvents.push([d ? 'kd' : 'ku', c]); return true }
             }
             const flowPlayer = new InputPlayer(flowBackend)
+            flowPlayer.play({t: 'move', qx: down.qx, qy: down.qy, s: down.s - 1})
             flowPlayer.play(parsed)
             ok(flowEvents.some(e => e[0] === 'move' && e[1] === 480 && e[2] === 270) &&
                 flowEvents.some(e => e[0] === 'down' && e[1] === 0),
-                '完整链路后按下前先补位到 (480,270) 再纯左键按下', JSON.stringify(flowEvents))
+                '完整链路后先定位到 (480,270) 再纯左键按下', JSON.stringify(flowEvents))
             flowPlayer.destroy()
 
             // 6. 序号去重在跨序列化后仍然生效
@@ -2630,20 +2631,25 @@ async function runSuite() {
             '鼠标按键是纯 down/up 事件，不携带定位')
         ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(/.test(inputSrc),
             '位置缓存与同步 Sleep 已移除')
-        ok(/this\.#move\(evt\.qx, evt\.qy\)\s*\n\s*if \(this\.backend\.button\(btn, true\) !== false\)/.test(inputSrc) &&
+        ok(/SetCursorPos/.test(inputSrc) &&
+            /move: \(x, y\) => setCursor\(x, y\)/.test(inputSrc) &&
+            !/MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
+            'Windows 定位改用 SetCursorPos，不再把 MOVE|ABSOLUTE 塞进输入队列')
+        ok(!/case 'down': \{[\s\S]{0,200}?this\.#move\(/.test(inputSrc) &&
             /case 'up': \{[\s\S]{0,600}?if \(this\.backend\.button\(btn, false\) !== false\)/.test(inputSrc) &&
             !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
-            '按下前补位保证 hit-test 精确；抬起是纯事件，注入失败保留按下态供看门狗重试')
+            '按下与抬起都是纯事件；注入失败保留按下态供看门狗重试')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
             '主控端 up 携带最后有效画面坐标')
 
-        // 真实后端：每次调用只发一个 INPUT，按键无 MOVE/ABSOLUTE 标志。
+        // 真实后端：定位走 SetCursorPos（同步），按键走 SendInput 纯事件。
         {
             const savedPlatform = process.platform
             const savedArch = process.arch
             const calls = []
+            const cursors = []
             const user32 = {
                 func: (sig) => {
                     // x64 MOUSEINPUT 布局：dx@8, dy@12, mouseData@16, dwFlags@20
@@ -2660,6 +2666,7 @@ async function runSuite() {
                         calls.push({n, events})
                         return n
                     }
+                    if (/SetCursorPos/.test(sig)) return (x, y) => { cursors.push({x, y}); return true }
                     if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}
                     if (/MapVirtualKeyA/.test(sig)) return () => 0
@@ -2678,45 +2685,44 @@ async function runSuite() {
                     const p = new P()
                     const ABS = 0x8000, MOVE = 0x0001, DOWN = 0x0002, UP = 0x0004
 
-                    // 按下：补位 MOVE + 纯 LEFTDOWN
+                    // 定位：move 事件走 SetCursorPos 同步落到像素坐标，不产生 MOUSEINPUT 队列事件
                     calls.length = 0
-                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
-                    ok(calls.length === 2 && calls[0].n === 1 && calls[1].n === 1,
-                        '按下发补位 MOVE + 纯 LEFTDOWN 两条 INPUT', JSON.stringify(calls.map(c => c.n)))
-                    const [downMove, downBtn] = calls.map(c => c.events[0])
-                    ok((downMove.flags & ABS) !== 0 && (downMove.flags & MOVE) !== 0 &&
-                        Math.abs(downMove.dx - 21845) <= 2 && Math.abs(downMove.dy - 43690) <= 2,
-                        '补位 MOVE 精确定位到按下坐标', `move=${downMove.dx},${downMove.dy}`)
+                    cursors.length = 0
+                    p.play({t: 'move', qx: 32768, qy: 21845, s: 1})
+                    ok(cursors.length === 1 && cursors[0].x === 960 && cursors[0].y === 360,
+                        'move 走 SetCursorPos 同步定位到物理像素', JSON.stringify(cursors))
+                    ok(calls.length === 0, 'move 不占用 SendInput 输入队列')
+
+                    // 按下：只有一条纯 LEFTDOWN，不补位 MOVE、不带 ABSOLUTE
+                    calls.length = 0
+                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 2})
+                    ok(calls.length === 1 && calls[0].n === 1,
+                        '按下只发一条纯 LEFTDOWN', JSON.stringify(calls.map(c => c.n)))
+                    const downBtn = calls[0].events[0]
                     ok((downBtn.flags & DOWN) !== 0 && (downBtn.flags & ABS) === 0 &&
                         (downBtn.flags & MOVE) === 0,
-                        '第二条是纯 LEFTDOWN，MOVE 在按键之前不构成拖拽')
+                        '按下是纯 LEFTDOWN，不携带 MOVE 或 ABSOLUTE')
+                    ok(cursors.length === 1, '按下不重复定位光标')
 
-                    // 抬起：只有一条纯 LEFTUP，不在按键前插 MOVE，避免 up 落到不同窗口
+                    // 抬起：只有一条纯 LEFTUP，不插 MOVE
                     calls.length = 0
-                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 2})
+                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 3})
                     ok(calls.length === 1 && calls[0].n === 1,
-                        '抬起只发一条纯 LEFTUP，无补位 MOVE', JSON.stringify(calls.map(c => c.n)))
+                        '抬起只发一条纯 LEFTUP', JSON.stringify(calls.map(c => c.n)))
                     const upBtn = calls[0].events[0]
                     ok((upBtn.flags & UP) !== 0 && (upBtn.flags & ABS) === 0 &&
                         (upBtn.flags & MOVE) === 0,
                         '抬起是纯 LEFTUP，不触发 Windows 重新 hit-test')
 
-                    // 鼠标移动仍由独立 move 事件绝对定位
-                    calls.length = 0
-                    p.play({t: 'move', qx: 32768, qy: 21845, s: 3})
-                    ok(calls.length === 1 && (calls[0].events[0].flags & ABS) !== 0 &&
-                        (calls[0].events[0].flags & MOVE) !== 0,
-                        'move 事件单独绝对定位')
-
-                    // 右键：按下补位，抬起纯事件
+                    // 右键：纯 RIGHTDOWN / RIGHTUP，两端都不插 MOVE
                     calls.length = 0
                     p.play({t: 'down', b: 2, qx: 32768, qy: 21845, s: 4})
-                    ok(calls.length === 2 && (calls[1].events[0].flags & 0x0008) !== 0,
-                        '右键按下补位后是纯 RIGHTDOWN')
+                    ok(calls.length === 1 && (calls[0].events[0].flags & 0x0008) !== 0,
+                        '右键按下是纯 RIGHTDOWN')
                     calls.length = 0
                     p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 5})
                     ok(calls.length === 1 && (calls[0].events[0].flags & 0x0010) !== 0,
-                        '右键抬起是纯 RIGHTUP，不插 MOVE')
+                        '右键抬起是纯 RIGHTUP')
                     p.destroy()
                 })
             } finally {
@@ -3130,8 +3136,9 @@ async function runSuite() {
             const ctrlSnapshot = ctrlCh.slice()
             const moveSnapshot = moveCh.slice()
 
-            // 用真实 input.js 注入，逐条捕获 SendInput 解析出的 flags/dx/dy。
+            // 用真实 input.js 注入，逐条捕获 SetCursorPos 与 SendInput 的按键事件。
             const sends = []
+            const cursors = []
             const user32 = {
                 func: (sig) => {
                     if (/SendInput/.test(sig)) return (n, buf, size) => {
@@ -3141,6 +3148,7 @@ async function runSuite() {
                         }
                         return n
                     }
+                    if (/SetCursorPos/.test(sig)) return (x, y) => { cursors.push({x, y}); return true }
                     if (/GetSystemMetrics/.test(sig)) return (i) => i === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}
                     if (/MapVirtualKeyA/.test(sig)) return () => 0
@@ -3180,26 +3188,30 @@ async function runSuite() {
             const upIdx = sends.findIndex(s => (s.flags & UP) !== 0)
             const downPre = sends[downIdx - 1]
             const upPre = sends[upIdx - 1]
-            return {ctrlCh: ctrlSnapshot, moveCh: moveSnapshot, sends, downPre, upPre}
+            return {ctrlCh: ctrlSnapshot, moveCh: moveSnapshot, sends, cursors, downPre, upPre}
         }
 
         const normal = runClickReplay(false)
         ok(normal.ctrlCh.length === 4 && normal.moveCh.length === 0,
             '真实采集把全部键鼠事件送入可靠通道，落点不丢',
             `ctrl=${normal.ctrlCh.length} move=${normal.moveCh.length}`)
-        ok(normal.sends.length === 5 &&
-            (normal.sends[0].flags & 0x8000) !== 0 && (normal.sends[1].flags & 0x8000) !== 0 &&
-            (normal.sends[2].flags & 0x0002) !== 0 && (normal.sends[3].flags & 0x8000) !== 0 &&
-            (normal.sends[4].flags & 0x0004) !== 0,
-            '端到端序列：MOVE → 补位MOVE → DOWN → MOVE → UP，抬起是纯事件',
+        ok(normal.cursors.length === 2 &&
+            normal.cursors[0].x === 480 && normal.cursors[0].y === 270 &&
+            normal.cursors[1].x === 510 && normal.cursors[1].y === 285,
+            '端到端定位：两次 move 各走一次 SetCursorPos，坐标直达画面落点',
+            JSON.stringify(normal.cursors))
+        ok(normal.sends.length === 2 &&
+            (normal.sends[0].flags & 0x0002) !== 0 && (normal.sends[1].flags & 0x0004) !== 0 &&
+            normal.sends.every(s => (s.flags & 0x8000) === 0 && (s.flags & 0x0001) === 0),
+            '端到端按键：只有纯 DOWN 与纯 UP，无 MOVE/ABSOLUTE',
             normal.sends.map(s => s.flags.toString(16)).join(','))
         const afterUp = normal.sends[normal.sends.findIndex(s => (s.flags & 0x0004) !== 0) + 1]
-        ok(!afterUp || (afterUp.flags & 0x8000) === 0,
-            '端到端：抬起后不再追加移动，纯事件收尾',
+        ok(!afterUp, '端到端：抬起后不再追加任何注入',
             `afterUp=${afterUp && afterUp.flags.toString(16)}`)
 
         const reorder = runClickReplay(true)
-        ok(reorder.sends.length === normal.sends.length,
+        ok(reorder.sends.length === normal.sends.length &&
+            reorder.cursors.length === normal.cursors.length,
             '端到端乱序：控制事件先到仍只注入纯按键，move 后到仅更新位置',
             `reorder=${reorder.sends.length} normal=${normal.sends.length}`)
     }
