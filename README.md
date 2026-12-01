@@ -147,7 +147,7 @@ node tools/verify-native-capture.js    # 真机验证原生无光标采集帧链
 - **P 剪贴板真实行为**（vm 加载 index.html 真实函数）：复制去掉前缀后原样传主进程、IPC 成功不触发页面兜底、返回 false / 抛异常两条兜底路径、双通道都失败提示具体原因、API 缺失提示、发送端仅去首尾空白保留 PowerShell 指令内部格式、全空白不发送、preload `copyText` 经 `copy-text` 通道传原文
 - **Q 全量审查关联残留**（mock + 源码断言）：窗口重建重新绑定 logger、answer 失败推送 `disconnect-controlled`、RTC 信令 error 防重复 writeHead、`peerClose` 按 side 停码率定时器与关闭通道、video 元素变化时重建采集器、观看侧关闭 catch 兜底
 - **R 分层目录完整性**：全部源码归入 `src/{core,main,main/ipc,control,rtc,renderer}` 且根目录只留 `test.js`、src 内相对 require 全部可解析（含跨层引用）、`core` 内部只用 `./` 同层引用且不反向依赖 `main/control/renderer/rtc`（单向依赖）、`package.json` main 与 `index.html` 三个脚本指向真实文件、窗口图标/preload/页面跨层路径可达、测试自身无旧根目录路径残留
-- **S 传输与热路径性能**：对象输入在发送路径零解析只序列化一次、移动通道积压超 512KB 时跳过写入而控制通道不受限、通道写入异常按 3 秒限流、接收端 `jitterBufferTarget=0` 与轨道低延迟协同、编码器 `qualityLimitationReason=bandwidth` 单轮降档且降档后 8 秒冷却、远程丢包率纳入拥塞判断、Windows 扫描码与 macOS 落点坐标缓存复用、像素与归一化坐标复用对象、显示参数未变跳过物理像素重算、三端采集按 fps 节流
+- **S 传输与热路径性能**：可靠通道积压超 512KB 时按消息类型只丢弃过期 move/wheel、按键与心跳继续送达、通道写入异常按 3 秒限流、接收端 `jitterBufferTarget=0` 与轨道低延迟协同、编码器 `qualityLimitationReason=bandwidth` 单轮降档且降档后 8 秒冷却、远程丢包率纳入拥塞判断、Windows 扫描码与 macOS 落点坐标缓存复用、像素与归一化坐标复用对象、显示参数未变跳过物理像素重算、三端采集按 fps 节流
 - **T 日志规范**：五类 scope 在两端日志模块统一映射、生产源码零 console 输出、启动过程与信令/编码等内部细节零残留、失败文案为面向使用者的中文口语
 - **U 界面呈现**：低饱和统一色板与柔深全屏遮罩、观看端控制条默认透明不遮挡且静止自动收起、被控端玻璃提示卡片、日志级别圆点标识、图标全部内联 SVG、拖拽高亮跟随主题变量
 - **V 被控端点击持续可用**：按键看门狗 8 秒超时自动释放残留按下态（含真实定时器行为验证）、抬起事件无门控兜住失焦复位、注入事件直接播放无光标判定

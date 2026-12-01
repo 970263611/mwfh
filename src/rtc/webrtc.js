@@ -95,11 +95,11 @@ let pc_, dc_, dcMove_
 // 因此不会作用于后来新建的会话。
 let sessionSeq = 0
 
-// 控制消息走可靠有序通道，移动/滚轮走无序不可靠通道。
-// 高频坐标不进可靠队列，避免把 down/up 与心跳挤到队尾。
+// 键鼠事件全部走可靠有序通道：弹出菜单（右键菜单、托盘菜单、桌面图标）
+// 依赖连续 WM_MOUSEMOVE 更新 hover 命中项，move 丢包会导致菜单点不中或卡死。
+// 队列积压时只丢弃过期 move/wheel，按键与心跳始终送达。
 const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
-const LOSSY_TYPES = new Set(['move', 'wheel'])
 
 /**
  * DataChannel 的 error 事件在 Chromium 中常为无 message 的 Event，
@@ -858,30 +858,22 @@ async function peerClose(peer, side) {
 // 移动消息以约 83fps 的频率产生，发送路径上每一次 JSON.parse/stringify
 // 都落在该热路径上。对象输入直接读字段分流，字符串输入才解析，字符串本身
 // 原样透传由 sendMessage 发送，整条路径对对象输入只保留一次序列化。
-/** 发起方发送消息：移动/滚轮走不可靠通道，其余走可靠控制通道 */
+/** 发起方发送消息：所有键鼠事件只走可靠有序控制通道 */
 function rtcDcSendMessage(data) {
-    let evt = data
-    if (typeof data === 'string') {
-        try { evt = JSON.parse(data) } catch (e) { evt = null }
-    }
-    if (evt && LOSSY_TYPES.has(evt.t)) {
-        // 移动洪泛只进不可靠通道；通道未 open 直接丢弃，下一帧会补上。
-        // 绝不回退到控制通道：83fps 坐标会挤占 SCTP 队列，把按键与心跳排在队尾。
-        sendMessage(dcMove, data)
-        return
-    }
-    // down/up/键盘/releaseAll 只走可靠有序通道，未 open 时丢弃，不回退不可靠通道。
+    // 建连瞬间 dc 未 open 直接丢弃，绝不回退到无序不重传的移动通道：
+    // 菜单交互依赖 move 连续送达更新 hover，丢包会让右键菜单/托盘菜单点不中。
     sendMessage(dc, data)
 }
 
-// 移动通道积压超过阈值时丢弃随后到达的坐标，过期位置无需重传。
-// 发送失败按 3 秒限流上报，避免高频失败刷屏。
+// 可靠通道积压超过阈值时只丢弃过期的移动/滚轮，按键与心跳继续排队送达。
+// 按消息类型判断而非通道标签，避免把所有事件塞进同一通道时背压失效。
 const SEND_BACKPRESSURE_BYTES = 512 * 1024
+const DISPOSABLE_TYPES = new Set(['move', 'wheel'])
 let lastSendErrorAt = 0
 
 /**
  * 通用数据通道发送：对象序列化为 JSON，仅在 open 状态写入通道。
- * 移动通道积压超过阈值时丢弃随后到达的坐标，控制消息保持送达；
+ * 积压超过阈值时丢弃过期移动/滚轮，按键与心跳保持送达；
  * 序列化与写入失败的日志按 3 秒限流。
  * @param {RTCDataChannel} channel
  * @param {string|object} data
@@ -890,8 +882,13 @@ function sendMessage(channel, data) {
     if (!channel || channel.readyState !== 'open') return
     try {
         if (typeof channel.bufferedAmount === 'number' &&
-            channel.bufferedAmount > SEND_BACKPRESSURE_BYTES &&
-            channel.label === CH_MOVE) return
+            channel.bufferedAmount > SEND_BACKPRESSURE_BYTES) {
+            let evt = data
+            if (typeof data === 'string') {
+                try { evt = JSON.parse(data) } catch (e) { evt = null }
+            }
+            if (evt && DISPOSABLE_TYPES.has(evt.t)) return
+        }
         const msg = typeof data === 'string' ? data : JSON.stringify(data)
         channel.send(msg)
     } catch (err) {

@@ -566,9 +566,9 @@ async function runSuite() {
             r.sandbox.rtcDcSendMessage({t: 'kd', c: 'KeyA', s: 3})
             ok(routed.length === 3 && routed[2][0] === 'ctrl', '键盘事件走可靠控制通道')
             r.sandbox.rtcDcSendMessage({t: 'move', qx: 100, qy: 200, s: 4})
-            ok(routed.length === 4 && routed[3][0] === 'move', '移动事件走不可靠通道，不挤压控制队列')
+            ok(routed.length === 4 && routed[3][0] === 'ctrl', '移动事件走可靠通道，菜单 hover 不丢')
             r.sandbox.rtcDcSendMessage({t: 'wheel', dy: 120, s: 5})
-            ok(routed.length === 5 && routed[4][0] === 'move', '滚轮事件走不可靠通道')
+            ok(routed.length === 5 && routed[4][0] === 'ctrl', '滚轮事件走可靠通道')
             // 控制通道未 open 时一律丢弃，绝不把 down/up 退到无序不可靠通道
             ctrl.readyState = 'connecting'
             move.readyState = 'open'
@@ -2363,11 +2363,11 @@ async function runSuite() {
         r.setDc(ctrl)
         r.setDcMove(move)
         r.sandbox.rtcDcSendMessage({t: 'move', qx: 1, qy: 2, s: 1})
-        ok(routed.length === 1 && routed[0][0] === 'move' && typeof routed[0][1] === 'string',
-            '移动对象输入经不可靠通道发送并只在写入时序列化')
-        ok(/function rtcDcSendMessage\(data\)[\s\S]{0,260}?JSON\.parse/.test(rtcCode) &&
-            /LOSSY_TYPES\.has\(evt\.t\)/.test(rtcCode),
-            '发送路径按类型分流，移动/滚轮进不可靠通道')
+        ok(routed.length === 1 && routed[0][0] === 'ctrl' && typeof routed[0][1] === 'string',
+            '移动对象输入经可靠通道发送并只在写入时序列化')
+        ok(!/function rtcDcSendMessage\(data\)[\s\S]{0,260}?JSON\.parse/.test(rtcCode) &&
+            /DISPOSABLE_TYPES\.has\(evt\.t\)/.test(rtcCode),
+            '发送路径按类型背压，积压时只丢移动/滚轮')
 
         // 可靠通道堆积时不追加移动消息，控制消息保持送达
         const congested = {label: 'mwfh-move', readyState: 'open', bufferedAmount: 600 * 1024,
@@ -3105,7 +3105,7 @@ async function runSuite() {
     {
         const fsAA = require('node:fs')
         const pathAA = require('node:path')
-        const LOSSY_AA = new Set(['move', 'wheel'])
+        const LOSSY_AA = new Set()
 
         // 用真实 monitor.js 采集一次"单击带微动"，按项目分流规则送入两条通道。
         function runClickReplay(upFirst) {
@@ -3197,8 +3197,8 @@ async function runSuite() {
         }
 
         const normal = runClickReplay(false)
-        ok(normal.ctrlCh.length === 2 && normal.moveCh.length === 2,
-            '真实采集把按键送可靠通道、移动送不可靠通道',
+        ok(normal.ctrlCh.length === 4 && normal.moveCh.length === 0,
+            '真实采集把全部键鼠事件送可靠通道，菜单 hover 与点击不丢',
             `ctrl=${normal.ctrlCh.length} move=${normal.moveCh.length}`)
         ok(normal.cursors.length === 3 &&
             normal.cursors[0].x === 480 && normal.cursors[0].y === 270 &&
@@ -3217,9 +3217,8 @@ async function runSuite() {
 
         const reorder = runClickReplay(true)
         ok(reorder.sends.length === normal.sends.length &&
-            reorder.cursors.length === 1 &&
-            reorder.cursors[0].x === 480 && reorder.cursors[0].y === 270,
-            '端到端乱序：控制事件先到时 down 补位保证落点，过期 move 被丢弃',
+            reorder.cursors.length === normal.cursors.length,
+            '端到端乱序：控制事件先到仍只注入纯按键，move 后到继续更新位置',
             `reorder=${reorder.sends.length}/${JSON.stringify(reorder.cursors)} normal=${normal.sends.length}`)
     }
 
