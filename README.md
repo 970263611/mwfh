@@ -85,7 +85,7 @@ npm run dev-uos
 
 传输侧：坐标量化为 `0..65535` 整数（`qx/qy`），1920 宽下每级 0.029px；移动采用尾随节流（默认约 83fps，窗口内只发末次坐标），每个事件带单调序号 `s` 防止乱序回退。重放热路径复用归一化坐标、量化像素与 macOS 最近落点对象，Windows 扫描码按虚拟键缓存，显示参数未变化时跳过物理像素重算。DataChannel 拆为两条：**控制通道**（点击/按键/心跳/释放）`ordered:true` 可靠有序，必达且不乱序；**移动通道**（移动/滚轮）`ordered:false, maxRetransmits:0` 无序不可靠，过期包直接丢弃。移动通道未 open 时首个移动退回控制通道。切勿把 `ordered:true` 与 `maxRetransmits:0` 混用——丢包后有序通道队头阻塞，SCTP 缓冲堆积会导致点击失效与画面卡顿。被控端窗口最小化后 Chromium 会节流隐藏页面的定时器，心跳轮询（500ms 检测 / 10 秒超时，握手宽限 15 秒）被拖慢，对方断开后本机感知不到：启动时关闭后台定时器节流与渲染器后台化，心跳同时走控制与移动两条通道，ICE 瞬时断开复查宽限 15 秒，并在控制通道 `onclose` 时立即触发统一断连，不依赖轮询；通道 `error` 事件在 Chromium 中常无 `message` 字段，按关联错误与事件类型输出可读原因并同样走统一断连，日志不再出现 undefined；被控断开用遮罩状态做幂等，`bye`、心跳超时、通道关闭、通道出错多路触发只清理一次。屏幕采集限制 30fps 降低编码压力。画质与延迟：采集按 `width:3840 / height:2160` 请求原生 4K（不再把 4K/Retina 屏降采样到 2560×1440），编码 `contentHint=detail` 保文字细节、`maxBitrate=20Mbps` 为天花板、`minBitrate=0` 让弱网码率能下调、`degradationPreference=balanced` 弱网同时降分辨率与帧率（不再死守分辨率产生大帧堆积）。编码参数不与 `degradationPreference` 同时下发 `scaleResolutionDownBy` / `maxFramerate`，采集端已按 30fps 约束，这两个字段无需重复下发。下发前按白名单重建参数对象，剔除 `getParameters()` 带回的 `ssrc` / `rid` / `transactionId` 等只读字段——原样回传会触发 Chromium 的 `Read-only field modified in setParameters()`，码率与降级策略全部写不进去；自适应降档共用同一白名单，避免「日志显示降档、码率实际没变」。完整参数仍被拒时自动降级为只下发码率，核心设置不受影响。文字为小请求，10 秒未响应即放弃该节点，失败日志写明等待时长并区分超时（对方在线状态与地址端口）和 403（通讯密钥）两类排查方向，不影响其他节点广播。接收端同时把远端视频轨道的 `playoutDelayHint` 与 Chromium 接收器的 `jitterBufferTarget` 设为 0，抖动时直接取最新帧而不缓冲积压。发送端每 2 秒读 `getStats`：除实测发送速率与 RTT 外，还取编码器的 `qualityLimitationReason=bandwidth` 与远程丢包率 `fractionLost` 作为拥塞信号——编码器明确报告带宽受限时单轮降档，其余信号累计两轮；带宽估计 `availableOutgoingBitrate` 用于判断升回时机，降档后留 8 秒冷却避免码率在临界点震荡，下限 1.5Mbps。画面静止时编码输出本就很少，不会据此误判带宽不足。发送热路径对对象输入只序列化一次，可靠控制通道待发字节超过 512KB 时跳过追加移动消息而控制消息保持送达，通道写入异常按 3 秒限流。这样键鼠走 SCTP 小包始终跟手，画面延迟稳定在亚秒级。编码参数写入成功不记日志，码率调整与浏览器拒绝只写追踪面板，不打印 console/F12。
 
-Windows 用 `SendInput` 注入，采用 nut.js 的成熟模型：每个事件只发一条 INPUT，移动是 `MOVE|ABSOLUTE` 绝对定位，按键是纯 down/up，不插补位 MOVE。原因是按键里插 MOVE 会让 Windows 把一次点击当成「按下→移动→抬起」的拖拽序列，Explorer 的桌面与任务栏进入拖拽态后左键卡住；nut.js 单通道可靠模型无此问题。因此所有键鼠事件改走可靠有序通道，move 不丢包，落点由独立 move 事件保证。批量、抖动、锚点回拉、窗口激活也已移除——`SetForegroundWindow`/`AttachThreadInput` 是同步 FFI，阻塞主进程会拖慢心跳触发自动断连。注入失败时保留 pressedButtons/pressedAt 不清除，让 8 秒看门狗重试释放，避免系统层残留按下态永久卡死；重试成功后再清空状态。主控端 `mouseup` 视频外释放时沿用缓存坐标，无坐标则保持原位。INPUT 缓冲与 `GetSystemMetrics` 结果在会话内复用；`x64` 下 dwExtraInfo 写在 union+24。
+Windows 用 `SendInput` 注入，采用 nut.js 的成熟模型：每个事件只发一条 INPUT，移动是 `MOVE|ABSOLUTE` 绝对定位，按键是纯 down/up。坐标换算与 nut.js/libnut 一致：`ceil(物理像素 * 65536 / 屏幕尺寸)`，桌面图标、任务栏、托盘的 hit-test 落在正确像素。按下与抬起各补一次 MOVE——主控端 minDelta 会过滤微小位移，补位保证按键落在主控端看到的位置；MOVE 在按键之前发出，不构成 Windows 拖拽序列。批量、抖动、锚点回拉、窗口激活也已移除——`SetForegroundWindow`/`AttachThreadInput` 是同步 FFI，阻塞主进程会拖慢心跳触发自动断连。注入失败时保留 pressedButtons/pressedAt 不清除，让 8 秒看门狗重试释放，避免系统层残留按下态永久卡死；重试成功后再清空状态。INPUT 缓冲与 `GetSystemMetrics` 结果在会话内复用；`x64` 下 dwExtraInfo 写在 union+24。
 
 建连侧：ICE 静默 200ms / 最长 1200ms 结束收集；不配置公网 STUN（节点走局域网 HTTP 发现、公网走 IPv6 直连，两者靠 host 候选即可），避免 Docker/VMware 的 bridge100 虚拟网卡在私网/ULA 地址上 STUN binding 超时刷屏；候选池为 0 不预建。收集时过滤 loopback、link-local、ULA IPv6（`fda2:` 等）候选，只把物理网卡与公网地址发给对端，杜绝 ICE 选中虚拟网卡链路导致「视频通但控制失效」；过滤数量写进追踪日志。被控端收到请求即预热注入器并显示提示，不等系统选屏弹窗；心跳检测周期 500ms、超时 10 秒、握手宽限 15 秒，控制与移动通道同时发送。
 
@@ -119,11 +119,11 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS \
 单一测试入口 `test.js`，纯 Node 运行，无需 GUI、无需额外参数：
 
 ```bash
-node test.js                           # 全部自动化断言（429 项）
+node test.js                           # 全部自动化断言（431 项）
 node tools/verify-native-capture.js    # 真机验证原生无光标采集帧链路
 ```
 
-自动化断言按模块分组，共 429 项：
+自动化断言按模块分组，共 431 项：
 
 - **A 参数解析**：`--key=value` / `--key value` / 无值开关 / 畸形参数
 - **B 工具函数**：地址补协议头、`getMac()`
@@ -151,11 +151,11 @@ node tools/verify-native-capture.js    # 真机验证原生无光标采集帧链
 - **T 日志规范**：五类 scope 在两端日志模块统一映射、生产源码零 console 输出、启动过程与信令/编码等内部细节零残留、失败文案为面向使用者的中文口语
 - **U 界面呈现**：低饱和统一色板与柔深全屏遮罩、观看端控制条默认透明不遮挡且静止自动收起、被控端玻璃提示卡片、日志级别圆点标识、图标全部内联 SVG、拖拽高亮跟随主题变量
 - **V 被控端点击持续可用**：按键看门狗 8 秒超时自动释放残留按下态（含真实定时器行为验证）、抬起事件无门控兜住失焦复位、注入事件直接播放无光标判定
-- **W 任务栏/桌面点击**：Windows 回归 nut.js 纯事件模型（真实 mock 验证每条 SendInput 只注入一个 INPUT、按键无 MOVE/ABSOLUTE 标志、按键不插补位 MOVE、SendInput 失败保留按下态且看门狗重试成功后清空、抖动/窗口激活/锚点/启动清键态全部移除）、up 携带最后有效画面坐标、无 Sleep、INPUT 缓冲与屏幕尺寸缓存复用；macOS 光标直接 warp 到真实目标（含 Dock）不做钳制、点击事件坐标取 lastPos（含真实 warp 断言）
+- **W 任务栏/桌面点击**：Windows 回归 nut.js 纯事件模型（真实 mock 验证每条 SendInput 只注入一个 INPUT、按键无 MOVE/ABSOLUTE 标志、按键前补位保证 hit-test 精确、坐标用 nut.js ceil(px*65536/w)、SendInput 失败保留按下态且看门狗重试成功后清空、抖动/窗口激活/锚点/启动清键态全部移除）、up 携带最后有效画面坐标、无 Sleep、INPUT 缓冲与屏幕尺寸缓存复用；macOS 光标直接 warp 到真实目标（含 Dock）不做钳制、点击事件坐标取 lastPos（含真实 warp 断言）
 - **Y 原生无光标采集**：macOS `showsCursor=false` 从源头关光标、helper 编译为可执行文件、stdout 跨 chunk 帧拼接、IPC Buffer 零拷贝、canvas captureStream 生成视频轨、失败回退 getDisplayMedia、断开时释放 blob URL 并回收 helper
 - **Z 本地抓屏后端**：三端按平台分派；Windows `BITMAPINFO` 32bpp + 负高度、`GetDIBits` 输出 BGRA；Linux 用真实 koffi 从 XImage 偏移读 depth/bytesPerLine、BGR→BGRA 转换含 alpha=255、多像素按行步进无越界；`available` 三端判定；`stop` 回收 helper、定时器与抓屏器
 - **X 断开即时感知与点击兜底**：禁用隐藏窗口的定时器节流、控制通道 onclose 立即触发统一断连、被控断开幂等只清理一次；Windows 按键是单条 SendInput 的纯按键（无同步 Sleep）、看门狗释放残留按键、复用 INPUT 缓冲与屏幕尺寸缓存
-- **AA 点击全链路端到端回放**：真实 `monitor.js` 采集一次单击带微动，全部事件送入可靠通道，再喂给真实 `input.js` 注入并解析 SendInput 的每条 INPUT；断言序列为 MOVE → DOWN → MOVE → UP、按键前后无 MOVE 插入、抬起后不再追加移动，并覆盖控制事件先到的乱序场景
+- **AA 点击全链路端到端回放**：真实 `monitor.js` 采集一次单击带微动，全部事件送入可靠通道，再喂给真实 `input.js` 注入并解析 SendInput 的每条 INPUT；断言序列为 MOVE → 补位MOVE → DOWN → MOVE → 补位MOVE → UP、按键前补位精确、抬起后不再追加移动，并覆盖控制事件先到的乱序场景
 
 测试通过 mock 加载项目真实模块，不修改产品代码、不产生持久化副作用，可放心在每次改动后重复运行。
 

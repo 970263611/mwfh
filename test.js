@@ -200,11 +200,11 @@ async function runSuite() {
         player.play({t: 'move', qx: q(0.8), qy: q(0.8), s: 202})
         player.play({t: 'up', b: 0, qx: q(0.8), qy: q(0.8), s: 203})
         const added = positions.slice(posBefore)
-        ok(added.length === 1, '按键不插 MOVE，只有 move 事件产生一次定位', `新增${added.length}次`)
-        ok(added[0].x === 1536 && added[0].y === 864,
-            '拖动由可靠 move 事件定位，抬起点与光标一致', JSON.stringify(added))
+        ok(added.length === 3, '按下补位、拖动、抬起补位共三次定位', `新增${added.length}次`)
+        ok(added[0].x === 192 && added[0].y === 108,
+            '按下补位到按下坐标，任务栏/桌面图标 hit-test 精确', JSON.stringify(added))
         ok(last().x === 1536 && last().y === 864,
-            '抬起后光标停在抬起位置，不被按键 MOVE 拉回', JSON.stringify(last()))
+            '抬起补位后光标回到主控端抬起位置，两端指针一致', JSON.stringify(last()))
     }
     player.play({t: 'wheel', dy: 200})
     ok(events.some(e => e[0] === 'wheel' && e[1] === 200), 'wheel 事件 deltaY 原样传入后端')
@@ -1045,8 +1045,9 @@ async function runSuite() {
             }
             const flowPlayer = new InputPlayer(flowBackend)
             flowPlayer.play(parsed)
-            ok(flowEvents.length === 1 && flowEvents[0][0] === 'down' && flowEvents[0][1] === 0,
-                '完整链路后只注入纯左键按下，按键里不插定位', JSON.stringify(flowEvents))
+            ok(flowEvents.some(e => e[0] === 'move' && e[1] === 480 && e[2] === 270) &&
+                flowEvents.some(e => e[0] === 'down' && e[1] === 0),
+                '完整链路后按下前先补位到 (480,270) 再纯左键按下', JSON.stringify(flowEvents))
             flowPlayer.destroy()
 
             // 6. 序号去重在跨序列化后仍然生效
@@ -2628,9 +2629,9 @@ async function runSuite() {
             '鼠标按键是纯 down/up 事件，不携带定位')
         ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(/.test(inputSrc),
             '位置缓存与同步 Sleep 已移除')
-        ok(!/this\.#move\(evt\.qx, evt\.qy\)\s*\n\s*this\.backend\.button\(btn, (true|false)\)/.test(inputSrc) &&
-            /if \(this\.backend\.button\(btn, (true|false)\) !== false\)/.test(inputSrc),
-            '按键不插补位 MOVE；注入失败保留按下态供看门狗重试')
+        ok(/this\.#move\(evt\.qx, evt\.qy\)\s*\n\s*if \(this\.backend\.button\(btn, true\) !== false\)/.test(inputSrc) &&
+            /this\.#move\(evt\.qx, evt\.qy\)\s*\n\s*if \(this\.backend\.button\(btn, false\) !== false\)/.test(inputSrc),
+            '按键前补位保证 hit-test 精确；注入失败保留按下态供看门狗重试')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -2675,42 +2676,47 @@ async function runSuite() {
                     const p = new P()
                     const ABS = 0x8000, MOVE = 0x0001, DOWN = 0x0002, UP = 0x0004
 
-                    // 按下：只有一条纯 LEFTDOWN，不插 MOVE（否则 Explorer 当拖拽卡住）
+                    // 按下：补位 MOVE + 纯 LEFTDOWN
                     calls.length = 0
                     p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
-                    ok(calls.length === 1 && calls[0].n === 1,
-                        '按下只发一条纯 LEFTDOWN，无补位 MOVE', JSON.stringify(calls.map(c => c.n)))
-                    const downBtn = calls[0].events[0]
+                    ok(calls.length === 2 && calls[0].n === 1 && calls[1].n === 1,
+                        '按下发补位 MOVE + 纯 LEFTDOWN 两条 INPUT', JSON.stringify(calls.map(c => c.n)))
+                    const [downMove, downBtn] = calls.map(c => c.events[0])
+                    ok((downMove.flags & ABS) !== 0 && (downMove.flags & MOVE) !== 0 &&
+                        Math.abs(downMove.dx - 21845) <= 2 && Math.abs(downMove.dy - 43690) <= 2,
+                        '补位 MOVE 精确定位到按下坐标', `move=${downMove.dx},${downMove.dy}`)
                     ok((downBtn.flags & DOWN) !== 0 && (downBtn.flags & ABS) === 0 &&
                         (downBtn.flags & MOVE) === 0,
-                        '按下无 MOVE/ABSOLUTE 标志，不触发拖拽序列')
+                        '第二条是纯 LEFTDOWN，MOVE 在按键之前不构成拖拽')
 
-                    // 抬起：只有一条纯 LEFTUP
+                    // 抬起：补位到抬起点 + 纯 LEFTUP
                     calls.length = 0
                     p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 2})
-                    ok(calls.length === 1 && calls[0].n === 1,
-                        '抬起只发一条纯 LEFTUP，无补位 MOVE')
-                    const upBtn = calls[0].events[0]
-                    ok((upBtn.flags & UP) !== 0 && (upBtn.flags & ABS) === 0 &&
-                        (upBtn.flags & MOVE) === 0,
-                        '抬起无 MOVE/ABSOLUTE 标志')
+                    ok(calls.length === 2 && calls[0].n === 1 && calls[1].n === 1,
+                        '抬起发补位 MOVE + 纯 LEFTUP 两条 INPUT')
+                    const [upMove, upBtn] = calls.map(c => c.events[0])
+                    ok(Math.abs(upMove.dx - 65502) <= 2 && Math.abs(upMove.dy - 65476) <= 2,
+                        '补位 MOVE 到主控端抬起位置（nut.js ceil 公式），两端指针不分离',
+                        `move=${upMove.dx},${upMove.dy}`)
+                    ok((upBtn.flags & UP) !== 0 && (upBtn.flags & ABS) === 0,
+                        '第二条是纯 LEFTUP')
 
                     // 鼠标移动仍由独立 move 事件绝对定位
                     calls.length = 0
                     p.play({t: 'move', qx: 32768, qy: 21845, s: 3})
                     ok(calls.length === 1 && (calls[0].events[0].flags & ABS) !== 0 &&
                         (calls[0].events[0].flags & MOVE) !== 0,
-                        'move 事件单独绝对定位，落点不依赖按键补位')
+                        'move 事件单独绝对定位')
 
-                    // 右键：纯 RIGHTDOWN / RIGHTUP
+                    // 右键：补位 + 纯 RIGHTDOWN / RIGHTUP
                     calls.length = 0
                     p.play({t: 'down', b: 2, qx: 32768, qy: 21845, s: 4})
-                    ok(calls.length === 1 && (calls[0].events[0].flags & 0x0008) !== 0,
-                        '右键按下是纯 RIGHTDOWN')
+                    ok(calls.length === 2 && (calls[1].events[0].flags & 0x0008) !== 0,
+                        '右键按下补位后是纯 RIGHTDOWN')
                     calls.length = 0
                     p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 5})
-                    ok(calls.length === 1 && (calls[0].events[0].flags & 0x0010) !== 0,
-                        '右键抬起是纯 RIGHTUP')
+                    ok(calls.length === 2 && (calls[1].events[0].flags & 0x0010) !== 0,
+                        '右键抬起补位后是纯 RIGHTUP')
                     p.destroy()
                 })
             } finally {
@@ -3181,10 +3187,11 @@ async function runSuite() {
         ok(normal.ctrlCh.length === 4 && normal.moveCh.length === 0,
             '真实采集把全部键鼠事件送入可靠通道，落点不丢',
             `ctrl=${normal.ctrlCh.length} move=${normal.moveCh.length}`)
-        ok(normal.sends.length === 4 &&
-            (normal.sends[0].flags & 0x8000) !== 0 && (normal.sends[1].flags & 0x0002) !== 0 &&
-            (normal.sends[2].flags & 0x8000) !== 0 && (normal.sends[3].flags & 0x0004) !== 0,
-            '端到端序列：MOVE → DOWN → MOVE → UP，按键前后无 MOVE 插入',
+        ok(normal.sends.length === 6 &&
+            (normal.sends[0].flags & 0x8000) !== 0 && (normal.sends[1].flags & 0x8000) !== 0 &&
+            (normal.sends[2].flags & 0x0002) !== 0 && (normal.sends[3].flags & 0x8000) !== 0 &&
+            (normal.sends[4].flags & 0x8000) !== 0 && (normal.sends[5].flags & 0x0004) !== 0,
+            '端到端序列：MOVE → 补位MOVE → DOWN → MOVE → 补位MOVE → UP，按键前补位',
             normal.sends.map(s => s.flags.toString(16)).join(','))
         const afterUp = normal.sends[normal.sends.findIndex(s => (s.flags & 0x0004) !== 0) + 1]
         ok(!afterUp || (afterUp.flags & 0x8000) === 0,

@@ -167,14 +167,13 @@ function createWinBackend(koffi) {
         return {w: cachedW, h: cachedH}
     }
 
-    /** 物理像素 → MOUSEEVENTF_ABSOLUTE 的 0..65535 归一化坐标（主屏） */
+    // 与 nut.js/libnut 的 CalculateAbsoluteCoordinates 一致：
+    // ceil(物理像素 * 65536 / 屏幕尺寸)。span 用屏幕尺寸而非 size-1。
     function normalize(px, py) {
         const {w, h} = metrics()
-        const spanX = Math.max(1, w - 1)
-        const spanY = Math.max(1, h - 1)
         return {
-            nx: Math.max(0, Math.min(65535, Math.round(px * 65535 / spanX))),
-            ny: Math.max(0, Math.min(65535, Math.round(py * 65535 / spanY)))
+            nx: Math.max(0, Math.min(65535, Math.ceil(px * 65536 / w))),
+            ny: Math.max(0, Math.min(65535, Math.ceil(py * 65536 / h)))
         }
     }
 
@@ -476,8 +475,10 @@ class RemoteInputReplayer {
                     break
                 case 'down': {
                     const btn = Number(evt.b) || 0
-                    // 纯按键事件：位置由可靠的 move 事件维护，按键里不插 MOVE，
-                    // 否则 Windows 会把「MOVE+DOWN」当成拖拽起点，桌面/任务栏卡住。
+                    // 主控端 minDelta 会过滤微小位移，move 事件可能停在目标前一两像素。
+                    // 按下前补一次精确定位，保证任务栏图标、桌面文件、托盘按钮的 hit-test
+                    // 落在主控端看到的位置。MOVE 在 DOWN 之前发，不构成拖拽序列。
+                    this.#move(evt.qx, evt.qy)
                     if (this.backend.button(btn, true) !== false) {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
@@ -486,8 +487,9 @@ class RemoteInputReplayer {
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    // 注入失败时保留按下态，让 8 秒看门狗重试释放；
-                    // 提前清除会让系统残留按下态永久卡住。
+                    // 抬起补位到主控端最后位置，两端指针一致。
+                    // 注入失败时保留按下态，让 8 秒看门狗重试释放，避免系统永久卡住。
+                    this.#move(evt.qx, evt.qy)
                     if (this.backend.button(btn, false) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
