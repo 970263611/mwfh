@@ -3044,6 +3044,64 @@ async function runSuite() {
             /function createLocalCapture\(\)/.test(capSrc),
             '三端抓屏器按平台分派，Windows 走 GDI、Linux 走 X11')
 
+        // Windows 菜单态抓屏：平时纯 SRCCOPY 源头无光标，菜单可见才叠加 CAPTUREBLT
+        {
+            const savedPlatform = process.platform
+            Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
+            const ops = []
+            let menuVisible = false
+            const user32 = {
+                func: (sig) => {
+                    if (/FindWindowA/.test(sig)) return () => menuVisible ? {h: 1} : null
+                    if (/IsWindowVisible/.test(sig)) return (h) => !!h && menuVisible
+                    if (/GetSystemMetrics/.test(sig)) return (i) => i === 0 ? 4 : 2
+                    if (/GetDC\b/.test(sig)) return () => ({dc: 1})
+                    if (/ReleaseDC/.test(sig)) return () => 1
+                    return () => 0
+                }
+            }
+            const gdi32 = {
+                func: (sig) => {
+                    if (/BitBlt/.test(sig)) return (dst, x, y, w, h, src, sx, sy, op) => { ops.push(op); return true }
+                    if (/GetDIBits/.test(sig)) return () => 2
+                    if (/CreateCompatibleDC|CreateCompatibleBitmap|SelectObject/.test(sig)) return () => ({o: 1})
+                    if (/DeleteObject|DeleteDC/.test(sig)) return () => true
+                    return () => 0
+                }
+            }
+            const savedSetInterval = global.setInterval
+            const savedClearInterval = global.clearInterval
+            let tick = null
+            global.setInterval = (fn) => { tick = fn; return 1 }
+            global.clearInterval = () => {}
+            try {
+                withMocks({
+                    koffi: {load: (name) => /user32/.test(name) ? user32 : gdi32},
+                    electron: {nativeImage: {createFromBitmap: () => ({toJPEG: () => Buffer.from([1])})}}
+                }, () => {
+                    delete require.cache[require.resolve('./src/control/native-capture')]
+                    const cap = require('./src/control/native-capture')
+                    cap.start(10)
+                    ok(typeof tick === 'function', 'Windows 抓屏定时器已启动')
+                    menuVisible = false
+                    tick()
+                    menuVisible = true
+                    tick()
+                    ok(ops.length === 2 && ops[0] === 0x00CC0020,
+                        '无菜单时 BitBlt 用纯 SRCCOPY，源头无光标', ops.map(o => o.toString(16)).join(','))
+                    ok(ops[1] === (0x00CC0020 | 0x40000000),
+                        '菜单可见时叠加 CAPTUREBLT，弹出菜单不再从画面消失',
+                        ops.map(o => o.toString(16)).join(','))
+                    cap.stop()
+                })
+            } finally {
+                global.setInterval = savedSetInterval
+                global.clearInterval = savedClearInterval
+                Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                delete require.cache[require.resolve('./src/control/native-capture')]
+            }
+        }
+
         // Windows：模拟 GDI 回填 BGRA 像素，验证 GetDIBits 缓冲与 BITMAPINFO 布局
         {
             const w = 4, h = 2

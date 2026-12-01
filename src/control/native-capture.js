@@ -73,6 +73,13 @@ function createWindowsCapture(koffi) {
     const GetDC = user32.func('void* GetDC(void* hwnd)')
     const ReleaseDC = user32.func('int ReleaseDC(void* hwnd, void* hdc)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int index)')
+    // 系统右键菜单、托盘菜单、tooltip 都属于 layered window，
+    // 纯 SRCCOPY 按 GDI 规则不抓它们，主控端看到的画面停在菜单弹出前，
+    // 后续点击全打在看不见的菜单上，表现为"右键后卡死"。
+    // #32768 是 Windows 菜单窗口类；仅在可见菜单存在时叠加 CAPTUREBLT，
+    // 平时仍用纯 SRCCOPY，保证源头无光标。
+    const FindWindowA = user32.func('void* FindWindowA(char* className, char* windowName)')
+    const IsWindowVisible = user32.func('bool IsWindowVisible(void* hwnd)')
     const CreateCompatibleDC = gdi32.func('void* CreateCompatibleDC(void* hdc)')
     const CreateCompatibleBitmap = gdi32.func('void* CreateCompatibleBitmap(void* hdc, int w, int h)')
     const SelectObject = gdi32.func('void* SelectObject(void* hdc, void* obj)')
@@ -82,6 +89,7 @@ function createWindowsCapture(koffi) {
     const DeleteDC = gdi32.func('bool DeleteDC(void* hdc)')
 
     const SRCCOPY = 0x00CC0020
+    const CAPTUREBLT = 0x40000000
     const width = Math.max(1, GetSystemMetrics(0))
     const height = Math.max(1, GetSystemMetrics(1))
     const screenDC = GetDC(null)
@@ -103,7 +111,14 @@ function createWindowsCapture(koffi) {
         width,
         height,
         grab() {
-            BitBlt(memDC, 0, 0, width, height, screenDC, 0, 0, SRCCOPY)
+            // 菜单可见时叠加 CAPTUREBLT 抓 layered window；平时保持纯 SRCCOPY 源头无光标。
+            // FindWindowA 失败返回 0，IsWindowVisible 对 0 句柄返回 false，按无菜单处理。
+            let op = SRCCOPY
+            try {
+                const menu = FindWindowA('#32768', null)
+                if (menu && IsWindowVisible(menu)) op = SRCCOPY | CAPTUREBLT
+            } catch (e) { /* 菜单探测失败按无菜单抓屏 */ }
+            BitBlt(memDC, 0, 0, width, height, screenDC, 0, 0, op)
             GetDIBits(memDC, bitmap, 0, height, pixels, bmi, 0)
             return pixels
         },
