@@ -110,15 +110,13 @@ function wheelSteps(dy) {
 // ========== 三端 FFI 后端 ==========
 
 /**
- * Windows：SendInput 注入。按键先独立绝对定位到锚点，再发纯按键事件，
- * 让桌面、任务栏等 Shell 窗口按正常鼠标序列处理点击。
+ * Windows：SendInput 注入。光标位置由独立的 MOVE|ABSOLUTE 事件维护，
+ * 按键只发纯 down/up，不携带 MOVE，也不做回拉与延迟。
  * INPUT 结构按偏移写入 Buffer，避免注册 koffi 结构体造成类型冲突。
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
-    const kernel32 = koffi.load('kernel32.dll')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
-    const Sleep = kernel32.func('void Sleep(uint32 ms)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
@@ -204,15 +202,10 @@ function createWinBackend(koffi) {
             const {nx, ny} = normalize(x, y)
             return sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
         },
-        // 先绝对定位到锚点，再发不带 MOVE 的纯按键，兼容桌面和任务栏点击
-        button: (btn, down, px, py) => {
+        // 纯按键事件：光标位置由 move 事件维护，按键不做定位或回拉
+        button: (btn, down) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             const flag = down ? pair[0] : pair[1]
-            if (Number.isFinite(px) && Number.isFinite(py)) {
-                const {nx, ny} = normalize(px, py)
-                sendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)
-                Sleep(5)
-            }
             return sendMouse(flag, 0, 0, 0)
         },
         wheel: (dy) => {
@@ -401,9 +394,7 @@ class RemoteInputReplayer {
         this.pressedKeys = new Set()
         this.pressedButtons = new Set()
         this.pressedAt = new Map()           // 键/按钮 → 按下时刻，用于看门狗识别残留按下态
-        this.buttonAnchor = new Map()        // 按钮 → 按下时的物理像素，抬起必须在同一点释放捕获
-        this.pointer = {px: 0, py: 0}        // 最近一次有效目标位置，释放后恢复两端指针同步
-        this.hasPointer = false
+        this.buttonAnchor = new Map()        // 按钮 → 按下像素，抬起须回到此点释放 Explorer 捕获
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -460,19 +451,11 @@ class RemoteInputReplayer {
         return this.pixel
     }
 
-    #track(qx, qy) {
-        if (qx === undefined || qy === undefined) return false
-        const {px, py} = this.#toPixel(qx, qy)
-        this.pointer.px = px
-        this.pointer.py = py
-        this.hasPointer = true
-        return true
-    }
-
     #move(qx, qy) {
-        if (!this.#track(qx, qy)) return
+        if (qx === undefined || qy === undefined) return
+        const {px, py} = this.#toPixel(qx, qy)
         try {
-            this.backend.move(this.pointer.px, this.pointer.py)
+            this.backend.move(px, py)
         } catch (err) {
             // 单次定位失败不影响后续事件，跳过即可
         }
@@ -509,23 +492,29 @@ class RemoteInputReplayer {
                     this.#move(evt.qx, evt.qy)
                     break
                 case 'down': {
-                    this.#track(evt.qx, evt.qy)
+                    // 先定位到按下点再发纯按键，并记下按下像素供抬起时同点释放。
+                    this.#move(evt.qx, evt.qy)
                     const btn = Number(evt.b) || 0
-                    // 记下按下落点：主控端 up 不带坐标，抬起必须回到同一点注入，
-                    // 否则按下窗口拿到 SetCapture 却收不到 WM_LBUTTONUP，捕获残留会把
-                    // 后续所有点击锁死在该窗口（Windows 上表现为"点击不生效"）。
                     this.buttonAnchor.set(btn, {px: this.pixel.px, py: this.pixel.py})
-                    this.backend.button(btn, true, this.pixel.px, this.pixel.py)
+                    this.backend.button(btn, true)
                     this.pressedButtons.add(btn)
                     this.pressedAt.set('b' + btn, Date.now())
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
-                    const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
-                    this.backend.button(btn, false, anchor.px, anchor.py)
-                    if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
-                    else if (this.hasPointer) this.backend.move(this.pointer.px, this.pointer.py)
+                    // 单击时 down/up 必须落在同一坐标：Explorer 窗口在 down 拿到 SetCapture，
+                    // 若 up 落到别处，按下窗口收不到同点 WM_LBUTTONUP，捕获残留使后续点击全废。
+                    // 因此先回按下锚点释放，再定位到抬起坐标，使两端指针跟随主控端。
+                    const anchor = this.buttonAnchor.get(btn)
+                    if (anchor) {
+                        this.backend.move(anchor.px, anchor.py)
+                        this.backend.button(btn, false)
+                        if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
+                    } else {
+                        if (evt.qx !== undefined && evt.qy !== undefined) this.#move(evt.qx, evt.qy)
+                        this.backend.button(btn, false)
+                    }
                     this.buttonAnchor.delete(btn)
                     this.pressedButtons.delete(btn)
                     this.pressedAt.delete('b' + btn)
@@ -591,12 +580,11 @@ class RemoteInputReplayer {
             try { this.backend.key(code, false) } catch (e) { /* 忽略释放异常 */ }
         }
         for (const btn of this.pressedButtons) {
-            // 看门狗兜底释放也用按下锚点，避免残留捕获（同 up 分支）。
-            const anchor = this.buttonAnchor.get(btn) || {px: this.pixel.px, py: this.pixel.py}
-            try { this.backend.button(btn, false, anchor.px, anchor.py) } catch (e) { /* 忽略释放异常 */ }
-        }
-        if (this.hasPointer) {
-            try { this.backend.move(this.pointer.px, this.pointer.py) } catch (e) { /* 忽略恢复异常 */ }
+            const anchor = this.buttonAnchor.get(btn)
+            try {
+                if (anchor) this.backend.move(anchor.px, anchor.py)
+                this.backend.button(btn, false)
+            } catch (e) { /* 忽略释放异常 */ }
         }
         this.pressedKeys.clear()
         this.pressedButtons.clear()

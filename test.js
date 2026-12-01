@@ -199,9 +199,13 @@ async function runSuite() {
         player.play({t: 'down', b: 0, qx: q(0.1), qy: q(0.1), s: 201})
         player.play({t: 'move', qx: q(0.8), qy: q(0.8), s: 202})
         player.play({t: 'up', b: 0, qx: q(0.8), qy: q(0.8), s: 203})
-        ok(positions.length - posBefore === 2, '拖动与抬起各定位一次，按下由按键事件定位', `新增${positions.length - posBefore}次`)
+        const added = positions.slice(posBefore)
+        ok(added.length === 4, '按下、拖动、抬起回锚、抬起同步共四次定位', `新增${added.length}次`)
+        ok(added[0].x === 192 && added[0].y === 108 &&
+            added[2].x === added[0].x && added[2].y === added[0].y,
+            '抬起先回到按下锚点，与按下同点释放 Explorer 捕获', JSON.stringify(added))
         ok(last().x === 1536 && last().y === 864,
-            '抬起后光标回到主控端抬起位置，两端指针不分离', JSON.stringify(last()))
+            '抬起同步后光标回到主控端抬起位置，两端指针不分离', JSON.stringify(last()))
     }
     player.play({t: 'wheel', dy: 200})
     ok(events.some(e => e[0] === 'wheel' && e[1] === 200), 'wheel 事件 deltaY 原样传入后端')
@@ -1036,14 +1040,14 @@ async function runSuite() {
             const flowEvents = []
             const flowBackend = {
                 move: (x, y) => flowEvents.push(['move', x, y]),
-                button: (b, d, px, py) => flowEvents.push([d ? 'down' : 'up', b, px, py]),
+                button: (b, d) => flowEvents.push([d ? 'down' : 'up', b]),
                 wheel: (dy) => flowEvents.push(['wheel', dy]),
                 key: (c, d) => { flowEvents.push([d ? 'kd' : 'ku', c]); return true }
             }
             const flowPlayer = new InputPlayer(flowBackend)
             flowPlayer.play(parsed)
-            ok(flowEvents.some(e => e[0] === 'down' && e[1] === 0 && e[2] === 480 && e[3] === 270),
-                '完整链路后按下落在 (480,270)', JSON.stringify(flowEvents))
+            ok(flowEvents.some(e => e[0] === 'move' && e[1] === 480 && e[2] === 270),
+                '完整链路后按下前先定位到 (480,270)', JSON.stringify(flowEvents))
             ok(flowEvents.some(e => e[0] === 'down' && e[1] === 0), '完整链路后左键按下')
             flowPlayer.destroy()
 
@@ -2615,32 +2619,32 @@ async function runSuite() {
     {
         const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
 
-        // --- Windows：SendInput 绝对坐标 + down/up 同点锚定，消除 SetCapture 残留 ---
+        // --- Windows：光标由 MOVE 维护，按键纯 down/up，无 Sleep/锚点回拉 ---
         ok(/SendInput\(/.test(inputSrc) && /MOUSEEVENTF_ABSOLUTE/.test(inputSrc),
             'Windows 用 SendInput + 绝对坐标做移动，定位一次完成')
         ok(!/\bSetCursorPos\s*=|user32\.func\([^)]*SetCursorPos/.test(inputSrc),
             '不再声明 SetCursorPos + 无坐标 mouse_event 的两次调用组合（消除 hit-test 竞态）')
+        ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(|kernel32/.test(inputSrc),
+            '位置缓存与同步 Sleep 已移除')
         ok(/buttonAnchor/.test(inputSrc) && /this\.buttonAnchor\.set\(btn/.test(inputSrc) &&
             /this\.buttonAnchor\.get\(btn\)/.test(inputSrc) && /this\.buttonAnchor\.clear\(\)/.test(inputSrc),
             'down/up 用同一按下锚点，抬起与看门狗兜底都回到落点释放捕获')
-        ok(/button: \(btn, down, px, py\)/.test(inputSrc) &&
-            /sendMouse\(MOUSEEVENTF_MOVE \| MOUSEEVENTF_ABSOLUTE, nx, ny, 0\)/.test(inputSrc) &&
-            /Sleep\(5\)/.test(inputSrc) &&
+        ok(/button: \(btn, down\) =>/.test(inputSrc) &&
             /sendMouse\(flag, 0, 0, 0\)/.test(inputSrc),
-            '按键先独立绝对定位再发纯按键，兼容桌面与任务栏点击')
-        ok(/this\.backend\.button\(btn, true, this\.pixel\.px, this\.pixel\.py\)/.test(inputSrc) &&
-            /this\.backend\.button\(btn, false, anchor\.px, anchor\.py\)/.test(inputSrc),
-            'down 传真实落点、up 传按下锚点，两事件命中同一窗口')
+            '按键是纯 SendInput，不携带 MOVE/ABSOLUTE')
+        ok(/this\.buttonAnchor\.set\(btn[\s\S]{0,200}?this\.backend\.button\(btn, true\)/.test(inputSrc) &&
+            /this\.backend\.move\(anchor\.px, anchor\.py\)/.test(inputSrc) &&
+            /this\.backend\.button\(btn, false\)/.test(inputSrc),
+            'down 记锚点后纯按下；up 先回锚点释放，再定位到抬起点')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
             '主控端 up 携带最后有效画面坐标')
-        ok(/if \(evt\.qx !== undefined && evt\.qy !== undefined\) this\.#move\(evt\.qx, evt\.qy\)/.test(inputSrc) &&
-            /else if \(this\.hasPointer\) this\.backend\.move\(this\.pointer\.px, this\.pointer\.py\)/.test(inputSrc) &&
-            /if \(this\.hasPointer\)[\s\S]{0,160}?this\.backend\.move\(this\.pointer\.px, this\.pointer\.py\)/.test(inputSrc),
-            '抬起与看门狗释放后恢复最近目标位置')
+        ok(/if \(evt\.qx !== undefined && evt\.qy !== undefined\) this\.#move\(evt\.qx, evt\.qy\)/.test(inputSrc),
+            '带坐标抬起定位到主控端最后位置，两端指针不分离')
 
-        // 真实后端：注入 down 后紧跟任意 move，再 up；up 仍应落在 down 的绝对坐标
+        // 真实后端：down 先定位再纯按下；move 独立定位；up 定位到抬起点再纯抬起。
+        // 全程无 Sleep、无锚点回拉，按键事件不含 MOVE/ABSOLUTE。
         {
             const savedPlatform = process.platform
             const savedArch = process.arch
@@ -2672,51 +2676,31 @@ async function runSuite() {
                     delete require.cache[require.resolve('./src/control/input')]
                     const P = require('./src/control/input').InputPlayer
                     const p = new P()
-                    // down 用非对称坐标（避免 dx=dy 掩盖字段偏移错误），随后高频 move 甩到左上角，再 up
+                    const ABS = 0x8000, MOVE = 0x0001, DOWN = 0x0002, UP = 0x0004
+                    // 非对称坐标验证字段偏移：down(21845,43690) → move(0,0) → up(21845,43690)
                     p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 1})
                     p.play({t: 'move', qx: 0, qy: 0, s: 2})
-                    p.play({t: 'up', b: 0, s: 3})
-                    const ABS = 0x8000, MOVE = 0x0001, DOWN = 0x0002, UP = 0x0004
+                    p.play({t: 'up', b: 0, qx: 21845, qy: 43690, s: 3})
                     const absMoves = sends.filter(s => (s.flags & ABS) !== 0 && (s.flags & MOVE) !== 0 &&
                         (s.flags & DOWN) === 0 && (s.flags & UP) === 0)
                     const downSend = sends.find(s => (s.flags & DOWN) !== 0)
                     const upSend = sends.find(s => (s.flags & UP) !== 0)
-                    const downMove = absMoves[0]
-                    const highMove = absMoves[1]
-                    const upAnchor = absMoves[2]
-                    ok(downSend && upSend && downMove && highMove && upAnchor,
-                        '移动与按键拆成独立 SendInput')
-                    ok((downSend.flags & ABS) === 0 && (upSend.flags & ABS) === 0,
-                        '按键事件是纯按键，不带 MOVE/ABSOLUTE')
-                    ok(Math.abs(downMove.dx - upAnchor.dx) <= 2 && Math.abs(downMove.dy - upAnchor.dy) <= 2,
-                        '抬起先回按下锚点释放捕获',
-                        `downMove=${downMove.dx},${downMove.dy} upAnchor=${upAnchor.dx},${upAnchor.dy}`)
-                    ok(highMove.dx === 0 && highMove.dy === 0 &&
-                        Math.abs(upAnchor.dx - highMove.dx) > 2,
-                        '中间高频移动与抬起锚点分离')
-                    ok(sends.length <= 6,
-                        '一次 down+move+up 加释放后复位的 SendInput 次数可控', `实际 ${sends.length} 次`)
-
-                    sends.length = 0
-                    p.play({t: 'down', b: 0, qx: 21845, qy: 43690, s: 10})
-                    p.play({t: 'move', qx: 65535, qy: 65535, s: 11})
-                    p.play({t: 'up', b: 0, qx: 65535, qy: 65535, s: 12})
-                    const absMoves2 = sends.filter(s => (s.flags & ABS) !== 0 && (s.flags & MOVE) !== 0 &&
-                        (s.flags & DOWN) === 0 && (s.flags & UP) === 0)
-                    const upSend2 = sends.find(s => (s.flags & UP) !== 0)
-                    const downMove2 = absMoves2[0]
-                    const upAnchor2 = absMoves2[2]
-                    const finalSend = sends[sends.length - 1]
-                    ok(upSend2 && (upSend2.flags & ABS) === 0, '带坐标抬起也是纯按键')
-                    ok(downMove2 && upAnchor2 &&
-                        Math.abs(downMove2.dx - upAnchor2.dx) <= 2 &&
-                        Math.abs(downMove2.dy - upAnchor2.dy) <= 2,
-                        '带坐标抬起仍先回锚点释放捕获',
-                        `upAnchor=${upAnchor2 ? upAnchor2.dx + ',' + upAnchor2.dy : 'none'}`)
-                    ok(finalSend !== upSend2 && Math.abs(finalSend.dx - 65535) <= 2 &&
-                        Math.abs(finalSend.dy - 65535) <= 2,
-                        '抬起后立即同步到主控端抬起位置，两端指针不分离',
-                        `final=${finalSend.dx},${finalSend.dy}`)
+                    ok(downSend && upSend && absMoves.length === 4,
+                        'down 定位、move、up 回锚、up 同步共四次 MOVE，按键两次', `MOVE=${absMoves.length}`)
+                    ok((downSend.flags & ABS) === 0 && (upSend.flags & ABS) === 0 &&
+                        (downSend.flags & MOVE) === 0 && (upSend.flags & MOVE) === 0,
+                        '按键是纯 SendInput，不带 MOVE/ABSOLUTE')
+                    // qx=21845/qy=43690 经量化→像素→归一化往返后为 21856/43730（约 0.3px 舍入）
+                    ok(Math.abs(absMoves[0].dx - 21856) <= 2 && Math.abs(absMoves[0].dy - 43730) <= 2,
+                        '按下前定位到按下坐标', `down=${absMoves[0].dx},${absMoves[0].dy}`)
+                    ok(absMoves[1].dx === 0 && absMoves[1].dy === 0, '中间 move 独立定位到左上角')
+                    ok(Math.abs(absMoves[2].dx - absMoves[0].dx) <= 2 &&
+                        Math.abs(absMoves[2].dy - absMoves[0].dy) <= 2,
+                        '抬起前先回按下锚点，与按下同点释放捕获',
+                        `anchor=${absMoves[2].dx},${absMoves[2].dy}`)
+                    ok(Math.abs(absMoves[3].dx - 21856) <= 2 && Math.abs(absMoves[3].dy - 43730) <= 2,
+                        '释放后再定位到抬起坐标，两端指针同步', `up=${absMoves[3].dx},${absMoves[3].dy}`)
+                    ok(sends.length === 6, '一次 down+move+up 恰好六次 SendInput，无 Sleep', `实际 ${sends.length} 次`)
                     p.destroy()
                 })
             } finally {
@@ -2813,10 +2797,10 @@ async function runSuite() {
             '注入器不再导出 parkCursor，新方案无需物理归位')
         ok(!/CLICK_RESHOW_MS|parkCursor|cursor\.forceHide/.test(sysSrc),
             '点击后无 park 与光标重隐残留')
-        ok(/button: \(btn, down, px, py\)/.test(inputSrc) &&
-            /sendMouse\(MOUSEEVENTF_MOVE \| MOUSEEVENTF_ABSOLUTE, nx, ny, 0\)/.test(inputSrc) &&
-            /sendMouse\(flag, 0, 0, 0\)/.test(inputSrc),
-            'Windows 按键先锚定绝对坐标再发纯按键，down/up 命中同一窗口释放捕获')
+        ok(/button: \(btn, down\) =>/.test(inputSrc) &&
+            /sendMouse\(flag, 0, 0, 0\)/.test(inputSrc) &&
+            !/Sleep\(|kernel32/.test(inputSrc),
+            'Windows 按键是纯 SendInput，无定位回拉与同步 Sleep')
         ok(/const inputBuf = Buffer\.alloc\(INPUT_SIZE\)/.test(inputSrc) &&
             /let cachedW = 0/.test(inputSrc) && /function metrics\(\)/.test(inputSrc),
             'Windows 复用 INPUT 缓冲并缓存屏幕尺寸，移动热路径不再反复跨 FFI 边界')
@@ -3034,6 +3018,115 @@ async function runSuite() {
         ok(/function stop\(\)/.test(capSrc) && /clearInterval\(timer\)/.test(capSrc) &&
             /localCapture\.close\(\)/.test(capSrc),
             'stop 同时回收 helper、定时器与本地抓屏器，避免句柄泄漏')
+    }
+
+    // ========== AA. Windows 点击全链路端到端回放（采集→分流注入→SendInput 字节流）==========
+    console.log('\n[AA] Windows 点击全链路端到端回放')
+    {
+        const fsAA = require('node:fs')
+        const pathAA = require('node:path')
+        const LOSSY_AA = new Set(['move', 'wheel'])
+
+        // 用真实 monitor.js 采集一次"单击带微动"，按项目分流规则送入两条通道。
+        function runClickReplay(upFirst) {
+            const monCode = fsAA.readFileSync(pathAA.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
+            const vh = {}, wh = {}
+            const ctrlCh = [], moveCh = []
+            const videoEl = {
+                videoWidth: 1920, videoHeight: 1080, focus() {},
+                getBoundingClientRect: () => ({left: 0, top: 0, width: 1280, height: 720}),
+                addEventListener: (t, h) => { vh[t] = h },
+                removeEventListener: (t) => { delete vh[t] }
+            }
+            const sandbox = {
+                window: {
+                    addEventListener: (t, h) => { wh[t] = h },
+                    removeEventListener: (t) => { delete wh[t] }
+                },
+                rtcDcSendMessage: (m) => { (LOSSY_AA.has(m.t) ? moveCh : ctrlCh).push(m) },
+                AppLog: {success() {}, error() {}, info() {}},
+                setTimeout, clearTimeout, Date, console
+            }
+            vm.createContext(sandbox)
+            vm.runInContext(monCode, sandbox)
+            sandbox.monitorStart(videoEl, 1920, 1080)
+            const fireMove = (x, y) => vh.mousemove({preventDefault() {}, clientX: x, clientY: y})
+            const fireDown = (x, y, b = 0) => vh.mousedown({preventDefault() {}, clientX: x, clientY: y, button: b})
+            const fireUp = (x, y, b = 0) => wh.mouseup({preventDefault() {}, clientX: x, clientY: y, button: b})
+            fireMove(320, 180)
+            fireDown(320, 180)
+            fireMove(340, 190)
+            fireUp(340, 190)
+            // destroy 会补发 releaseAll，这里先快照点击序列，避免混入统计
+            const ctrlSnapshot = ctrlCh.slice()
+            const moveSnapshot = moveCh.slice()
+
+            // 用真实 input.js 注入，逐条捕获 SendInput 解析出的 flags/dx/dy。
+            const sends = []
+            const user32 = {
+                func: (sig) => {
+                    if (/SendInput/.test(sig)) return (n, buf, size) => {
+                        sends.push({flags: buf.readUInt32LE(20), dx: buf.readInt32LE(8), dy: buf.readInt32LE(12)})
+                        return 1
+                    }
+                    if (/GetSystemMetrics/.test(sig)) return (i) => i === 0 ? 1920 : 1080
+                    if (/keybd_event/.test(sig)) return () => {}
+                    if (/MapVirtualKeyA/.test(sig)) return () => 0
+                    return () => 0
+                }
+            }
+            const savedPlatform = process.platform, savedArch = process.arch
+            Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
+            Object.defineProperty(process, 'arch', {value: 'x64', configurable: true})
+            let result
+            try {
+                withMocks({
+                    'electron': {screen: {getPrimaryDisplay: () => ({size: {width: 1920, height: 1080}, scaleFactor: 1})}},
+                    koffi: {load: () => user32, struct: () => {}}
+                }, () => {
+                    delete require.cache[require.resolve('./src/control/input')]
+                    const P = require('./src/control/input').InputPlayer
+                    const p = new P()
+                    if (upFirst) {
+                        // 可靠通道 down/up 先到，不可靠通道 move 后到（乱序）
+                        ctrlSnapshot.forEach(m => p.play(m))
+                        moveSnapshot.forEach(m => p.play(m))
+                    } else {
+                        // 正常按序号到达
+                        [...moveSnapshot, ...ctrlSnapshot].sort((a, b) => a.s - b.s).forEach(m => p.play(m))
+                    }
+                    p.destroy()
+                })
+            } finally {
+                Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+                Object.defineProperty(process, 'arch', {value: savedArch, configurable: true})
+                delete require.cache[require.resolve('./src/control/input')]
+                sandbox.monitorDestroy()
+            }
+            const DOWN = 0x0002, UP = 0x0004
+            const downIdx = sends.findIndex(s => (s.flags & DOWN) !== 0)
+            const upIdx = sends.findIndex(s => (s.flags & UP) !== 0)
+            const downPre = sends[downIdx - 1]
+            const upPre = sends[upIdx - 1]
+            return {ctrlCh: ctrlSnapshot, moveCh: moveSnapshot, sends, downPre, upPre}
+        }
+
+        const normal = runClickReplay(false)
+        ok(normal.ctrlCh.length === 2 && normal.moveCh.length === 2,
+            '真实采集把 down/up 送入可靠通道、move 送入不可靠通道',
+            `ctrl=${normal.ctrlCh.length} move=${normal.moveCh.length}`)
+        ok(normal.downPre.dx === normal.upPre.dx && normal.downPre.dy === normal.upPre.dy,
+            '端到端：down/up 命中同一坐标，Explorer 不会残留 SetCapture',
+            `down=(${normal.downPre.dx},${normal.downPre.dy}) up=(${normal.upPre.dx},${normal.upPre.dy})`)
+        const afterUp = normal.sends[normal.sends.findIndex(s => (s.flags & 0x0004) !== 0) + 1]
+        ok(afterUp && afterUp.dx !== normal.upPre.dx,
+            '端到端：释放后同步到抬起坐标，两端指针不分离',
+            `afterUp=(${afterUp && afterUp.dx},${afterUp && afterUp.dy})`)
+
+        const reorder = runClickReplay(true)
+        ok(reorder.downPre.dx === reorder.upPre.dx && reorder.downPre.dy === reorder.upPre.dy,
+            '端到端乱序：不可靠 move 晚到也不破坏 down/up 同点释放',
+            `down=(${reorder.downPre.dx},${reorder.downPre.dy}) up=(${reorder.upPre.dx},${reorder.upPre.dy})`)
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)
