@@ -123,6 +123,7 @@ function createWinBackend(koffi) {
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
+    const GetDoubleClickTime = user32.func('uint32 GetDoubleClickTime()')
 
     const scanCache = new Map()
 
@@ -181,6 +182,7 @@ function createWinBackend(koffi) {
         },
         move: (x, y) => setCursor(x, y),
         tick: () => GetTickCount(),
+        doubleClickTime: () => GetDoubleClickTime(),
         button: (btn, down, clicks = 1, time = 0) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0, time)
@@ -385,6 +387,10 @@ class RemoteInputReplayer {
         // 让窗口管理器按两次 DOWN 的时间差判双击，不受网络延迟影响。
         this.firstDownSeq = null
         this.firstDownTick = 0
+        // 系统双击时间阈值（GetDoubleClickTime），启动时从后端读取，缺省 500ms
+        this.doubleClickLimit = 500
+        // 会话内最小端到端延迟，作时钟偏差基线：净延迟 = 延迟 - 基线
+        this.minLag = Infinity
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -475,8 +481,14 @@ class RemoteInputReplayer {
         // 延迟 = 主控端发送时间戳 ts 到本机注入的间隔，>1s 说明通道/网络停滞；
         // 与阻塞测量配合可区分「网络拖后」与「主进程被注入 API 卡住」。
         if (evt.t === 'down' || evt.t === 'up' || evt.t === 'kd' || evt.t === 'ku' || evt.t === 'releaseAll') {
-            const lag = (typeof evt.ts === 'number' && evt.ts > 0)
-                ? ` 延迟=${Math.max(0, Math.min(60000, Date.now() - evt.ts))}ms` : ''
+            let lag = ''
+            if (typeof evt.ts === 'number' && evt.ts > 0) {
+                const raw = Math.max(0, Math.min(600000, Date.now() - evt.ts))
+                if (raw < this.minLag) this.minLag = raw
+                // 两机时钟有偏差时 raw 含固定偏移；净延迟消除偏移看真实抖动
+                const net = this.minLag === Infinity ? raw : raw - this.minLag
+                lag = ` 延迟=${raw}ms(净=${net}ms)`
+            }
             logger.info('INPUT', `注入 ${evt.t} b=${evt.b} d=${evt.d} s=${evt.s}${lag}`)
         }
         const injectStart = Date.now()
@@ -512,21 +524,24 @@ class RemoteInputReplayer {
                         }
                     }
                     this.#move(tx, ty)
-                    // Windows 双击：MSG.time 由 MOUSEINPUT.time 提供，窗口管理器用它判双击。
-                    // 单击立即注入零延迟；d>=2 的第二下把时间戳回溯到第一下之后 60ms/下，
-                    // 使窗口管理器看到各次 DOWN 递增且相差 60ms < GetDoubleClickTime，必定判双击。
-                    // 回溯值若已落到现在之后（两次事件到达间隔小于回溯量），退回当前时刻：
-                    // 此时真实间隔本来就小于阈值，用真实时间同样命中双击判定。
+                    // Windows 双击：系统按「两次 DOWN 的时间差 < GetDoubleClickTime + 位置差 < 容差」判双击。
+                    // move 分流后到达间隔通常只有几十~二百 ms，远小于默认阈值 500ms——
+                    // 此时 time 传 0 让系统填真实单调时刻，事件序列与真人双击完全一致，最稳。
+                    // 只有网络把间隔拖过阈值时才回溯 MSG.time（浏览器 detail 是主控端本地判定，
+                    // 信任它），压回 firstDownTick+60ms/下 强制命中。
                     let downTime = 0
+                    let gapMs = -1
                     if (process.platform === 'win32' && typeof this.backend.tick === 'function') {
                         const now = this.backend.tick() >>> 0
                         if (clicks >= 2 && this.firstDownSeq !== null) {
-                            const back = (this.firstDownTick + 60 * (clicks - 1)) >>> 0
-                            downTime = back < now ? back : now
+                            gapMs = (now - this.firstDownTick) | 0
+                            const limit = (this.doubleClickLimit || 500) - 60
+                            if (gapMs >= limit) {
+                                downTime = (this.firstDownTick + 60 * (clicks - 1)) >>> 0
+                            }
                         } else {
-                            downTime = now
                             if (clicks <= 1) {
-                                this.firstDownTick = downTime
+                                this.firstDownTick = now
                                 this.firstDownSeq = evt.s
                             }
                         }
@@ -535,22 +550,16 @@ class RemoteInputReplayer {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
                     }
+                    if (clicks >= 2) {
+                        logger.info('INPUT', `双击判定 间隔=${gapMs}ms 阈值=${this.doubleClickLimit}ms 时间=${downTime === 0 ? '真实' : '回溯'}`)
+                    }
                     break
                 }
                 case 'up': {
                     const btn = Number(evt.b) || 0
                     const clicks = Number(evt.d) > 0 ? Math.min(3, Math.round(Number(evt.d))) : 1
-                    let upTime = 0
-                    if (process.platform === 'win32' && typeof this.backend.tick === 'function') {
-                        const now = this.backend.tick() >>> 0
-                        if (clicks >= 2 && this.firstDownSeq !== null) {
-                            const back = (this.firstDownTick + 60 * (clicks - 1) + 10) >>> 0
-                            upTime = back < now ? back : now
-                        } else {
-                            upTime = now
-                        }
-                    }
-                    if (this.backend.button(btn, false, clicks, upTime) !== false) {
+                    // up 时间对双击判定无作用，恒传 0 由系统填真实时刻，保持全序列单调
+                    if (this.backend.button(btn, false, clicks) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
                     }
@@ -664,9 +673,15 @@ function start() {
     if (player) return
     try {
         player = new RemoteInputReplayer()
-        logger.success('INPUT', process.platform === 'win32'
-            ? '键鼠注入已就绪（Windows 双击回溯 v5，move 分流）'
-            : '键鼠注入已就绪')
+        if (process.platform === 'win32' && typeof player.backend.doubleClickTime === 'function') {
+            try {
+                const limit = player.backend.doubleClickTime()
+                if (limit > 0) player.doubleClickLimit = limit
+            } catch (e) { /* 读取失败用缺省 500ms */ }
+            logger.success('INPUT', `键鼠注入已就绪（Windows 双击混合判定 v6，move 分流，双击阈值=${player.doubleClickLimit}ms）`)
+        } else {
+            logger.success('INPUT', '键鼠注入已就绪')
+        }
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
     }

@@ -2647,9 +2647,10 @@ async function runSuite() {
         ok(/case 'down': \{[\s\S]{0,1400}?this\.#move\(/.test(inputSrc) &&
             /clickAnchor\.get\(btn\)/.test(inputSrc) &&
             /this\.backend\.button\(btn, true, clicks, downTime\)/.test(inputSrc) &&
-            /case 'up': \{[\s\S]{0,1200}?if \(this\.backend\.button\(btn, false, clicks, upTime\) !== false\)/.test(inputSrc) &&
-            !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
-            '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件')
+            /case 'up': \{[\s\S]{0,1200}?if \(this\.backend\.button\(btn, false, clicks\) !== false\)/.test(inputSrc) &&
+            !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc) &&
+            /间隔=\$\{gapMs\}ms 阈值=\$\{this\.doubleClickLimit\}ms/.test(inputSrc),
+            '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件；d>=2 输出间隔与阈值')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -2756,27 +2757,25 @@ async function runSuite() {
                     ok(cursors.length === 1 && cursors[0].x === 500 && cursors[0].y === 400,
                         '双击第二下落回第一下锚点 (500,400)，缩放手抖不改变命中位置',
                         JSON.stringify(cursors))
+                    // 间隔 200ms < 阈值-60：time=0 由系统填真实单调时刻，与真人双击一致
                     ok(calls.length === 1 && (calls[0].events[0].flags & DOWN) !== 0 &&
-                        calls[0].events[0].time === firstDownTime + 60,
-                        '第二下 DOWN 时间戳回溯到第一下 +60ms（窗口管理器据此判双击）',
+                        calls[0].events[0].time === 0,
+                        '到达间隔 200ms 小于双击阈值时用真实时刻（time=0），全序列单调',
                         JSON.stringify(calls))
-                    fakeTickValue = firstDownTime + 300
                     p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 2, s: 10})
-                    ok((calls[1].events[0].flags & UP) !== 0 &&
-                        calls[1].events[0].time === firstDownTime + 70,
-                        '第二下 UP 时间戳回溯到第一下 +70ms',
+                    ok((calls[1].events[0].flags & UP) !== 0 && calls[1].events[0].time === 0,
+                        'up 恒为真实时刻，时间对双击判定无作用',
                         JSON.stringify(calls))
-                    // 两下到达间隔小于 60ms 回溯量时，退回当前真实时间：
-                    // 真实间隔本来就小于双击阈值，不产生落在未来的乱序 MSG.time
+                    // 网络把间隔拖过阈值-60 时才回溯 MSG.time 强制命中双击
                     calls.length = 0
                     fakeTickValue = 5000
                     p.play({t: 'down', b: 0, qx: qx(500), qy: qy(400), d: 1, s: 11})
-                    const t2 = calls[0].events[0].time
-                    fakeTickValue = t2 + 30
+                    const baseTick = fakeTickValue
+                    fakeTickValue = 5500
                     p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 1, s: 12})
                     p.play({t: 'down', b: 0, qx: qx(506), qy: qy(400), d: 2, s: 13})
-                    ok(calls[2].events[0].time === t2 + 30,
-                        '到达间隔小于回溯量时退回当前时刻，不写出乱序时间戳',
+                    ok(calls[2].events[0].time === baseTick + 60,
+                        '到达间隔 500ms 超过阈值时回溯到第一下 +60ms，弱网仍判双击',
                         JSON.stringify(calls))
                     p.destroy()
                 })
