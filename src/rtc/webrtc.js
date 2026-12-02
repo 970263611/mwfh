@@ -1,5 +1,5 @@
 // 原生无光标帧的 blob URL：每帧解码后释放上一帧，断开时清掉最后一帧
-let nativeFrameUrl = null
+let nativeFrameUrl = null;
 
 /** 关闭原生无光标采集：断帧回调并停掉 helper 子进程 */
 function stopNativeCapture() {
