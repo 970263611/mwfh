@@ -124,6 +124,7 @@ function createWinBackend(koffi) {
     const MapVirtualKeyA = user32.func('uint32 MapVirtualKeyA(uint32 code, uint32 mapType)')
     const GetSystemMetrics = user32.func('int GetSystemMetrics(int nIndex)')
     const GetDoubleClickTime = user32.func('uint32 GetDoubleClickTime()')
+    const GetAsyncKeyState = user32.func('short GetAsyncKeyState(int vKey)')
 
     const scanCache = new Map()
 
@@ -175,6 +176,28 @@ function createWinBackend(koffi) {
         try { return SetCursorPos(px, py) !== false } catch (e) { return false }
     }
 
+    // 多事件批次：一次 SendInput 原子投递，事件顺序与真实鼠标一致
+    function sendBatch(items) {
+        const buf = Buffer.alloc(INPUT_SIZE * items.length)
+        items.forEach((it, i) => {
+            const off = i * INPUT_SIZE
+            // union 字段全部相对 off：每条 INPUT 各占 INPUT_SIZE 字节，
+            // 漏掉 off 会让各事件互相覆盖同一片 union，只有最后一条的 flags 存活
+            buf.writeUInt32LE(INPUT_MOUSE, off)
+            buf.writeInt32LE(it.dx | 0, off + UNION_OFF)
+            buf.writeInt32LE(it.dy | 0, off + UNION_OFF + 4)
+            buf.writeUInt32LE((it.data || 0) >>> 0, off + UNION_OFF + 8)
+            buf.writeUInt32LE(it.flags >>> 0, off + UNION_OFF + 12)
+            buf.writeUInt32LE((it.time || 0) >>> 0, off + UNION_OFF + 16)
+            if (x64) buf.writeBigUInt64LE(0n, off + UNION_OFF + 24)
+            else buf.writeUInt32LE(0, off + UNION_OFF + 20)
+        })
+        try { return SendInput(items.length, buf, INPUT_SIZE) === items.length } catch (e) { return false }
+    }
+
+    const MOUSEEVENTF_MOVE = 0x0001
+    const MOUSEEVENTF_ABSOLUTE = 0x8000
+
     return {
         screenSize: () => {
             const {w, h} = metrics()
@@ -186,6 +209,28 @@ function createWinBackend(koffi) {
         button: (btn, down, clicks = 1, time = 0) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0, time)
+        },
+        // 按下原子化：MOVE|ABSOLUTE + DOWN 同一批次投递，位置随事件携带，
+        // 不依赖 SetCursorPos 是否成功或被跳过；与真实鼠标的移动→点击序列一致，
+        // 菜单项/桌面图标的命中不再受光标残留状态影响。
+        clickAt: (px, py, btn, time = 0) => {
+            const {w, h} = metrics()
+            const nx = Math.max(0, Math.min(65535, Math.round(px * 65536 / w)))
+            const ny = Math.max(0, Math.min(65535, Math.round(py * 65536 / h)))
+            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
+            return sendBatch([
+                {flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx: nx, dy: ny},
+                {flags: pair[0], dx: 0, dy: 0, time}
+            ])
+        },
+        // 系统真实按键态（物理+注入），高位为按下；用于检测残留按下
+        buttonState: () => {
+            try {
+                return {
+                    left: (GetAsyncKeyState(0x01) & 0x8000) !== 0,
+                    right: (GetAsyncKeyState(0x02) & 0x8000) !== 0
+                }
+            } catch (e) { return null }
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -398,6 +443,7 @@ class RemoteInputReplayer {
         this.screenTimer = setInterval(() => {
             try { this.#refreshScreen() } catch (e) { /* 忽略单次刷新失败 */ }
             try { this.#releaseStuck() } catch (e) { /* 忽略单次释放失败 */ }
+            try { this.#checkButtonResidue() } catch (e) { /* 忽略单次探测失败 */ }
         }, 1000)
     }
 
@@ -451,7 +497,13 @@ class RemoteInputReplayer {
         if (qx === undefined || qy === undefined) return
         const {px, py} = this.#toPixel(qx, qy)
         try {
-            this.backend.move(px, py)
+            if (this.backend.move(px, py) === false) {
+                const now = Date.now()
+                if (now - (this.lastMoveFailAt || 0) >= 3000) {
+                    this.lastMoveFailAt = now
+                    logger.warn('INPUT', `定位失败 SetCursorPos (${px},${py})`)
+                }
+            }
         } catch (err) {
             // 单次定位失败不影响后续事件，跳过即可
         }
@@ -524,7 +576,9 @@ class RemoteInputReplayer {
                         }
                     }
                     this.#move(tx, ty)
-                    // Windows 双击：系统按「两次 DOWN 的时间差 < GetDoubleClickTime + 位置差 < 容差」判双击。
+                    // Windows 按下走 clickAt 原子批次（MOVE|ABSOLUTE + DOWN 一次投递），
+                    // 位置随事件携带；#move 的 SetCursorPos 仅作流式移动的兜底。
+                    // 双击：系统按「两次 DOWN 的时间差 < GetDoubleClickTime + 位置差 < 容差」判双击。
                     // move 分流后到达间隔通常只有几十~二百 ms，远小于默认阈值 500ms——
                     // 此时 time 传 0 让系统填真实单调时刻，事件序列与真人双击完全一致，最稳。
                     // 只有网络把间隔拖过阈值时才回溯 MSG.time（浏览器 detail 是主控端本地判定，
@@ -546,7 +600,14 @@ class RemoteInputReplayer {
                             }
                         }
                     }
-                    if (this.backend.button(btn, true, clicks, downTime) !== false) {
+                    const {px: cpx, py: cpy} = this.#toPixel(tx, ty)
+                    const useClickAt = process.platform === 'win32' &&
+                        typeof this.backend.clickAt === 'function' &&
+                        Number.isFinite(cpx) && Number.isFinite(cpy)
+                    const downOk = useClickAt
+                        ? this.backend.clickAt(cpx, cpy, btn, downTime)
+                        : this.backend.button(btn, true, clicks, downTime)
+                    if (downOk !== false) {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
                     }
@@ -591,6 +652,30 @@ class RemoteInputReplayer {
             // 单个事件异常不影响后续事件，直接跳过
             this.#logInjectBlock(evt, injectStart)
             return false
+        }
+    }
+
+    /**
+     * 系统按键残留检测：GetAsyncKeyState 反映系统真实（物理+注入）按键态。
+     * 系统认为按下而本播放器无对应预期时，说明有过一次 DOWN 没有配对的 UP
+     * （历史「左键卡住/点击全失效」的直接根因）：连续两次检测不一致即自动
+     * 释放全部按键并记录，把残留从「用户感知卡死」变成「2 秒内自愈+留痕」。
+     */
+    #checkButtonResidue() {
+        if (typeof this.backend.buttonState !== 'function') return
+        const sys = this.backend.buttonState()
+        if (!sys) return
+        const expect = {left: this.pressedButtons.has(0), right: this.pressedButtons.has(2)}
+        const residue = (sys.left && !expect.left) || (sys.right && !expect.right)
+        if (!residue) {
+            this.residueCount = 0
+            return
+        }
+        this.residueCount = (this.residueCount || 0) + 1
+        if (this.residueCount >= 2) {
+            this.residueCount = 0
+            logger.warn('INPUT', `系统按键残留 L=${sys.left ? 'down' : 'up'} R=${sys.right ? 'down' : 'up'} 预期 L=${expect.left ? 'down' : 'up'} R=${expect.right ? 'down' : 'up'}，已自动释放`)
+            this.releaseAll()
         }
     }
 
