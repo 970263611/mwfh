@@ -118,6 +118,7 @@ function wheelSteps(dy) {
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
     const kernel32 = koffi.load('kernel32.dll')
+    const advapi32 = koffi.load('advapi32.dll')
     const SetCursorPos = user32.func('bool SetCursorPos(int x, int y)')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
@@ -147,6 +148,77 @@ function createWinBackend(koffi) {
     // 该字段用于回溯时间戳，不用于制造投递延迟；双击判定看两次 DOWN 的 MSG.time 差。
     const GetTickCount = kernel32.func('uint32 GetTickCount()')
 
+    // 注入被拒诊断：SetCursorPos/SendInput 在「前台窗口为提权进程且本进程未提权」
+    // 或「输入桌面切换（UAC/锁屏）」时会失败——这与 UIPI 有关，Windows 不允许
+    // 低权限进程向高权限前台注入输入。历史上「系统级菜单点不了 / 右键后全卡死」
+    // 正是这种拒绝：点击 SendInput 静默失败，日志却显示事件已投递。
+    const GetLastError = kernel32.func('uint32 GetLastError()')
+    const GetCurrentProcess = kernel32.func('uintptr GetCurrentProcess()')
+    const OpenProcess = kernel32.func('uintptr OpenProcess(uint32 access, bool inherit, uint32 pid)')
+    const CloseHandle = kernel32.func('bool CloseHandle(uintptr handle)')
+    const GetForegroundWindow = user32.func('uintptr GetForegroundWindow()')
+    const GetWindowThreadProcessId = user32.func('uint32 GetWindowThreadProcessId(uintptr hwnd, void* pid)')
+    const OpenProcessToken = advapi32.func('bool OpenProcessToken(uintptr proc, uint32 access, void* token)')
+    const GetTokenInformation = advapi32.func('bool GetTokenInformation(uintptr token, int infoClass, void* info, uint32 len, void* retLen)')
+
+    const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    const TOKEN_QUERY = 0x0008
+    const TOKEN_INFO_ELEVATION = 20 // TokenElevation，返回 DWORD：1=提权
+
+    // 查询指定句柄令牌的提权状态；失败返回 null（诊断尽力而为）
+    function tokenElevated(token) {
+        const info = Buffer.alloc(4)
+        const ret = Buffer.alloc(4)
+        if (!GetTokenInformation(token, TOKEN_INFO_ELEVATION, info, 4, ret)) return null
+        return info.readUInt32LE(0) === 1
+    }
+
+    /** 本进程是否以管理员运行：被控端不提权时，前台一旦出现提权窗口，注入会被系统整体拦截 */
+    function selfElevated() {
+        try {
+            const tokBuf = Buffer.alloc(x64 ? 8 : 4)
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, tokBuf)) return null
+            const token = x64 ? tokBuf.readBigUInt64LE(0) : tokBuf.readUInt32LE(0)
+            const r = tokenElevated(token)
+            try { CloseHandle(token) } catch (e) { /* 句柄关闭失败不影响 */ }
+            return r
+        } catch (e) { return null }
+    }
+
+    /** 注入失败现场：errno + 前台窗口进程 PID 与提权状态，直接证明是否 UIPI 拦截 */
+    function injectDiagnosis(where) {
+        // GetLastError 必须在其它 Win32 调用之前读取，否则会被后续调用覆盖
+        const errno = GetLastError()
+        const parts = [`${where} 失败 errno=${errno}`]
+        try {
+            const hwnd = GetForegroundWindow()
+            if (hwnd) {
+                const pidBuf = Buffer.alloc(4)
+                GetWindowThreadProcessId(hwnd, pidBuf)
+                const pid = pidBuf.readUInt32LE(0)
+                let elev = '?'
+                const proc = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) : null
+                if (proc) {
+                    const e = tokenElevated(proc)
+                    if (e !== null) elev = e ? '提权' : '普通'
+                    try { CloseHandle(proc) } catch (e2) { /* 忽略 */ }
+                }
+                parts.push(`前台 pid=${pid} ${elev}`)
+            } else {
+                parts.push('前台无窗口')
+            }
+        } catch (e) { /* 诊断尽力而为 */ }
+        return parts.join('，')
+    }
+
+    let lastInjectDiag = ''
+    function captureDiag(where) {
+        try { lastInjectDiag = injectDiagnosis(where) } catch (e) {
+            lastInjectDiag = `${where} 失败 errno=?`
+        }
+        return false
+    }
+
     const inputBuf = Buffer.alloc(INPUT_SIZE)
     inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
     if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 24)
@@ -158,7 +230,9 @@ function createWinBackend(koffi) {
         inputBuf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
         inputBuf.writeUInt32LE(flags >>> 0, UNION_OFF + 12)
         inputBuf.writeUInt32LE(time >>> 0, UNION_OFF + 16)
-        return SendInput(1, inputBuf, INPUT_SIZE) === 1
+        const ok = SendInput(1, inputBuf, INPUT_SIZE) === 1
+        if (!ok) captureDiag(`SendInput flags=0x${flags.toString(16)}`)
+        return ok
     }
 
     let cachedW = 0
@@ -173,7 +247,11 @@ function createWinBackend(koffi) {
 
     function setCursor(px, py) {
         if (!Number.isFinite(px) || !Number.isFinite(py)) return false
-        try { return SetCursorPos(px, py) !== false } catch (e) { return false }
+        try {
+            const ok = SetCursorPos(px, py)
+            if (!ok) captureDiag(`SetCursorPos(${px},${py})`)
+            return ok
+        } catch (e) { return false }
     }
 
     // 多事件批次：一次 SendInput 原子投递，事件顺序与真实鼠标一致
@@ -192,7 +270,11 @@ function createWinBackend(koffi) {
             if (x64) buf.writeBigUInt64LE(0n, off + UNION_OFF + 24)
             else buf.writeUInt32LE(0, off + UNION_OFF + 20)
         })
-        try { return SendInput(items.length, buf, INPUT_SIZE) === items.length } catch (e) { return false }
+        try {
+            const ok = SendInput(items.length, buf, INPUT_SIZE) === items.length
+            if (!ok) captureDiag(`SendInput batch=${items.length}`)
+            return ok
+        } catch (e) { return false }
     }
 
     const MOUSEEVENTF_MOVE = 0x0001
@@ -247,7 +329,10 @@ function createWinBackend(koffi) {
             const flags = (k.ext ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP)
             keybdEvent(k.w, scan, flags, 0)
             return true
-        }
+        },
+        // 注入拒绝现场（仅 Windows）：上次 SetCursorPos/SendInput 失败时的 errno 与前台进程提权状态
+        lastDiag: () => lastInjectDiag,
+        selfElevated
     }
 }
 
@@ -501,7 +586,8 @@ class RemoteInputReplayer {
                 const now = Date.now()
                 if (now - (this.lastMoveFailAt || 0) >= 3000) {
                     this.lastMoveFailAt = now
-                    logger.warn('INPUT', `定位失败 SetCursorPos (${px},${py})`)
+                    const diag = typeof this.backend.lastDiag === 'function' ? this.backend.lastDiag() : ''
+                    logger.warn('INPUT', `定位失败 SetCursorPos (${px},${py})${diag ? '：' + diag : ''}`)
                 }
             }
         } catch (err) {
@@ -607,7 +693,12 @@ class RemoteInputReplayer {
                     const downOk = useClickAt
                         ? this.backend.clickAt(cpx, cpy, btn, downTime)
                         : this.backend.button(btn, true, clicks, downTime)
-                    if (downOk !== false) {
+                    // 注入被系统拒绝（UIPI/输入桌面切换）时必须留痕：历史「菜单点不了」
+                    // 的直接证据，否则日志只见事件到达不见注入结果
+                    if (downOk === false) {
+                        const diag = typeof this.backend.lastDiag === 'function' ? this.backend.lastDiag() : ''
+                        logger.warn('INPUT', `按下注入被拒绝 b=${btn} (${cpx},${cpy})${diag ? '：' + diag : ''}`)
+                    } else {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
                     }
@@ -623,6 +714,9 @@ class RemoteInputReplayer {
                     if (this.backend.button(btn, false, clicks) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
+                    } else {
+                        const diag = typeof this.backend.lastDiag === 'function' ? this.backend.lastDiag() : ''
+                        logger.warn('INPUT', `抬起注入被拒绝 b=${btn}${diag ? '：' + diag : ''}`)
                     }
                     break
                 }
@@ -763,7 +857,14 @@ function start() {
                 const limit = player.backend.doubleClickTime()
                 if (limit > 0) player.doubleClickLimit = limit
             } catch (e) { /* 读取失败用缺省 500ms */ }
-            logger.success('INPUT', `键鼠注入已就绪（Windows 双击混合判定 v6，move 分流，双击阈值=${player.doubleClickLimit}ms）`)
+            // 本进程权限决定注入可用性：普通权限进程在前台出现提权窗口时，
+            // SetCursorPos/SendInput 会被系统整体拒绝——历史上「系统级菜单点不了、
+            // 右键后全卡死」的根因。未提权时直接给出结论性提示。
+            const elevated = typeof player.backend.selfElevated === 'function' ? player.backend.selfElevated() : null
+            logger.success('INPUT', `键鼠注入已就绪（Windows 混合判定 v7：move 分流 + 点击原子化 + 注入拒绝诊断，双击阈值=${player.doubleClickLimit}ms，本进程=${elevated === true ? '管理员' : elevated === false ? '普通权限' : '未知'}）`)
+            if (elevated === false) {
+                logger.warn('INPUT', '被控端未以管理员运行：前台出现提权窗口（UAC/任务管理器/系统级菜单）期间，鼠标点击会被系统拒绝。请以管理员身份重启被控端')
+            }
         } else {
             logger.success('INPUT', '键鼠注入已就绪')
         }

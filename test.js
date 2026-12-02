@@ -3351,6 +3351,30 @@ async function runSuite() {
             `reorder=${reorder.sends.length}/${JSON.stringify(reorder.cursors)} normal=${normal.sends.length}`)
     }
 
+    // ========== Y. Windows 注入拒绝诊断（UIPI 拦截留痕） ==========
+    console.log('\n[Y] Windows 注入拒绝诊断')
+    {
+        const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
+
+        ok(/GetLastError = kernel32\.func\('uint32 GetLastError\(\)'\)/.test(inputSrc) &&
+            /const errno = GetLastError\(\)/.test(inputSrc),
+            '注入失败现场先读 GetLastError：后续 Win32 调用不覆盖错误码')
+        ok(/GetForegroundWindow[\s\S]{0,200}GetWindowThreadProcessId[\s\S]{0,200}OpenProcess\(PROCESS_QUERY_LIMITED_INFORMATION/.test(inputSrc),
+            '失败时记录前台窗口 PID：定位「哪个进程把注入拦了」')
+        ok(/TOKEN_INFO_ELEVATION = 20/.test(inputSrc) && /tokenElevated/.test(inputSrc) && /selfElevated/.test(inputSrc),
+            '读取前台进程与本进程提权状态：直接证明是否 UIPI 拦截')
+        ok(/captureDiag\(`SetCursorPos/.test(inputSrc) &&
+            /captureDiag\(`SendInput flags=/.test(inputSrc) &&
+            /captureDiag\(`SendInput batch=/.test(inputSrc),
+            'SetCursorPos/SendInput(单条/批次) 失败均落诊断现场')
+        ok(/按下注入被拒绝/.test(inputSrc) && /抬起注入被拒绝/.test(inputSrc),
+            'down/up 注入失败有 warn 留痕：日志不再只见事件到达不见注入结果')
+        ok(/混合判定 v7/.test(inputSrc) && /本进程=/.test(inputSrc),
+            '就绪日志标明 v7 与本进程权限：普通权限时给出提权提示')
+        ok(/lastDiag: \(\) => lastInjectDiag/.test(inputSrc),
+            '后端导出 lastDiag 供播放器读取失败现场')
+    }
+
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)
     process.exitCode = fail === 0 ? 0 : 1
 }
