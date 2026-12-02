@@ -140,6 +140,13 @@ function createWinBackend(koffi) {
     const INPUT_SIZE = x64 ? 40 : 28
     const UNION_OFF = x64 ? 8 : 4
 
+    // 双击两次 DOWN 之间必须有真实时间间隔：SendInput 一次投多条时系统给它们填同一时间戳，
+    // 第二次 DOWN 不会生成 WM_LBUTTONDBLCLK；dwTime 字段不用于制造播放延迟。
+    const sleepSync = (ms) => {
+        const sab = new SharedArrayBuffer(4)
+        Atomics.wait(new Int32Array(sab), 0, 0, ms)
+    }
+
     const inputBuf = Buffer.alloc(INPUT_SIZE)
     inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
     if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 24)
@@ -178,22 +185,18 @@ function createWinBackend(koffi) {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
             return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
         },
-        // 双击：DOWN → UP → DOWN 三条 INPUT 一次投递，间隔 0ms。
-        // Windows 用「两次 DOWN 的时间差 < GetDoubleClickTime」判双击，
-        // 远程链路上两次真实 down 的到达间隔受网络影响可能超过该阈值，
-        // 合并后时间差为 0，系统必定生成 WM_*BUTTONDBLCLK。
+        // 双击：DOWN → sleep → UP → sleep → DOWN，三次独立 SendInput。
+        // Windows 按两次 DOWN 的 GetMessageTime 差判双击，必须严格递增且 < GetDoubleClickTime。
+        // 一次 SendInput 投多条时系统给全部事件填同一时间戳，第二次 DOWN 只生成普通点击；
+        // MOUSEINPUT.time 不用于制造间隔。本地 30ms×2 不受网络抖动影响。
         doubleClick: (btn) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            const flags = [pair[0], pair[1], pair[0]]
-            const buf = Buffer.alloc(INPUT_SIZE * flags.length)
-            for (let i = 0; i < flags.length; i++) {
-                const off = i * INPUT_SIZE
-                buf.writeUInt32LE(INPUT_MOUSE, off)
-                buf.writeUInt32LE(flags[i], off + UNION_OFF + 12)
-                if (x64) buf.writeBigUInt64LE(0n, off + UNION_OFF + 24)
-                else buf.writeUInt32LE(0, off + UNION_OFF + 20)
-            }
-            return SendInput(flags.length, buf, INPUT_SIZE) === flags.length
+            const d1 = sendMouse(pair[0], 0, 0, 0)
+            sleepSync(30)
+            const u1 = sendMouse(pair[1], 0, 0, 0)
+            sleepSync(30)
+            const d2 = sendMouse(pair[0], 0, 0, 0)
+            return d1 && u1 && d2
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -393,7 +396,7 @@ class RemoteInputReplayer {
         // Windows 双击合并窗口：系统按「两次 DOWN 的时间差 < GetDoubleClickTime」判双击。
         // 主控端 100ms 内的两次 down 经网络到达后可能相隔超过 500ms，时间条件被破坏。
         // detail 是浏览器在主控端本地判定的权威信号，d=1 先暂存，窗口内收到 d=2 就把
-        // 两次 DOWN 压进同一批次（间隔 0ms）；窗口到期仍无 d=2 则按单击发出。
+        // 两次 DOWN 由后端分三次 SendInput 独立投递（30ms 间隔）；窗口到期仍无 d=2 则按单击发出。
         this.clickMergeMs = 300
         this.pendingClick = null
         this.pendingUp = null
@@ -466,7 +469,7 @@ class RemoteInputReplayer {
 
     /**
      * Windows 单击延迟合并：先把 detail=1 的按下暂存，等待同一按钮 detail>=2 的第二下。
-     * 收到第二下就把两次 DOWN 用后端 doubleClick 压进 0ms 批次发出；超时未收到则按单击补发。
+     * 收到第二下就把两次 DOWN 交给后端 doubleClick 分三次独立投递；超时未收到则按单击补发。
      * 只在 Windows 且事件带 detail 时启用，其它平台/旧事件格式行为不变。
      * @returns {boolean} 事件是否已被合并逻辑接管
      */
@@ -711,7 +714,7 @@ function start() {
     try {
         player = new RemoteInputReplayer()
         logger.success('INPUT', process.platform === 'win32'
-            ? '键鼠注入已就绪（Windows 双击合并 v2）'
+            ? '键鼠注入已就绪（Windows 双击合并 v3）'
             : '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
