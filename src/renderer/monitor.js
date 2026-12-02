@@ -56,7 +56,7 @@ class ScreenInputTracker {
         this.videoEl.focus()
         this.handleBlur = () => {
             this.pressedButtons.clear()
-            this.#sendImmediate({t: 'releaseAll', s: ++this.seq})
+            this.#sendImmediate({t: 'releaseAll', ts: Date.now(), s: ++this.seq})
         }
         window.addEventListener('blur', this.handleBlur)
     }
@@ -99,7 +99,9 @@ class ScreenInputTracker {
         }
     }
 
-    /** 立即发送：先冲刷节流窗口内的待发移动，保证按键/点击消息先于后续 move 到达被控端 */
+    /** 立即发送：先冲刷节流窗口内的待发移动，再发本条事件。
+     * move 已分流到不可靠通道，冲刷只为让待发移动不晚于本次点击产生；
+     * 点击落点由 down/up 自带坐标在注入端重定位保证，不依赖跨通道到达顺序 */
     #sendImmediate(raw) {
         this.#flush()
         rtcDcSendMessage(raw)
@@ -172,12 +174,12 @@ class ScreenInputTracker {
             // detail 是浏览器原生点击计数（单击 1、双击第二下 2），透传给被控端
             // 作为系统双击判定的直接信号，避免靠网络到达时间或落点距离猜测。
             for (const btn of this.pressedButtons) {
-                this.#sendImmediate({t: 'up', b: btn, qx, qy, d: e.detail, s: ++this.seq})
+                this.#sendImmediate({t: 'up', b: btn, qx, qy, d: e.detail, ts: Date.now(), s: ++this.seq})
             }
             this.pressedButtons.clear()
             this.videoEl.focus()
             this.pressedButtons.add(e.button)
-            this.#sendImmediate({t: 'down', b: e.button, qx, qy, d: e.detail, s: ++this.seq})
+            this.#sendImmediate({t: 'down', b: e.button, qx, qy, d: e.detail, ts: Date.now(), s: ++this.seq})
         }
         this.videoEl.addEventListener('mousedown', onMouseDown)
         this.handlers.set('mousedown', onMouseDown)
@@ -193,7 +195,7 @@ class ScreenInputTracker {
             this.pressedButtons.delete(e.button)
             const qx = this.hasPointer ? quantize(this.cache.x) : undefined
             const qy = this.hasPointer ? quantize(this.cache.y) : undefined
-            this.#sendImmediate({t: 'up', b: e.button, qx, qy, d: e.detail, s: ++this.seq})
+            this.#sendImmediate({t: 'up', b: e.button, qx, qy, d: e.detail, ts: Date.now(), s: ++this.seq})
         }
         window.addEventListener('mouseup', onMouseUp)
         this.handlers.set('mouseup', onMouseUp)
@@ -215,14 +217,14 @@ class ScreenInputTracker {
         const onKeyDown = (e) => {
             if (e.repeat) return
             if (e.code !== 'Escape') e.preventDefault()
-            this.#sendImmediate({t: 'kd', c: e.code, mod: this.#getModMask(e), s: ++this.seq})
+            this.#sendImmediate({t: 'kd', c: e.code, mod: this.#getModMask(e), ts: Date.now(), s: ++this.seq})
         }
         this.videoEl.addEventListener('keydown', onKeyDown)
         this.handlers.set('keydown', onKeyDown)
 
         const onKeyUp = (e) => {
             if (e.code !== 'Escape') e.preventDefault()
-            this.#sendImmediate({t: 'ku', c: e.code, mod: this.#getModMask(e), s: ++this.seq})
+            this.#sendImmediate({t: 'ku', c: e.code, mod: this.#getModMask(e), ts: Date.now(), s: ++this.seq})
         }
         this.videoEl.addEventListener('keyup', onKeyUp)
         this.handlers.set('keyup', onKeyUp)
@@ -230,7 +232,7 @@ class ScreenInputTracker {
 
     destroy() {
         // 断开前先向被控端发送 releaseAll，保证对端不会残留按下状态的按键
-        this.#sendImmediate({t: 'releaseAll', s: ++this.seq})
+        this.#sendImmediate({t: 'releaseAll', ts: Date.now(), s: ++this.seq})
         if (this.flushTimer) clearTimeout(this.flushTimer)
         this.flushTimer = null
         this.pending = null

@@ -566,14 +566,19 @@ async function runSuite() {
             r.sandbox.rtcDcSendMessage({t: 'kd', c: 'KeyA', s: 3})
             ok(routed.length === 3 && routed[2][0] === 'ctrl', '键盘事件走可靠控制通道')
             r.sandbox.rtcDcSendMessage({t: 'move', qx: 100, qy: 200, s: 4})
-            ok(routed.length === 4 && routed[3][0] === 'ctrl', '移动事件走可靠通道，菜单 hover 不丢')
+            ok(routed.length === 4 && routed[3][0] === 'move', '移动事件走不可靠通道，过期即丢不堵队头')
             r.sandbox.rtcDcSendMessage({t: 'wheel', dy: 120, s: 5})
-            ok(routed.length === 5 && routed[4][0] === 'ctrl', '滚轮事件走可靠通道')
+            ok(routed.length === 5 && routed[4][0] === 'move', '滚轮事件走不可靠通道')
+            // 移动通道未 open 时 move 回退可靠通道，只影响流畅度不影响送达
+            move.readyState = 'connecting'
+            r.sandbox.rtcDcSendMessage({t: 'move', qx: 100, qy: 200, s: 6})
+            ok(routed.length === 6 && routed[5][0] === 'ctrl', '移动通道未就绪时 move 回退可靠通道')
+            move.readyState = 'open'
             // 控制通道未 open 时一律丢弃，绝不把 down/up 退到无序不可靠通道
             ctrl.readyState = 'connecting'
             move.readyState = 'open'
             r.sandbox.rtcDcSendMessage({t: 'down', b: 0, s: 6})
-            ok(routed.length === 5, '控制通道未就绪时丢弃事件，不回退到不可靠移动通道')
+            ok(routed.length === 6, '控制通道未就绪时丢弃事件，不回退到不可靠移动通道')
             ok(/createDataChannel\(CH_CTRL, \{ordered: true\}\)/.test(rtcCode),
                 '控制通道可靠有序')
             ok(/createDataChannel\(CH_MOVE, \{ordered: false, maxRetransmits: 0\}\)/.test(rtcCode),
@@ -2363,11 +2368,11 @@ async function runSuite() {
         r.setDc(ctrl)
         r.setDcMove(move)
         r.sandbox.rtcDcSendMessage({t: 'move', qx: 1, qy: 2, s: 1})
-        ok(routed.length === 1 && routed[0][0] === 'ctrl' && typeof routed[0][1] === 'string',
-            '移动对象输入经可靠通道发送并只在写入时序列化')
-        ok(!/function rtcDcSendMessage\(data\)[\s\S]{0,260}?JSON\.parse/.test(rtcCode) &&
-            /DISPOSABLE_TYPES\.has\(evt\.t\)/.test(rtcCode),
-            '发送路径按类型背压，积压时只丢移动/滚轮')
+        ok(routed.length === 1 && routed[0][0] === 'move' && typeof routed[0][1] === 'string',
+            '移动对象输入经移动通道发送并只在写入时序列化')
+        ok(/DISPOSABLE_TYPES\.has\(evt\.t\)/.test(rtcCode) &&
+            /dcMove && dcMove\.readyState === 'open'/.test(rtcCode),
+            '发送路径按类型分流到移动通道，积压时只丢移动/滚轮')
 
         // 可靠通道堆积时不追加移动消息，控制消息保持送达
         const congested = {label: 'mwfh-move', readyState: 'open', bufferedAmount: 600 * 1024,
@@ -2656,6 +2661,7 @@ async function runSuite() {
             const savedArch = process.arch
             const calls = []
             const cursors = []
+            let fakeTickValue = 1000
             const user32 = {
                 func: (sig) => {
                     // x64 MOUSEINPUT 布局：dx@8, dy@12, mouseData@16, dwFlags@20
@@ -2677,7 +2683,7 @@ async function runSuite() {
                     if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}
                     if (/MapVirtualKeyA/.test(sig)) return () => 0
-                    if (/GetTickCount/.test(sig)) return () => 1000
+                    if (/GetTickCount/.test(sig)) return () => fakeTickValue
                     return () => 0
                 }
             }
@@ -2745,6 +2751,7 @@ async function runSuite() {
                     p.play({t: 'move', qx: qx(504), qy: qy(400), s: 8})
                     cursors.length = 0
                     calls.length = 0
+                    fakeTickValue = firstDownTime + 200
                     p.play({t: 'down', b: 0, qx: qx(504), qy: qy(400), d: 2, s: 9})
                     ok(cursors.length === 1 && cursors[0].x === 500 && cursors[0].y === 400,
                         '双击第二下落回第一下锚点 (500,400)，缩放手抖不改变命中位置',
@@ -2753,10 +2760,23 @@ async function runSuite() {
                         calls[0].events[0].time === firstDownTime + 60,
                         '第二下 DOWN 时间戳回溯到第一下 +60ms（窗口管理器据此判双击）',
                         JSON.stringify(calls))
+                    fakeTickValue = firstDownTime + 300
                     p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 2, s: 10})
                     ok((calls[1].events[0].flags & UP) !== 0 &&
                         calls[1].events[0].time === firstDownTime + 70,
                         '第二下 UP 时间戳回溯到第一下 +70ms',
+                        JSON.stringify(calls))
+                    // 两下到达间隔小于 60ms 回溯量时，退回当前真实时间：
+                    // 真实间隔本来就小于双击阈值，不产生落在未来的乱序 MSG.time
+                    calls.length = 0
+                    fakeTickValue = 5000
+                    p.play({t: 'down', b: 0, qx: qx(500), qy: qy(400), d: 1, s: 11})
+                    const t2 = calls[0].events[0].time
+                    fakeTickValue = t2 + 30
+                    p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 1, s: 12})
+                    p.play({t: 'down', b: 0, qx: qx(506), qy: qy(400), d: 2, s: 13})
+                    ok(calls[2].events[0].time === t2 + 30,
+                        '到达间隔小于回溯量时退回当前时刻，不写出乱序时间戳',
                         JSON.stringify(calls))
                     p.destroy()
                 })

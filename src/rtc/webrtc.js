@@ -95,9 +95,10 @@ let pc_, dc_, dcMove_
 // 因此不会作用于后来新建的会话。
 let sessionSeq = 0
 
-// 键鼠事件全部走可靠有序通道：弹出菜单（右键菜单、托盘菜单、桌面图标）
-// 依赖连续 WM_MOUSEMOVE 更新 hover 命中项，move 丢包会导致菜单点不中或卡死。
-// 队列积压时只丢弃过期 move/wheel，按键与心跳始终送达。
+// 键鼠事件按类型分流：move/wheel 走无序不重传移动通道（过期即丢，不阻塞队头），
+// 点击/按键/心跳走可靠有序控制通道。点击 down/up 自带坐标，注入前重新定位，
+// 不依赖 move 是否送达；弹出菜单的 hover 更新由 83fps 连发保证，丢一条无碍。
+// 控制通道积压时只丢弃（分流后控制通道内已无 move/wheel），按键与心跳始终送达。
 const CH_CTRL = 'mwfh-ctrl'
 const CH_MOVE = 'mwfh-move'
 
@@ -425,9 +426,9 @@ async function startRtc(node, videoDom) {
     watchPeerState(pc, () => disconnectWatch())
 
     // 控制通道：可靠有序，点击/按键/心跳/释放不允许丢失。
-    // 移动通道：无序 + maxRetransmits=0，高频坐标过期即丢，
-    // 弱网下不会堵住 SCTP 队列。
-    // 两条通道彼此独立，控制消息的送达与排序不受移动消息丢包影响。
+    // 移动通道：无序 + maxRetransmits=0，move/wheel 过期即丢，
+    // 弱网下移动洪流不会堵住控制通道的 SCTP 队头。
+    // 两条通道彼此独立，点击送达不受移动流量与丢包影响。
     dc = pc.createDataChannel(CH_CTRL, {ordered: true})
     dcMove = pc.createDataChannel(CH_MOVE, {ordered: false, maxRetransmits: 0})
     startHeartbeatWhenOpen(dc, 'watch')
@@ -858,10 +859,23 @@ async function peerClose(peer, side) {
 // 移动消息以约 83fps 的频率产生，发送路径上每一次 JSON.parse/stringify
 // 都落在该热路径上。对象输入直接读字段分流，字符串输入才解析，字符串本身
 // 原样透传由 sendMessage 发送，整条路径对对象输入只保留一次序列化。
-/** 发起方发送消息：所有键鼠事件只走可靠有序控制通道 */
+/** 发起方发送消息：move/wheel 走不可靠通道，按键/点击/心跳走可靠有序控制通道 */
 function rtcDcSendMessage(data) {
-    // 建连瞬间 dc 未 open 直接丢弃，绝不回退到无序不重传的移动通道：
-    // 菜单交互依赖 move 连续送达更新 hover，丢包会让右键菜单/托盘菜单点不中。
+    // move/wheel 分流到无序不重传的移动通道：83fps 的移动洪流与点击共用
+    // 一条有序可靠流时，弱网下 SCTP 队头阻塞会把点击的 up 拖后数秒（实测
+    // 一次 down 与 up 注入相隔 9 秒），点击表现为卡死。move 丢失无害——
+    // 83fps 下下一条 12ms 后即到，且 down/up 自带坐标在注入前重新定位，
+    // 点击落点不依赖 move 是否送达。
+    let evt = data
+    if (typeof data === 'string') {
+        try { evt = JSON.parse(data) } catch (e) { evt = null }
+    }
+    if (evt && DISPOSABLE_TYPES.has(evt.t) &&
+        dcMove && dcMove.readyState === 'open') {
+        sendMessage(dcMove, data)
+        return
+    }
+    // 建连瞬间移动通道未 open 时 move 暂走可靠通道，只影响移动流畅度。
     sendMessage(dc, data)
 }
 

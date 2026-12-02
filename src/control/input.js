@@ -472,16 +472,21 @@ class RemoteInputReplayer {
         }
         // 逐条记录按键/点击/释放，落库到 db.json 供卡死回溯；
         // 高频 move/wheel 不记录，避免刷屏淹没关键事件。
+        // 延迟 = 主控端发送时间戳 ts 到本机注入的间隔，>1s 说明通道/网络停滞；
+        // 与阻塞测量配合可区分「网络拖后」与「主进程被注入 API 卡住」。
         if (evt.t === 'down' || evt.t === 'up' || evt.t === 'kd' || evt.t === 'ku' || evt.t === 'releaseAll') {
-            logger.info('INPUT', `注入 ${evt.t} b=${evt.b} d=${evt.d} s=${evt.s}`)
+            const lag = (typeof evt.ts === 'number' && evt.ts > 0)
+                ? ` 延迟=${Math.max(0, Math.min(60000, Date.now() - evt.ts))}ms` : ''
+            logger.info('INPUT', `注入 ${evt.t} b=${evt.b} d=${evt.d} s=${evt.s}${lag}`)
         }
+        const injectStart = Date.now()
         try {
             switch (evt.t) {
                 case 'screen':
                     return true
                 case 'releaseAll':
                     this.releaseAll()
-                    return true
+                    break
                 case 'move':
                     this.#move(evt.qx, evt.qy)
                     break
@@ -508,15 +513,18 @@ class RemoteInputReplayer {
                     }
                     this.#move(tx, ty)
                     // Windows 双击：MSG.time 由 MOUSEINPUT.time 提供，窗口管理器用它判双击。
-                    // 单击立即注入零延迟；d>=2 的第二下把时间戳回溯到第一下之后 60ms，
-                    // 使窗口管理器看到两次 DOWN 相差 60ms < GetDoubleClickTime，必定判双击。
+                    // 单击立即注入零延迟；d>=2 的第二下把时间戳回溯到第一下之后 60ms/下，
+                    // 使窗口管理器看到各次 DOWN 递增且相差 60ms < GetDoubleClickTime，必定判双击。
+                    // 回溯值若已落到现在之后（两次事件到达间隔小于回溯量），退回当前时刻：
+                    // 此时真实间隔本来就小于阈值，用真实时间同样命中双击判定。
                     let downTime = 0
                     if (process.platform === 'win32' && typeof this.backend.tick === 'function') {
-                        const now = this.backend.tick()
+                        const now = this.backend.tick() >>> 0
                         if (clicks >= 2 && this.firstDownSeq !== null) {
-                            downTime = (this.firstDownTick + 60) >>> 0
+                            const back = (this.firstDownTick + 60 * (clicks - 1)) >>> 0
+                            downTime = back < now ? back : now
                         } else {
-                            downTime = now >>> 0
+                            downTime = now
                             if (clicks <= 1) {
                                 this.firstDownTick = downTime
                                 this.firstDownSeq = evt.s
@@ -534,10 +542,13 @@ class RemoteInputReplayer {
                     const clicks = Number(evt.d) > 0 ? Math.min(3, Math.round(Number(evt.d))) : 1
                     let upTime = 0
                     if (process.platform === 'win32' && typeof this.backend.tick === 'function') {
-                        const now = this.backend.tick()
-                        upTime = (clicks >= 2 && this.firstDownSeq !== null)
-                            ? (this.firstDownTick + 70) >>> 0
-                            : now >>> 0
+                        const now = this.backend.tick() >>> 0
+                        if (clicks >= 2 && this.firstDownSeq !== null) {
+                            const back = (this.firstDownTick + 60 * (clicks - 1) + 10) >>> 0
+                            upTime = back < now ? back : now
+                        } else {
+                            upTime = now
+                        }
                     }
                     if (this.backend.button(btn, false, clicks, upTime) !== false) {
                         this.pressedButtons.delete(btn)
@@ -565,11 +576,19 @@ class RemoteInputReplayer {
                 default:
                     break
             }
+            this.#logInjectBlock(evt, injectStart)
             return true
         } catch (err) {
             // 单个事件异常不影响后续事件，直接跳过
+            this.#logInjectBlock(evt, injectStart)
             return false
         }
+    }
+
+    /** 注入调用超过 50ms 记录阻塞：SendInput/SetCursorPos 被系统输入队列挂住时的直接证据 */
+    #logInjectBlock(evt, start) {
+        const dur = Date.now() - start
+        if (dur > 50) logger.warn('INPUT', `注入阻塞 ${evt.t} s=${evt.s} 耗时=${dur}ms`)
     }
 
     /**
@@ -646,7 +665,7 @@ function start() {
     try {
         player = new RemoteInputReplayer()
         logger.success('INPUT', process.platform === 'win32'
-            ? '键鼠注入已就绪（Windows 双击回溯时间戳 v4）'
+            ? '键鼠注入已就绪（Windows 双击回溯 v5，move 分流）'
             : '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
