@@ -2628,10 +2628,10 @@ async function runSuite() {
         ok(/SendInput\(1, inputBuf, INPUT_SIZE\)/.test(inputSrc) &&
             !/function sendBatch\(/.test(inputSrc),
             'Windows 每条 SendInput 只注入一个 INPUT，无批量补偿')
-        ok(!/function jitter\(|activateAt|clickDown|clickUp|resetInputState|buttonAnchor|kernel32|SetForegroundWindow|AttachThreadInput|ShowWindow/.test(inputSrc),
+        ok(!/function jitter\(|activateAt|clickDown|clickUp|resetInputState|buttonAnchor|SetForegroundWindow|AttachThreadInput|ShowWindow/.test(inputSrc),
             '抖动、窗口激活、锚点回拉、启动清键态全部移除')
-        ok(/button: \(btn, down\) =>/.test(inputSrc) &&
-            /sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0\)/.test(inputSrc),
+        ok(/button: \(btn, down, clicks = 1, time = 0\) =>/.test(inputSrc) &&
+            /sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0, time\)/.test(inputSrc),
             '鼠标按键是纯 down/up 事件，不携带定位')
         ok(!/this\.pointer|this\.hasPointer|#track|Sleep\(/.test(inputSrc),
             '位置缓存与同步 Sleep 已移除')
@@ -2641,8 +2641,8 @@ async function runSuite() {
             'Windows 定位改用 SetCursorPos，不再把 MOVE|ABSOLUTE 塞进输入队列')
         ok(/case 'down': \{[\s\S]{0,1400}?this\.#move\(/.test(inputSrc) &&
             /clickAnchor\.get\(btn\)/.test(inputSrc) &&
-            /this\.backend\.button\(btn, true, clicks\)/.test(inputSrc) &&
-            /case 'up': \{[\s\S]{0,1200}?if \(this\.backend\.button\(btn, false, clicks\) !== false\)/.test(inputSrc) &&
+            /this\.backend\.button\(btn, true, clicks, downTime\)/.test(inputSrc) &&
+            /case 'up': \{[\s\S]{0,1200}?if \(this\.backend\.button\(btn, false, clicks, upTime\) !== false\)/.test(inputSrc) &&
             !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
             '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
@@ -2666,7 +2666,8 @@ async function runSuite() {
                             events.push({
                                 flags: buf.readUInt32LE(off + 20),
                                 dx: buf.readInt32LE(off + 8),
-                                dy: buf.readInt32LE(off + 12)
+                                dy: buf.readInt32LE(off + 12),
+                                time: buf.readUInt32LE(off + 24)
                             })
                         }
                         calls.push({n, events})
@@ -2676,6 +2677,7 @@ async function runSuite() {
                     if (/GetSystemMetrics/.test(sig)) return (idx) => idx === 0 ? 1920 : 1080
                     if (/keybd_event/.test(sig)) return () => {}
                     if (/MapVirtualKeyA/.test(sig)) return () => 0
+                    if (/GetTickCount/.test(sig)) return () => 1000
                     return () => 0
                 }
             }
@@ -2730,25 +2732,31 @@ async function runSuite() {
                     p.play({t: 'up', b: 2, qx: 65535, qy: 65535, s: 5})
                     ok(calls.length === 1 && (calls[0].events[0].flags & 0x0010) !== 0,
                         '右键抬起是纯 RIGHTUP')
-                    // 双击：浏览器 detail=2 的第二下落回第一下锚点，两次 DOWN 分三次 SendInput 独立投递
+                    // 双击：d=1 立即注入零延迟，d=2 把 MSG.time 回溯到第一下之后 60ms。
+                    // 窗口管理器按两次 DOWN 的 MSG.time 差判双击，网络延迟不再影响判定。
                     cursors.length = 0
                     calls.length = 0
                     const QMAX = 65535
                     const qx = (px) => Math.round(px * QMAX / 1920)
                     const qy = (py) => Math.round(py * QMAX / 1080)
                     p.play({t: 'down', b: 0, qx: qx(500), qy: qy(400), d: 1, s: 6})
+                    const firstDownTime = calls[0].events[0].time
                     p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 1, s: 7})
                     p.play({t: 'move', qx: qx(504), qy: qy(400), s: 8})
                     cursors.length = 0
+                    calls.length = 0
                     p.play({t: 'down', b: 0, qx: qx(504), qy: qy(400), d: 2, s: 9})
                     ok(cursors.length === 1 && cursors[0].x === 500 && cursors[0].y === 400,
                         '双击第二下落回第一下锚点 (500,400)，缩放手抖不改变命中位置',
                         JSON.stringify(cursors))
-                    ok(calls.length === 3 && calls.every(c => c.n === 1) &&
-                        (calls[0].events[0].flags & DOWN) !== 0 &&
-                        (calls[1].events[0].flags & UP) !== 0 &&
-                        (calls[2].events[0].flags & DOWN) !== 0,
-                        '双击两次 DOWN 分三次 SendInput 独立投递（30ms 真实间隔，系统时间戳递增）',
+                    ok(calls.length === 1 && (calls[0].events[0].flags & DOWN) !== 0 &&
+                        calls[0].events[0].time === firstDownTime + 60,
+                        '第二下 DOWN 时间戳回溯到第一下 +60ms（窗口管理器据此判双击）',
+                        JSON.stringify(calls))
+                    p.play({t: 'up', b: 0, qx: qx(504), qy: qy(400), d: 2, s: 10})
+                    ok((calls[1].events[0].flags & UP) !== 0 &&
+                        calls[1].events[0].time === firstDownTime + 70,
+                        '第二下 UP 时间戳回溯到第一下 +70ms',
                         JSON.stringify(calls))
                     p.destroy()
                 })
@@ -2913,8 +2921,8 @@ async function runSuite() {
             '注入器不再导出 parkCursor，新方案无需物理归位')
         ok(!/CLICK_RESHOW_MS|parkCursor|cursor\.forceHide/.test(sysSrc),
             '点击后无 park 与光标重隐残留')
-        ok(/button: \(btn, down\) =>/.test(inputSrc) &&
-            /sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0\)/.test(inputSrc) &&
+        ok(/button: \(btn, down, clicks = 1, time = 0\) =>/.test(inputSrc) &&
+            /sendMouse\(down \? pair\[0\] : pair\[1\], 0, 0, 0, time\)/.test(inputSrc) &&
             !/Sleep\(/.test(inputSrc),
             'Windows 按键是纯 SendInput，无定位回拉与同步 Sleep')
         ok(/const inputBuf = Buffer\.alloc\(INPUT_SIZE\)/.test(inputSrc) &&

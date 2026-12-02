@@ -117,6 +117,7 @@ function wheelSteps(dy) {
  */
 function createWinBackend(koffi) {
     const user32 = koffi.load('user32.dll')
+    const kernel32 = koffi.load('kernel32.dll')
     const SetCursorPos = user32.func('bool SetCursorPos(int x, int y)')
     const SendInput = user32.func('uint32 SendInput(uint32 nInputs, void* pInputs, int cbSize)')
     const keybdEvent = user32.func('void keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)')
@@ -140,23 +141,21 @@ function createWinBackend(koffi) {
     const INPUT_SIZE = x64 ? 40 : 28
     const UNION_OFF = x64 ? 8 : 4
 
-    // 双击两次 DOWN 之间必须有真实时间间隔：SendInput 一次投多条时系统给它们填同一时间戳，
-    // 第二次 DOWN 不会生成 WM_LBUTTONDBLCLK；dwTime 字段不用于制造播放延迟。
-    const sleepSync = (ms) => {
-        const sab = new SharedArrayBuffer(4)
-        Atomics.wait(new Int32Array(sab), 0, 0, ms)
-    }
+    // MOUSEINPUT.time 成为 MSG.time，窗口管理器用它检测双击（Raymond Chen 确认）。
+    // 该字段用于回溯时间戳，不用于制造投递延迟；双击判定看两次 DOWN 的 MSG.time 差。
+    const GetTickCount = kernel32.func('uint32 GetTickCount()')
 
     const inputBuf = Buffer.alloc(INPUT_SIZE)
     inputBuf.writeUInt32LE(INPUT_MOUSE, 0)
     if (x64) inputBuf.writeBigUInt64LE(0n, UNION_OFF + 24)
     else inputBuf.writeUInt32LE(0, UNION_OFF + 20)
 
-    function sendMouse(flags, dx, dy, data) {
+    function sendMouse(flags, dx, dy, data, time = 0) {
         inputBuf.writeInt32LE(dx | 0, UNION_OFF)
         inputBuf.writeInt32LE(dy | 0, UNION_OFF + 4)
         inputBuf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
         inputBuf.writeUInt32LE(flags >>> 0, UNION_OFF + 12)
+        inputBuf.writeUInt32LE(time >>> 0, UNION_OFF + 16)
         return SendInput(1, inputBuf, INPUT_SIZE) === 1
     }
 
@@ -181,22 +180,10 @@ function createWinBackend(koffi) {
             return {width: w, height: h}
         },
         move: (x, y) => setCursor(x, y),
-        button: (btn, down, clicks = 1) => {
+        tick: () => GetTickCount(),
+        button: (btn, down, clicks = 1, time = 0) => {
             const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            return sendMouse(down ? pair[0] : pair[1], 0, 0, 0)
-        },
-        // 双击：DOWN → sleep → UP → sleep → DOWN，三次独立 SendInput。
-        // Windows 按两次 DOWN 的 GetMessageTime 差判双击，必须严格递增且 < GetDoubleClickTime。
-        // 一次 SendInput 投多条时系统给全部事件填同一时间戳，第二次 DOWN 只生成普通点击；
-        // MOUSEINPUT.time 不用于制造间隔。本地 30ms×2 不受网络抖动影响。
-        doubleClick: (btn) => {
-            const pair = BTN_FLAGS[btn] || BTN_FLAGS[0]
-            const d1 = sendMouse(pair[0], 0, 0, 0)
-            sleepSync(30)
-            const u1 = sendMouse(pair[1], 0, 0, 0)
-            sleepSync(30)
-            const d2 = sendMouse(pair[0], 0, 0, 0)
-            return d1 && u1 && d2
+            return sendMouse(down ? pair[0] : pair[1], 0, 0, 0, time)
         },
         wheel: (dy) => {
             const steps = wheelSteps(dy)
@@ -393,14 +380,11 @@ class RemoteInputReplayer {
         // 按钮 → 第一下按下的物理像素落点。浏览器 detail>=2 时吸附回该点，
         // 让 Windows 的双击位置差为 0，免受主控端手抖经视频缩放放大的影响。
         this.clickAnchor = new Map()
-        // Windows 双击合并窗口：系统按「两次 DOWN 的时间差 < GetDoubleClickTime」判双击。
-        // 主控端 100ms 内的两次 down 经网络到达后可能相隔超过 500ms，时间条件被破坏。
-        // detail 是浏览器在主控端本地判定的权威信号，d=1 先暂存，窗口内收到 d=2 就把
-        // 两次 DOWN 由后端分三次 SendInput 独立投递（30ms 间隔）；窗口到期仍无 d=2 则按单击发出。
-        this.clickMergeMs = 300
-        this.pendingClick = null
-        this.pendingUp = null
-        this.clickMergeTimer = null
+        // Windows 双击：detail 是浏览器在主控端本地判定的权威信号。
+        // 单击立即注入零延迟；d>=2 的第二下把 MSG.time 回溯到第一下之后 60ms，
+        // 让窗口管理器按两次 DOWN 的时间差判双击，不受网络延迟影响。
+        this.firstDownSeq = null
+        this.firstDownTick = 0
         this.lastSeq = -1
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
@@ -467,65 +451,6 @@ class RemoteInputReplayer {
         }
     }
 
-    /**
-     * Windows 单击延迟合并：先把 detail=1 的按下暂存，等待同一按钮 detail>=2 的第二下。
-     * 收到第二下就把两次 DOWN 交给后端 doubleClick 分三次独立投递；超时未收到则按单击补发。
-     * 只在 Windows 且事件带 detail 时启用，其它平台/旧事件格式行为不变。
-     * @returns {boolean} 事件是否已被合并逻辑接管
-     */
-    #mergeWinClick(btn, clicks, tx, ty, seq) {
-        if (process.platform !== 'win32' || typeof this.backend.doubleClick !== 'function') return false
-        if (clicks === 1) {
-            this.#flushWinClick()
-            this.pendingClick = {btn, tx, ty}
-            this.pendingUp = false
-            this.clickMergeTimer = setTimeout(() => this.#flushWinClick(), this.clickMergeMs)
-            logger.info('INPUT', `Windows 单击暂存 b=${btn} s=${seq} 等待第二下`)
-            return true
-        }
-        if (clicks >= 2 && this.pendingClick && this.pendingClick.btn === btn) {
-            const first = this.pendingClick
-            this.pendingClick = null
-            this.pendingUp = false
-            if (this.clickMergeTimer) {
-                clearTimeout(this.clickMergeTimer)
-                this.clickMergeTimer = null
-            }
-            this.#move(first.tx, first.ty)
-            const merged = this.backend.doubleClick(btn) !== false
-            if (merged) {
-                this.pressedButtons.add(btn)
-                this.pressedAt.set('b' + btn, Date.now())
-            }
-            logger.info('INPUT', `Windows 双击合并 b=${btn} s=${seq} 批次=${merged ? '已投递' : '失败'}`)
-            return true
-        }
-        return false
-    }
-
-    /** 把暂存的单击补发出去；up 已先到时紧接着发出，保持一次完整点击。 */
-    #flushWinClick() {
-        const p = this.pendingClick
-        if (!p) return
-        if (this.clickMergeTimer) {
-            clearTimeout(this.clickMergeTimer)
-            this.clickMergeTimer = null
-        }
-        this.pendingClick = null
-        const hasUp = this.pendingUp
-        this.pendingUp = false
-        logger.info('INPUT', `Windows 单击补发 b=${p.btn}（未等到第二下）`)
-        this.#move(p.tx, p.ty)
-        if (this.backend.button(p.btn, true, 1) !== false) {
-            this.pressedButtons.add(p.btn)
-            this.pressedAt.set('b' + p.btn, Date.now())
-        }
-        if (hasUp && this.backend.button(p.btn, false, 1) !== false) {
-            this.pressedButtons.delete(p.btn)
-            this.pressedAt.delete('b' + p.btn)
-        }
-    }
-
     /** 播放单个远端输入事件，按事件类型分派到后端或状态集合。
      * 仅移动通道事件做 seq 过滤，防止重复/乱序导致位置回退。
      * @param {object} evt 事件对象，t 为类型，s 为序号，其余字段按类型携带参数
@@ -581,9 +506,24 @@ class RemoteInputReplayer {
                             this.clickAnchor.set(btn, {qx, qy})
                         }
                     }
-                    if (typeof evt.d === 'number' && this.#mergeWinClick(btn, clicks, tx, ty, evt.s)) break
                     this.#move(tx, ty)
-                    if (this.backend.button(btn, true, clicks) !== false) {
+                    // Windows 双击：MSG.time 由 MOUSEINPUT.time 提供，窗口管理器用它判双击。
+                    // 单击立即注入零延迟；d>=2 的第二下把时间戳回溯到第一下之后 60ms，
+                    // 使窗口管理器看到两次 DOWN 相差 60ms < GetDoubleClickTime，必定判双击。
+                    let downTime = 0
+                    if (process.platform === 'win32' && typeof this.backend.tick === 'function') {
+                        const now = this.backend.tick()
+                        if (clicks >= 2 && this.firstDownSeq !== null) {
+                            downTime = (this.firstDownTick + 60) >>> 0
+                        } else {
+                            downTime = now >>> 0
+                            if (clicks <= 1) {
+                                this.firstDownTick = downTime
+                                this.firstDownSeq = evt.s
+                            }
+                        }
+                    }
+                    if (this.backend.button(btn, true, clicks, downTime) !== false) {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
                     }
@@ -592,16 +532,14 @@ class RemoteInputReplayer {
                 case 'up': {
                     const btn = Number(evt.b) || 0
                     const clicks = Number(evt.d) > 0 ? Math.min(3, Math.round(Number(evt.d))) : 1
-                    if (process.platform === 'win32' && this.pendingClick &&
-                        this.pendingClick.btn === btn && clicks <= 1) {
-                        // 第一下的 up 先到：暂存，等合并窗口内是否出现 detail>=2 的第二下，
-                        // 并重启窗口计时（人手双击的间隔从 up 之后算起）。
-                        this.pendingUp = true
-                        if (this.clickMergeTimer) clearTimeout(this.clickMergeTimer)
-                        this.clickMergeTimer = setTimeout(() => this.#flushWinClick(), this.clickMergeMs)
-                        break
+                    let upTime = 0
+                    if (process.platform === 'win32' && typeof this.backend.tick === 'function') {
+                        const now = this.backend.tick()
+                        upTime = (clicks >= 2 && this.firstDownSeq !== null)
+                            ? (this.firstDownTick + 70) >>> 0
+                            : now >>> 0
                     }
-                    if (this.backend.button(btn, false, clicks) !== false) {
+                    if (this.backend.button(btn, false, clicks, upTime) !== false) {
                         this.pressedButtons.delete(btn)
                         this.pressedAt.delete('b' + btn)
                     }
@@ -660,13 +598,7 @@ class RemoteInputReplayer {
     }
 
     releaseAll(extraCodes = []) {
-        // 断连/失焦时丢弃尚未发出的暂存点击，避免补发一条迟到的单击。
-        if (this.clickMergeTimer) {
-            clearTimeout(this.clickMergeTimer)
-            this.clickMergeTimer = null
-        }
-        this.pendingClick = null
-        this.pendingUp = false
+        this.firstDownSeq = null
         for (const code of this.pressedKeys) {
             try {
                 if (this.backend.key(code, false) !== false) this.pressedKeys.delete(code)
@@ -714,7 +646,7 @@ function start() {
     try {
         player = new RemoteInputReplayer()
         logger.success('INPUT', process.platform === 'win32'
-            ? '键鼠注入已就绪（Windows 双击合并 v3）'
+            ? '键鼠注入已就绪（Windows 双击回溯时间戳 v4）'
             : '键鼠注入已就绪')
     } catch (err) {
         logger.error('INPUT', '键鼠控制初始化失败，请检查系统辅助功能权限', err)
