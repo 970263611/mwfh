@@ -29,6 +29,8 @@ const logger = require('../core/logger')
 
 // Win32 消息与样式常量
 const WM_DROPFILES = 0x0233
+const WM_NCHITTEST = 0x0084
+const HTCLIENT = 1
 const WM_LBUTTONUP = 0x0202
 const WM_MOUSEMOVE = 0x0200
 const WM_COPYGLOBALDATA = 0x0049
@@ -64,6 +66,8 @@ let lastError = ''
 let lastSyncLogAt = 0
 let lastPumpErrorAt = 0
 let lastMoveLogAt = 0
+let lastMsgStatAt = 0
+let msgStat = {}
 let oleInitedByUs = false
 
 /** 把 JS 字符串转成 Win32 宽字符缓冲区（含结尾 NUL） */
@@ -92,6 +96,23 @@ function readDropFiles(hDrop) {
 
 /** 窗口过程：只处理拖放文件与点击，其余交给默认过程 */
 function wndProc(target, msg, wParam, lParam) {
+    // 全量消息计数：每 5 秒汇总一次窗口实际收到的消息 ID。日志里能看到
+    // 0x84(WM_NCHITTEST)、0x200(WM_MOUSEMOVE)、0x233(WM_DROPFILES) 分别有没有到，
+    // 一次区分三种卡点：完全没消息=窗口没盖到位置；有 NCHITTEST 没 DROP=OLE 源
+    // 拒绝投递；有 DROP=前端派发问题。这是定位拖放最后一公里的关键证据。
+    msgStat[msg] = (msgStat[msg] || 0) + 1
+    const statNow = Date.now()
+    if (statNow - lastMsgStatAt >= 5000) {
+        lastMsgStatAt = statNow
+        const summary = Object.keys(msgStat)
+            .map((k) => `0x${Number(k).toString(16)}:${msgStat[k]}`)
+            .join(' ')
+        logger.info('DROP', '窗口消息统计 ' + summary)
+        msgStat = {}
+    }
+    // 强制命中测试为客户区：分层窗口在部分系统（尤其云桌面/RDP 的虚拟显卡）
+    // 下会被 DefWindowProc 判成 HTTRANSPARENT，导致拖放和点击全部穿透到下层。
+    if (msg === WM_NCHITTEST) return HTCLIENT
     if (msg === WM_DROPFILES) {
         const paths = readDropFiles(wParam)
         api.DragFinish(wParam)
@@ -184,7 +205,10 @@ function sync() {
         const now = Date.now()
         if (now - lastSyncLogAt >= 5000) {
             lastSyncLogAt = now
-            logger.info('DROP', `透明窗口对齐：x=${x} y=${y} ${w}x${h} scale=${scale} front=${foreground}`)
+            logger.info('DROP',
+                `透明窗口对齐：x=${x} y=${y} ${w}x${h} | ` +
+                `内容区原点=(${bounds.x},${bounds.y}) 上传区CSS=(${dropRect.left},${dropRect.top}) ` +
+                `${dropRect.width}x${dropRect.height} scale=${scale} front=${foreground} inside=${inside}`)
         }
     } catch (err) {
         lastError = err.message

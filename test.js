@@ -3617,6 +3617,15 @@ async function runSuite() {
             '接收窗口用非零 alpha 透明保留鼠标 hit-test，且不带 NOACTIVATE 避免拖放被跳过')
         ok(/WM_MOUSEMOVE/.test(dropSrc) && /鼠标命中透明窗口/.test(dropSrc),
             '拖放命中诊断：鼠标经过透明窗口留痕，区分 hit-test 失败与 OLE 投递失败')
+        ok(/WM_NCHITTEST = 0x0084/.test(dropSrc) && /HTCLIENT = 1/.test(dropSrc) &&
+            /if \(msg === WM_NCHITTEST\) return HTCLIENT/.test(dropSrc),
+            '强制命中测试返回 HTCLIENT，避免云桌面下分层窗口被判穿透')
+        ok(/窗口消息统计/.test(dropSrc) && /msgStat\[msg\]/.test(dropSrc),
+            '窗口过程按 5 秒汇总收到的消息 ID，定位拖放最后一公里卡点')
+        ok(/内容区原点=\(\$\{bounds\.x\},\$\{bounds\.y\}\)/.test(dropSrc) &&
+            /上传区CSS=\(\$\{dropRect\.left\},\$\{dropRect\.top\}\)/.test(dropSrc) &&
+            /inside=\$\{inside\}/.test(dropSrc),
+            '对齐日志打印坐标换算输入与鼠标命中状态，验证有无二次缩放')
         ok(/ERROR_CLASS_ALREADY_EXISTS = 1410/.test(dropSrc) && /msgBuf: \{hwnd: 0/.test(dropSrc),
             '重复窗口类容错且 MSG 缓冲完整初始化，避免消息泵读脏数据')
         ok(/收到 WM_DROPFILES/.test(dropSrc) && /透明窗口对齐/.test(dropSrc) &&
