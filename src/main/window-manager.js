@@ -61,6 +61,11 @@ function createWindow() {
             contextIsolation: true,
             nodeIntegration: false,
             desktopCapturer: true,
+            // 被控端接通后主窗口最小化让出屏幕：Chromium 对后台窗口会停
+            // requestAnimationFrame、塌 canvas.captureStream 帧率，画面卡成
+            // 个位数 fps（实测「画面慢一大拍」的直接根因）。关闭节流后
+            // 最小化期间采集、解码、编码、视频发送与键鼠事件全部照常运转。
+            backgroundThrottling: false,
             preload: path.join(__dirname, '../renderer/preload.js')
         }
     })

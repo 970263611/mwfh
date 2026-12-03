@@ -36,9 +36,9 @@ function register() {
         await ctx.db.write()
     })
 
-    ipcMain.on('addTrace', async (event, trace) => {
-        ctx.db.data.traces.unshift(trace)
-        await ctx.db.write()
+    // 渲染层日志转交主进程统一出口：写库、去重、推送刷新各只做一次
+    ipcMain.on('addTrace', (event, trace) => {
+        logger.writeTrace(trace)
     })
 
     ipcMain.on('clearTrace', async () => {
@@ -83,6 +83,16 @@ function register() {
         } catch (err) {
             logger.error('CONFIG', '复制文字失败，请检查系统剪贴板权限', err)
             return false
+        }
+    })
+
+    // 读取系统剪贴板文本，供远控会话的剪贴板互通轮询使用
+    ipcMain.handle('get-clipboard-text', async () => {
+        try {
+            return clipboard.readText()
+        } catch (err) {
+            logger.error('CONFIG', '读取剪贴板失败，请检查系统剪贴板权限', err)
+            return ''
         }
     })
 

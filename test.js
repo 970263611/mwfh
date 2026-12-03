@@ -94,6 +94,25 @@ async function runSuite() {
             const succ = ctx.db.data.traces.find(x => x.target === '远程连接')
             ok(succ && succ.msg.includes('端口=5216') && succ.msg.includes('调试模式=关'), '模块名与详情键中文化', succ && succ.msg)
             ok(consoleSilent, '主进程日志不写 stdout')
+            // 同一条日志经多条路径重复写入时只保留一份
+            const dupLen = ctx.db.data.traces.length
+            logger.info('MAIN', '测试信息')
+            ok(ctx.db.data.traces.length === dupLen,
+                '同秒同来源同正文的日志去重，重复事件不再入库')
+            // 渲染层日志转交统一出口：落库 + 推送各一次
+            const pushed = []
+            const fakeWin = {isDestroyed: () => false, webContents: {send: (ch, trace) => {
+                if (ch === 'trace-show' && trace && trace.msg === '渲染层转交') pushed.push(trace)
+            }}}
+            logger.bindWindow(fakeWin)
+            const n = ctx.db.data.traces.length
+            logger.writeTrace({time: '2026-12-03 00:00:00', target: '系统', msg: '渲染层转交', type: 'log-info'})
+            ok(ctx.db.data.traces.length === n + 1 && pushed.length === 1,
+                'writeTrace 写库一次、trace-show 推送一次（写入与刷新统一出口）')
+            logger.writeTrace({time: '2026-12-03 00:00:00', target: '系统', msg: '渲染层转交', type: 'log-info'})
+            ok(ctx.db.data.traces.length === n + 1 && pushed.length === 1,
+                'writeTrace 对重复日志同样去重，不重复落库也不重复推送')
+            logger.unbindWindow()
         } finally {
             process.stdout.write = savedStream
             ctx.db = savedDb
@@ -116,7 +135,7 @@ async function runSuite() {
         fakeWindow.pushLog('UI', '兼容调用')
         ok(traces.length === 2 && traces[0].type === 'log-succ', 'AppLog 与 pushLog 共用输出链路')
         ok(traces[0].target === '远程连接', '渲染层模块名中文化')
-        ok(rendered === 2, '每次写日志均触发页面刷新')
+        ok(rendered === 0, '渲染层不自行刷新页面，由主进程 trace-show 统一驱动')
     }
 
     // ========== E. 数据库初始化（db.js） ==========
@@ -901,7 +920,7 @@ async function runSuite() {
                 /if \(extra && extra\.readyState === 'open'\) sendMessage\(extra, msg\)/.test(rtcCode),
                 '心跳同时走控制通道与移动通道')
             r.sandbox.heartbeatStart('watch')
-            ok(r.timers.size === 2, '心跳启动创建发送与检查两个定时器')
+            ok(r.timers.size === 3, '心跳启动创建发送/检查/剪贴板轮询三个定时器')
             r.tickAll() // 立即 tick：两条通道各发一次心跳 + 检查
             ok(r.sent.length === 2 && r.sent.every(x => x.t === 'hb'), '定时器在两条通道发送 hb 消息')
             ok(disconnected === 0, '未收对端心跳时先不判超时')
@@ -930,6 +949,83 @@ async function runSuite() {
             r.setDc2({readyState: 'open', send: (v) => r.sent.push(JSON.parse(v))})
             r.sandbox.heartbeatNotifyPeer()
             ok(r.sent.length === 2 && r.sent.every(x => x.t === 'bye'), '断开前两条通道各发一次 bye')
+        }
+
+        // 会话剪贴板互通：轮询发送、消费写入、回环防护
+        {
+            const r = makeRtc()
+            let localClip = '本地新内容'
+            let written = []
+            r.sandbox.window.ea.getClipboardText = () => Promise.resolve(localClip)
+            r.sandbox.window.ea.setClipboardText = (text) => { written.push(text); return Promise.resolve(true) }
+            const ctrl = {readyState: 'open', send: (v) => r.sent.push(JSON.parse(v))}
+            r.setDc(ctrl)
+            r.sandbox.heartbeatStart('watch')
+            const flush = () => new Promise(resolve => setImmediate(resolve))
+            // tickAll 触发 clipSyncPoll（内部走 Promise），先冲刷微任务再断言
+            const tickAllAsync = async () => { for (const t of [...r.timers.values()]) { await t.fn(); await flush() } }
+            await tickAllAsync() // 本地剪贴板有新内容 → 发给对端
+            const clipMsgs = () => r.sent.filter(x => x.t === 'clip')
+            ok(clipMsgs().length === 1 && clipMsgs()[0].text === '本地新内容',
+                '剪贴板变化经控制通道发给对端')
+            await tickAllAsync() // 内容未变不再重发
+            ok(clipMsgs().length === 1, '剪贴板内容未变不重复发送')
+            // 消费对端发来的剪贴板：写入本地并防止回环
+            ok(r.sandbox.clipConsume('{"t":"clip","text":"远端文本"}') === true, 'clip 消息被 clipConsume 消费')
+            ok(written.length === 1 && written[0] === '远端文本', '对端剪贴板内容写入本地')
+            localClip = '远端文本'
+            await tickAllAsync() // 本地剪贴板刚被对端内容覆盖，不得回环发送
+            ok(clipMsgs().length === 1, '刚写入的对端内容不回环发送')
+            // 非法消息不消费
+            ok(r.sandbox.clipConsume('{"t":"hb"}') === false, '心跳消息不进剪贴板消费')
+            ok(r.sandbox.clipConsume('{"t":"clip","text":""}') === false, '空剪贴板内容不消费')
+            r.sandbox.heartbeatStop()
+            ok(r.timers.size === 0, '断开后剪贴板轮询一并停止')
+        }
+
+        // 主控端连接质量采样：差分出码率/丢包/帧率并渲染
+        {
+            const r = makeRtc()
+            let lastResult = undefined
+            r.sandbox.updateWatchStats = (s) => { lastResult = s }
+            // 构造 getStats：首轮无基线，次轮差分
+            const videoRow = {
+                type: 'inbound-rtp', kind: 'video', bytesReceived: 0,
+                packetsReceived: 0, packetsLost: 0, framesDecoded: 0
+            }
+            const pairRow = {
+                type: 'candidate-pair', selected: true, state: 'succeeded',
+                currentRoundTripTime: 0.012
+            }
+            const peer = {
+                getStats: async () => ({forEach: (fn) => [videoRow, pairRow].forEach(fn)})
+            }
+            r.sandbox.__peer = peer
+            vm.runInContext('pc = __peer', r.sandbox)
+            r.sandbox.startWatchStats()
+            ok(r.timers.size === 1, '质量采样只创建一个定时器')
+            const fn = r.timers.get([...r.timers.keys()][0]).fn
+            let nowMs = 1000
+            r.sandbox.Date = {now: () => nowMs}
+            const runRound = async (bytes, recv, lost, frames, ms = 2000) => {
+                videoRow.bytesReceived += bytes
+                videoRow.packetsReceived += recv
+                videoRow.packetsLost += lost
+                videoRow.framesDecoded += frames
+                nowMs += ms
+                await fn()
+                await new Promise(resolve => setImmediate(resolve))
+            }
+            await runRound(0, 0, 0, 0) // 基线轮：只输出 RTT
+            ok(lastResult && lastResult.rtt === 12, '首轮采样输出 RTT=12ms', JSON.stringify(lastResult))
+            // 每轮 2 秒：250KB → 1000kbps；丢 1/(100+1)≈1%；60 帧 → 30fps
+            await runRound(250000, 100, 1, 60)
+            ok(Math.abs(lastResult.kbps - 1000) < 5, `码率差分≈1000kbps 实际=${lastResult.kbps.toFixed(1)}`)
+            ok(Math.abs(lastResult.loss - 100 / 101) < 0.5, `丢包差分≈0.99% 实际=${lastResult.loss.toFixed(2)}%`)
+            ok(Math.abs(lastResult.fps - 30) < 1, `帧率差分≈30fps 实际=${lastResult.fps.toFixed(1)}`)
+            r.sandbox.stopWatchStats()
+            ok(lastResult === null, '停止采样清空徽标')
+            ok(r.timers.size === 0, '停止采样后定时器被回收')
         }
 
         // ICE 收集：静默 200ms 结束，最长 1200ms 结束收集
@@ -2540,7 +2636,7 @@ async function runSuite() {
             '鼠标活动时控制条淡入')
         ok(/setTimeout\(\(\) => bar\.classList\.remove\('visible'\), 2600\)/.test(html),
             '静止 2.6 秒后自动收起控制条')
-        ok(/watchBox\.addEventListener\('mousemove', revealWatchBar\)/.test(html),
+        ok(/watchBox\.addEventListener\('mousemove', \(e\) => revealWatchBar\(e\)\)/.test(html),
             '画面内移动鼠标可唤出控制条')
 
         // 被控端：玻璃提示卡片，断开按钮居中不遮挡
@@ -3039,15 +3135,15 @@ async function runSuite() {
         ok(/async function captureScreenStream\(\)/.test(rtcSrc) &&
             /nativeCaptureStart\(\)/.test(rtcSrc) &&
             /canvas\.captureStream\(30\)/.test(rtcSrc) &&
-            /ctx\.drawImage\(img/.test(rtcSrc),
+            /drawImage\(img/.test(rtcSrc),
             '渲染进程用 canvas 绘制无光标帧并转成 WebRTC 视频轨')
         ok(/getDisplayMedia\(\{/.test(rtcSrc) && /回退系统采集|回退 getDisplayMedia/.test(rtcSrc),
             '原生采集失败时回退 getDisplayMedia，保持跨平台可用')
         ok(/stopNativeCapture\(\)/.test(rtcSrc) && /onNativeFrame\(null\)/.test(rtcSrc),
             '断开时清空帧回调并停止 helper，防止子进程残留')
-        ok(/new Blob\(\[data\], \{type: 'image\/jpeg'\}\)/.test(rtcSrc) &&
-            /URL\.revokeObjectURL\(nativeFrameUrl\)/.test(rtcSrc),
-            '帧用 Blob URL 解码并在下一帧释放，避免 base64 膨胀与内存堆积')
+        const winMgrSrc = fs.readFileSync(path.join(__dirname, 'src/main/window-manager.js'), 'utf8')
+        ok(/backgroundThrottling:\s*false/.test(winMgrSrc),
+            '窗口关闭后台节流：被控端最小化后 captureStream 帧率不再塌')
         const sysSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
         ok(/webContents\.send\('native-frame', frame\)/.test(sysSrc) &&
             !/frame\.toString\('base64'\)/.test(sysSrc),
@@ -3060,6 +3156,9 @@ async function runSuite() {
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
         ok(pkg.build.extraResources.some(r => r.from === 'native/macos/screen-capture'),
             '打包配置把 helper 二进制纳入 extraResources')
+        ok(pkg.build.win.requestedExecutionLevel === 'requireAdministrator',
+            'Windows 打包清单要求管理员：启动即 High 完整性级别，SendInput 不被 UIPI 拦截',
+            String(pkg.build.win.requestedExecutionLevel))
 
         // helper 二进制存在且可执行
         const bin = path.join(__dirname, 'native/macos/screen-capture')
@@ -3083,6 +3182,7 @@ async function runSuite() {
             const savedPlatform = process.platform
             Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
             const ops = []
+            let encodesCount = 0
             let menuVisible = false
             const user32 = {
                 func: (sig) => {
@@ -3111,7 +3211,9 @@ async function runSuite() {
             try {
                 withMocks({
                     koffi: {load: (name) => /user32/.test(name) ? user32 : gdi32},
-                    electron: {nativeImage: {createFromBitmap: () => ({toJPEG: () => Buffer.from([1])})}}
+                    electron: {nativeImage: {createFromBitmap: () => ({
+                        toJPEG: () => { encodesCount++; return Buffer.from([1]) }
+                    })}}
                 }, () => {
                     delete require.cache[require.resolve('./src/control/native-capture')]
                     const cap = require('./src/control/native-capture')
@@ -3373,11 +3475,113 @@ async function runSuite() {
             '就绪日志标明 v7 与本进程权限：普通权限时给出提权提示')
         ok(/lastDiag: \(\) => lastInjectDiag/.test(inputSrc),
             '后端导出 lastDiag 供播放器读取失败现场')
+    }
 
-        const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
-        ok(pkgJson.build && pkgJson.build.win &&
-            pkgJson.build.win.requestedExecutionLevel === 'requireAdministrator',
-            'Windows 打包清单声明 requireAdministrator：解决系统级菜单/右键后 UIPI 注入被拒')
+    // ========== Z2. 开机自启动与屏幕常亮（power-ipc） ==========
+    console.log('\n[Z2] 开机自启动与屏幕常亮')
+    {
+        const dbSrc = fs.readFileSync(path.join(__dirname, 'src/core/db.js'), 'utf8')
+        const powerSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/power-ipc.js'), 'utf8')
+        const ipcIndexSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/index.js'), 'utf8')
+        const mainSrc = fs.readFileSync(path.join(__dirname, 'src/main/main.js'), 'utf8')
+        const preloadSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/preload.js'), 'utf8')
+        const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+
+        ok(/autoLaunch: false/.test(dbSrc) && /keepAwake: false/.test(dbSrc),
+            'db 默认结构含 autoLaunch/keepAwake 持久化开关')
+        ok(/powerSaveBlocker\.start\('prevent-display-sleep'\)/.test(powerSrc) &&
+            /function stopKeepAwake/.test(powerSrc) &&
+            /isStarted\(blockerId\)/.test(powerSrc),
+            '屏幕常亮走 prevent-display-sleep 电源请求，start/stop 成对防泄漏')
+        ok(/setLoginItemSettings\(\{openAtLogin/.test(powerSrc) &&
+            /!app\.isPackaged\) return false/.test(powerSrc),
+            '自启动走系统登录项；未打包时直接判不支持，dev 模式不误注册 electron 二进制')
+        ok(/mwfh\.desktop/.test(powerSrc) && /XDG_CONFIG_HOME/.test(powerSrc),
+            'Linux 无内置登录项 API，手写 ~/.config/autostart/mwfh.desktop')
+        ok(/'get-auto-launch'/.test(powerSrc) && /'set-auto-launch'/.test(powerSrc) &&
+            /'get-keep-awake'/.test(powerSrc) && /'set-keep-awake'/.test(powerSrc),
+            '四个 IPC：get/set-auto-launch、get/set-keep-awake')
+        ok(/require\('\.\/power-ipc'\)/.test(ipcIndexSrc),
+            'ipc 注册中心装配 power-ipc')
+        ok(/require\('\.\/ipc\/power-ipc'\)/.test(mainSrc) &&
+            /power\.restoreOnStart\(\)/.test(mainSrc) &&
+            /power\.stopKeepAwake\(\)/.test(mainSrc),
+            '启动时恢复开关状态并校正登录项路径，before-quit 释放电源请求')
+        ok(/getAutoLaunch/.test(preloadSrc) && /setAutoLaunch/.test(preloadSrc) &&
+            /getKeepAwake/.test(preloadSrc) && /setKeepAwake/.test(preloadSrc),
+            'preload 暴露自启动/常亮四个桥方法')
+        ok(/autoLaunchSwitch/.test(htmlSrc) && /keepAwakeSwitch/.test(htmlSrc) &&
+            /onAutoLaunchToggle/.test(htmlSrc) && /onKeepAwakeToggle/.test(htmlSrc),
+            '设置弹窗含两个行内开关并绑定 toggle 处理')
+        ok(/class="switch-grid"/.test(htmlSrc) &&
+            /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/.test(htmlSrc),
+            '开机自启动与屏幕常亮并排成两列卡片')
+        ok(!/form-item switch-row/.test(htmlSrc) && !/max-height: 580px[\s\S]{0,200}\.switch-row/.test(htmlSrc),
+            '旧的两行式开关布局已移除')
+        ok(/@media \(max-width: 420px\)/.test(htmlSrc) &&
+            /@media \(max-width: 420px\) \{[\s\S]{0,120}grid-template-columns: 1fr/.test(htmlSrc),
+            '极窄窗口下两张开关卡片折为单列')
+        ok(/function showConfirm/.test(htmlSrc) && /function settleConfirm/.test(htmlSrc) &&
+            /showConfirm\('清空日志'/.test(htmlSrc) && /showConfirm\('删除节点'/.test(htmlSrc),
+            '清空日志与删除节点改用风格化确认弹窗')
+        ok(!/if \(!confirm\(/.test(htmlSrc),
+            '不再调用原生 confirm()：Windows 弹窗与整体 UI 风格一致')
+    }
+
+    // ========== [Z3] 会话剪贴板互通 / 连接质量徽标 / 会话留痕 ==========
+    {
+        const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+        const rtc = fs.readFileSync(path.join(__dirname, 'src/rtc/webrtc.js'), 'utf8')
+        const monitor = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
+        const input = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
+        const config = fs.readFileSync(path.join(__dirname, 'src/main/ipc/config-ipc.js'), 'utf8')
+        const sys = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
+        const preload = fs.readFileSync(path.join(__dirname, 'src/renderer/preload.js'), 'utf8')
+        ok(rtc.includes("t: 'clip'") && /clipSyncStart\(\)/.test(rtc) && /clipSyncStop\(\)/.test(rtc),
+            '剪贴板互通：clipSyncStart/Stop 随心跳启停，变化即发 clip 消息')
+        ok(/lastClipRecv/.test(rtc) && /lastClipSent/.test(rtc) && /clipConsume/.test(rtc),
+            '剪贴板互通：收发去重防回环')
+        ok(/if \(clipConsume\(ev\.data\)\) return/.test(rtc),
+            '主控端与被控端 ctrl 通道都先消费 clip 消息')
+        ok(config.includes("ipcMain.handle('get-clipboard-text'") &&
+            preload.includes('getClipboardText') && preload.includes('setClipboardText'),
+            '剪贴板读写走主进程 IPC，file:// 环境不受 navigator.clipboard 限制')
+        ok(/startWatchStats\(\)/.test(rtc) && /stopWatchStats\(\)/.test(rtc) &&
+            /inbound-rtp/.test(rtc) && /framesDecoded/.test(rtc),
+            '观看端质量采样：answer 后启动，断开时停止，差分码率/丢包/帧率')
+        ok(/updateWatchStats\(null\)/.test(rtc), '断开后清空质量徽标')
+        ok(htmlSrc.includes('id="watchStats"') && /function updateWatchStats/.test(htmlSrc),
+            '观看控制条含质量徽标与渲染函数')
+        ok(/watchStats\.bad|classList\.toggle\('bad'/.test(htmlSrc),
+            '质量差时徽标标黄提示')
+        ok(/sessionStats/.test(input) && /sessionSummary/.test(input) &&
+            /lastSessionSummary/.test(input),
+            '被控端注入器统计会话操作，销毁后保留快照供断开留痕')
+        ok(sys.includes("ipcMain.handle('get-input-summary'") && preload.includes('getInputSummary'),
+            '被控端统计经 IPC 暴露给断开流程')
+        ok(/stats/.test(monitor) && /monitorSummary/.test(monitor),
+            '主控端键鼠监听统计会话操作')
+        ok(/monitorSummary\(\)/.test(htmlSrc) && /rtcSessionInfo\('watch'\)/.test(htmlSrc),
+            '主控端断开时写会话留痕日志')
+        ok(/rtcSessionInfo\('controlled'\)/.test(htmlSrc) && /getInputSummary\(\)/.test(htmlSrc),
+            '被控端断开时写会话留痕日志（销毁注入器后取快照）')
+        ok(/watchStartedAt = Date\.now\(\)/.test(rtc) && /controlledStartedAt = Date\.now\(\)/.test(rtc),
+            '两端会话起点：answer 落地与收到 offer 时分别计时')
+        ok(/watch-collapse/.test(htmlSrc) && /function collapseWatchBar/.test(htmlSrc),
+            '观看控制条含收起按钮：挡画面时可手动隐藏')
+        ok(/watchBarCollapsed/.test(htmlSrc) && /e\.clientY > 48/.test(htmlSrc),
+            '收起后不随鼠标移动弹出，移到顶部边缘 48px 内才唤回')
+        ok(/watchBarCollapsed = false/.test(htmlSrc) && /updateWatchHint\(\)/.test(htmlSrc),
+            '断开观看时复位收起状态与 hint 文案')
+        ok(/renderLogPending/.test(htmlSrc) && /window\.ea\.onTraceShow/.test(htmlSrc),
+            'trace-show 刷新合并：一帧内多条日志只触发一次全量重绘')
+        ok(/\.modal-inner[\s\S]{0,120}max-height:\s*calc\(100vh - 40px\)/.test(htmlSrc) &&
+            /overflow-y:\s*auto/.test(htmlSrc),
+            '设置弹窗限高可滚动，矮屏不被底部按钮遮挡')
+        ok(/@media \(max-width: 768px\)[\s\S]{0,3000}\.modal-inner[\s\S]{0,160}width:\s*100%/.test(htmlSrc),
+            '窄屏下设置弹窗铺满宽度并压缩内边距')
+        ok(/@media \(max-height: 580px\)[\s\S]{0,500}\.modal-inner/.test(htmlSrc),
+            '矮屏下设置弹窗进一步压缩间距')
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)

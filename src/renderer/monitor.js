@@ -30,6 +30,8 @@ class ScreenInputTracker {
         this.norm = {x: 0, y: 0}
         this.pressedButtons = new Set()              // 当前按下且尚未抬起的鼠标键集合，决定哪些 up 需要补发
         this.handlers = new Map()
+        // 本次控制会话操作统计：点击/按键/滚轮与会话起点，供断开时留痕
+        this.stats = {startedAt: Date.now(), down: 0, up: 0, kd: 0, ku: 0, wheel: 0}
 
         this.videoEl = options.videoEl
         if (!this.videoEl) throw new Error('必须传入远程预览video DOM元素')
@@ -179,6 +181,7 @@ class ScreenInputTracker {
             this.pressedButtons.clear()
             this.videoEl.focus()
             this.pressedButtons.add(e.button)
+            this.stats.down++
             this.#sendImmediate({t: 'down', b: e.button, qx, qy, d: e.detail, ts: Date.now(), s: ++this.seq})
         }
         this.videoEl.addEventListener('mousedown', onMouseDown)
@@ -202,6 +205,7 @@ class ScreenInputTracker {
 
         const onWheel = (e) => {
             e.preventDefault()
+            this.stats.wheel++
             this.#sendThrottled({t: 'wheel', dy: e.deltaY, s: ++this.seq})
         }
         this.videoEl.addEventListener('wheel', onWheel, {passive: false})
@@ -217,6 +221,7 @@ class ScreenInputTracker {
         const onKeyDown = (e) => {
             if (e.repeat) return
             if (e.code !== 'Escape') e.preventDefault()
+            this.stats.kd++
             this.#sendImmediate({t: 'kd', c: e.code, mod: this.#getModMask(e), ts: Date.now(), s: ++this.seq})
         }
         this.videoEl.addEventListener('keydown', onKeyDown)
@@ -224,6 +229,7 @@ class ScreenInputTracker {
 
         const onKeyUp = (e) => {
             if (e.code !== 'Escape') e.preventDefault()
+            this.stats.ku++
             this.#sendImmediate({t: 'ku', c: e.code, mod: this.#getModMask(e), ts: Date.now(), s: ++this.seq})
         }
         this.videoEl.addEventListener('keyup', onKeyUp)
@@ -266,6 +272,12 @@ function monitorStart(videoDom, remoteW = 1920, remoteH = 1080) {
 
 function updateRemoteDisplay(w, h) {
     if (capture) capture.updateRemoteScreen(w, h)
+}
+
+/** 本次控制会话的操作统计快照；未在控制时返回 null */
+function monitorSummary() {
+    if (!capture) return null
+    return {...capture.stats, endedAt: Date.now()}
 }
 
 function monitorDestroy() {

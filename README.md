@@ -9,7 +9,19 @@
 - 远程键鼠控制（DataChannel 传 16bit 量化坐标，本地 koffi 同步注入）
 - 被控端光标随主控端同步移动并保持可见：三端用 `SendInput` / `CGWarpMouseCursorPosition` / `XTestFakeMotionEvent` 把物理光标定位到主控端鼠标位置
 - 采集层从源头去掉光标：Windows GDI BitBlt、Linux X11 XGetImage、macOS ScreenCaptureKit `showsCursor=false`，主控端画面不出现第二个指针
+- **画面低延迟链路**（三处优化，消除「画面慢一大拍」）：
+  - 主窗口 `backgroundThrottling: false`：被控端接通后窗口最小化，Chromium 默认对后台窗口停 rAF、塌 `captureStream` 帧率，画面卡成个位数 fps；关闭节流后最小化期间采集/编码/发送与键鼠事件全部照常运转
 - 键鼠注入与本地抓屏基于 koffi FFI，无 C++ 编译产物（macOS 采集 helper 为 Swift 编译产物）
+- 系统设置弹窗新增两个行内开关（并排成两张卡片，toggle 即生效并持久化，不依赖「储存配置」按钮；极窄窗口自动折为单列）：
+  - **开机自动启动**：Windows 写 HKCU Run 键（`app.setLoginItemSettings`，用户级免管理员）；macOS 走系统登录项（仅打包后的 app，dev 模式不注册）；Linux 手写 `~/.config/autostart/mwfh.desktop`。每次启动按 db 状态校正登录项路径，更新安装目录后自愈
+  - **保持屏幕常亮**：`powerSaveBlocker('prevent-display-sleep')` 阻止熄屏、屏保、休眠与空闲自动锁屏（Windows `SetThreadExecutionState` / macOS `IOPMAssertion`）。只对空闲触发生效；安全软件或用户主动调 `LockWorkStation`、强制关机属系统行为，无法拦截。启动按 db 状态恢复，`before-quit` 释放电源请求
+- 清空日志与删除节点的确认改为风格化弹窗（`showConfirm`/`settleConfirm`），替代原生 `confirm()`，Windows 上与整体 UI 一致
+- **观看控制条可手动收起**：控制条挡住远端画面顶部内容时点「收起」完全隐藏，不再随鼠标移动弹出；鼠标移到画面顶部边缘 48px 内即唤回。收起状态下 hint 提示唤回方式，断开观看时状态自动复位
+- **会话剪贴板互通**：远控会话期间两端 1.5 秒轮询本地剪贴板，变化即经控制通道 `{t:'clip'}` 同步——主控端复制、被控端粘贴直接可用，反向亦然。收发两侧按内容去重防回环；读写走主进程 `clipboard` IPC，`file://` 页面不受 `navigator.clipboard` 安全上下文限制；单次同步上限 1MB 文本，会话断开自动停止
+- **连接质量实时徽标**：观看控制条常驻徽标，每 2 秒从 `getStats` 接收侧差分出 RTT、丢包率、码率、帧率；RTT>150ms、丢包>2% 或码率<1.5Mbps 时标黄提示。answer 落地开始采样，断开即停并清空
+- **日志单一出口 + 去重**：渲染层日志经 `addTrace` 转交主进程 `logger.writeTrace`，与主进程日志共用 `persistDb` + `trace-show` 一条链路——写库一次、推送一次；同秒同来源同正文的日志走 200 条滑窗去重，重复事件不再入库也不重复推送；渲染层不再自行 `renderLog`，由 `trace-show` 回调合并一帧内多条日志只重绘一次，杜绝条目重复与列表抖动
+- **设置弹窗响应式**：限高 `calc(100vh - 40px)` 可滚动窄屏铺满宽度，768px 下压内边距、表单行与按钮 flex-wrap 自适应，580px 矮屏进一步压缩间距，底部按钮始终可滚动到
+- **会话操作留痕**：主控端统计发送的点击/按键/滚轮，被控端注入器统计实际注入量；断开时两端各写一条留痕日志入 traces——会话起点、时长、点击数、按键数、滚轮数。被控端注入器销毁前快照，断开流程先 `stopInput` 再取数也能读到
 - 日志只落本地数据库与页面追踪面板，终端与开发者控制台均静默
 
 ## 环境要求
@@ -102,7 +114,7 @@ Windows 流式移动用 `SetCursorPos` 定位（失败限流写日志）；**按
 ## 打包
 
 ```bash
-npm run build:win      # Windows：nsis + zip
+npm run build:win      # Windows：nsis + zip（exe 清单 requiredAdministrator，双击自动弹 UAC）
 npm run build:mac      # macOS：dmg + zip
 npm run build:linux    # Linux：deb(x64/arm64) + rpm + zip
 npm run build:uos      # UOS：deb(x64/arm64)
