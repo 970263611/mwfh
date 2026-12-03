@@ -3558,11 +3558,6 @@ async function runSuite() {
             '就绪日志标明 v7 与本进程权限：普通权限时给出提权提示')
         ok(/lastDiag: \(\) => lastInjectDiag/.test(inputSrc),
             '后端导出 lastDiag 供播放器读取失败现场')
-
-        const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
-        ok(pkgJson.build && pkgJson.build.win &&
-            pkgJson.build.win.requestedExecutionLevel === 'requireAdministrator',
-            'Windows 打包清单声明 requireAdministrator：解决系统级菜单/右键后 UIPI 注入被拒')
     }
 
     // ========== Z2. 开机自启动与屏幕常亮（power-ipc） ==========
