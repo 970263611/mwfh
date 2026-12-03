@@ -731,6 +731,108 @@
             margin-top: 4px;
         }
 
+        /* ========== 发送目标选择弹窗 ========== */
+        /* 副标题：展示本次待发送内容的摘要 */
+        .target-subtitle {
+            font-size: 13px;
+            color: var(--text-2, #6b7280);
+            line-height: 1.5;
+            margin-top: -8px;
+            word-break: break-all;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        /* 节点单选列表：卡片式，选中态用主色描边 + 浅色底 */
+        .target-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            max-height: 260px;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            padding: 2px;
+        }
+
+        .target-list::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        .target-list::-webkit-scrollbar-thumb {
+            background: var(--border);
+            border-radius: var(--radius-full);
+        }
+
+        .target-item {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 14px;
+            border: 1.5px solid var(--border);
+            border-radius: 14px;
+            cursor: pointer;
+            user-select: none;
+            transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+        }
+
+        .target-item:hover {
+            border-color: var(--brand);
+            background: var(--brand-soft);
+        }
+
+        .target-item:active {
+            transform: scale(0.985);
+        }
+
+        .target-item.selected {
+            border-color: var(--brand);
+            background: var(--brand-soft);
+        }
+
+        /* 左侧单选圆点：选中时实心主色 + 外圈 */
+        .target-radio {
+            flex: none;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            border: 2px solid var(--border);
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        .target-item.selected .target-radio {
+            border-color: var(--brand);
+            background: var(--brand);
+            box-shadow: inset 0 0 0 3px var(--bg-card, #fff);
+        }
+
+        .target-info {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .target-name {
+            font-size: 14px;
+            font-weight: 600;
+            color: var(--text-1, #1f2937);
+            line-height: 1.4;
+        }
+
+        .target-addr {
+            font-size: 12px;
+            color: var(--text-3, #9ca3af);
+            margin-top: 2px;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .target-empty {
+            padding: 26px 0;
+            text-align: center;
+            font-size: 13px;
+            color: var(--text-3, #9ca3af);
+        }
+
         /* 设置弹窗响应式：窄屏压内边距、按钮铺满，长内容可滚动，键盘不被遮挡 */
         .modal-inner {
             max-height: calc(100vh - 40px);
@@ -1268,6 +1370,19 @@
             </div>
         </div>
     </div>
+
+    <!-- 发送目标选择弹窗：文字/文件定向发送前先选定节点，替代全量广播 -->
+    <div class="modal" id="targetModal">
+        <div class="modal-inner">
+            <div class="card-title">选择发送目标</div>
+            <div class="target-subtitle" id="targetSubtitle"></div>
+            <div class="target-list" id="targetList"></div>
+            <div class="modal-foot">
+                <button class="btn btn-default" onclick="closeTargetPicker()">取消</button>
+                <button class="btn btn-primary" id="targetOkBtn" onclick="confirmTargetSend()" disabled>发送</button>
+            </div>
+        </div>
+    </div>
 </div>
 <script src="./src/renderer/renderer-logger.js"></script>
 <script src="./src/rtc/webrtc.js"></script>
@@ -1451,6 +1566,12 @@
      */
     function reportDropRect() {
         if (!window.ea || typeof window.ea.reportDropRect !== 'function') return
+        // 任何弹窗打开期间收起原生透明接收窗口：窗口置顶于上传区，会拦截
+        // 弹窗遮罩与列表的点击，必须上报零尺寸让主进程隐藏它
+        if (document.querySelector('.modal.show')) {
+            window.ea.reportDropRect({left: 0, top: 0, width: 0, height: 0})
+            return
+        }
         const wrap = document.getElementById('uploadDom')
         if (!wrap) return
         const r = wrap.getBoundingClientRect()
@@ -1845,29 +1966,104 @@
 
     // ========== 消息发送 ==========
 
-    /** 发送文字消息 */
+    // 发送目标选择：待发送内容暂存，选中节点后由 confirmTargetSend 统一发出
+    let pendingSend = null          // {type:'text', text} 或 {type:'file'}
+    let selectedTargetAddr = null   // 当前选中的节点地址
+
+    /**
+     * 打开发送目标选择弹窗。
+     * @param {{type:'text'|'file', text?:string}} pending 待发送内容描述
+     */
+    function openTargetPicker(pending) {
+        const targets = (nodeData || []).filter(n => n && n.addr)
+        if (!targets.length) {
+            pushLog('系统', '暂无可用节点，请先在下方节点配置中添加', 'log-err')
+            return
+        }
+        pendingSend = pending
+        selectedTargetAddr = null
+        // 副标题展示内容摘要：文字截断 80 字，文件显示个数
+        const subtitle = pending.type === 'text'
+            ? `发送文字：${pending.text.length > 80 ? pending.text.slice(0, 80) + '…' : pending.text}`
+            : `发送 ${selectedFileList.length} 个文件`
+        document.getElementById('targetSubtitle').textContent = subtitle
+        const okBtn = document.getElementById('targetOkBtn')
+        okBtn.disabled = true
+        okBtn.textContent = '发送'
+        // 节点单选列表：单节点时默认选中，多节点需手动点选
+        const listDom = document.getElementById('targetList')
+        listDom.innerHTML = targets.map((item, i) => `
+            <div class="target-item${targets.length === 1 && i === 0 ? ' selected' : ''}" data-addr="${item.addr}" onclick="pickTargetItem(this)">
+                <span class="target-radio"></span>
+                <div class="target-info">
+                    <div class="target-name">${item.name}</div>
+                    <div class="target-addr">${item.addr}</div>
+                </div>
+            </div>
+        `).join('')
+        if (targets.length === 1) {
+            selectedTargetAddr = targets[0].addr
+            okBtn.disabled = false
+        }
+        document.getElementById('targetModal').classList.add('show')
+        // 立即收起原生透明窗口，不等 1 秒兜底上报
+        reportDropRect()
+    }
+
+    /** 点击节点卡片切换选中态 */
+    function pickTargetItem(dom) {
+        document.querySelectorAll('#targetList .target-item').forEach(el => el.classList.remove('selected'))
+        dom.classList.add('selected')
+        selectedTargetAddr = dom.dataset.addr
+        document.getElementById('targetOkBtn').disabled = false
+    }
+
+    /** 关闭目标选择弹窗，清除暂存内容 */
+    function closeTargetPicker() {
+        document.getElementById('targetModal').classList.remove('show')
+        pendingSend = null
+        selectedTargetAddr = null
+        // 弹窗关闭后恢复原生透明窗口对齐
+        reportDropRect()
+    }
+
+    /** 确认发送：把暂存内容定向发给选中的节点 */
+    function confirmTargetSend() {
+        if (!pendingSend || !selectedTargetAddr) return
+        const target = (nodeData || []).find(n => n.addr === selectedTargetAddr)
+        const targetName = target ? target.name : selectedTargetAddr
+        const addrs = [selectedTargetAddr]
+        if (pendingSend.type === 'text') {
+            window.ea.sendT(pendingSend.text, addrs)
+            pushLog('TRANSFER', `已发送文字给【${targetName}】：` + pendingSend.text, 'log-succ')
+            document.getElementById('msgInput').value = ''
+        } else {
+            for (let f of selectedFileList) {
+                window.ea.sendF(f, addrs)
+            }
+            pushLog('TRANSFER', `正在发送 ${selectedFileList.length} 个文件给【${targetName}】`, 'log-info')
+            // 清空选择
+            document.getElementById('fileInput').value = ''
+            selectedFileList = null
+            document.getElementById('fileTip').textContent = '未选择文件'
+        }
+        closeTargetPicker()
+    }
+
+    /** 发送文字消息：校验内容后先弹出目标选择 */
     function sendText() {
         const raw = document.getElementById('msgInput').value
         const text = raw.replace(/^\s+|\s+$/g, '') // 只去首尾空白，PowerShell 指令内容原样传输
         if (!text) return pushLog('系统', '请输入文字内容', 'log-err')
-        window.ea.sendT(text)
-        pushLog('TRANSFER', '已发送文字：' + text, 'log-succ')
-        document.getElementById('msgInput').value = ''
+        openTargetPicker({type: 'text', text})
     }
 
-    /** 发送文件 */
+    /** 发送文件：校验已选文件后先弹出目标选择 */
     function sendFile() {
         if (!selectedFileList || selectedFileList.length === 0) {
             return pushLog('系统', '请选择上传文件', 'log-err')
         }
-        for (let f of selectedFileList) {
-            window.ea.sendF(f)
-            pushLog('TRANSFER', `正在发送文件：${f}`, 'log-info')
-        }
-        // 清空选择
-        document.getElementById('fileInput').value = ''
-        selectedFileList = null
-        document.getElementById('fileTip').textContent = '未选择文件'
+        openTargetPicker({type: 'file'})
     }
 
     // ========== 设置弹窗 ==========
@@ -2036,6 +2232,11 @@
     /** ESC 快捷键退出全屏模式 */
     window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
+            // 发送目标选择弹窗优先关闭，不打断正在进行的观看/被控会话
+            if (document.getElementById('targetModal').classList.contains('show')) {
+                closeTargetPicker()
+                return
+            }
             const watchMask = document.getElementById('watchScreenMask')
             const ctrlMask = document.getElementById('controlledScreenMask')
             if (watchMask.classList.contains('show')) {

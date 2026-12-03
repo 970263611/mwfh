@@ -519,8 +519,6 @@ class RemoteInputReplayer {
         this.firstDownTick = 0
         // 系统双击时间阈值（GetDoubleClickTime），启动时从后端读取，缺省 500ms
         this.doubleClickLimit = 500
-        // 会话内最小端到端延迟，作时钟偏差基线：净延迟 = 延迟 - 基线
-        this.minLag = Infinity
         this.lastSeq = -1
         // 本次被控会话操作统计：点击/按键/滚轮次数与会话起点，供断开时留痕
         this.sessionStats = {startedAt: Date.now(), down: 0, up: 0, kd: 0, ku: 0, wheel: 0}
@@ -616,21 +614,6 @@ class RemoteInputReplayer {
                 this.lastSeq = evt.s
             }
         }
-        // 逐条记录按键/点击/释放，落库到 db.json 供卡死回溯；
-        // 高频 move/wheel 不记录，避免刷屏淹没关键事件。
-        // 延迟 = 主控端发送时间戳 ts 到本机注入的间隔，>1s 说明通道/网络停滞；
-        // 与阻塞测量配合可区分「网络拖后」与「主进程被注入 API 卡住」。
-        if (evt.t === 'down' || evt.t === 'up' || evt.t === 'kd' || evt.t === 'ku' || evt.t === 'releaseAll') {
-            let lag = ''
-            if (typeof evt.ts === 'number' && evt.ts > 0) {
-                const raw = Math.max(0, Math.min(600000, Date.now() - evt.ts))
-                if (raw < this.minLag) this.minLag = raw
-                // 两机时钟有偏差时 raw 含固定偏移；净延迟消除偏移看真实抖动
-                const net = this.minLag === Infinity ? raw : raw - this.minLag
-                lag = ` 延迟=${raw}ms(净=${net}ms)`
-            }
-            logger.info('INPUT', `注入 ${evt.t} b=${evt.b} d=${evt.d} s=${evt.s}${lag}`)
-        }
         const injectStart = Date.now()
         // 会话操作计数：down/up/kd/ku/wheel 各计一次，move 高频不计数
         const st = this.sessionStats
@@ -710,9 +693,6 @@ class RemoteInputReplayer {
                     } else {
                         this.pressedButtons.add(btn)
                         this.pressedAt.set('b' + btn, Date.now())
-                    }
-                    if (clicks >= 2) {
-                        logger.info('INPUT', `双击判定 间隔=${gapMs}ms 阈值=${this.doubleClickLimit}ms 时间=${downTime === 0 ? '真实' : '回溯'}`)
                     }
                     break
                 }

@@ -1,6 +1,6 @@
 'use strict'
 
-/** 文字与文件发送 IPC：遍历 ctx.db.data.nodes，向每个配置了地址的节点广播 */
+/** 文字与文件发送 IPC：按页面选择的目标节点定向发送，不再全量广播 */
 
 const path = require('node:path')
 const fs = require('node:fs')
@@ -11,10 +11,21 @@ const logger = require('../../core/logger')
 const http = require('../http')
 const {normalizeAddr, formatBytes} = require('../../core/utils')
 
+/**
+ * 筛选本次发送的目标节点。
+ * @param {string[]|undefined} addrs 页面定向选择的节点地址列表；空时视为未选择
+ * @returns {{nodes: Array, missing: boolean}} 命中的节点；missing=true 表示无可发目标
+ */
+function pickNodes(addrs) {
+    const wanted = Array.isArray(addrs) && addrs.length ? new Set(addrs) : null
+    const nodes = (ctx.db.data.nodes || []).filter(n => n && n.addr && (!wanted || wanted.has(n.addr)))
+    return {nodes, missing: !nodes.length}
+}
+
 function register() {
-    ipcMain.on('sendT', (event, text) => {
-        const nodes = (ctx.db.data.nodes || []).filter(n => n && n.addr)
-        if (!nodes.length) {
+    ipcMain.on('sendT', (event, text, addrs) => {
+        const {nodes, missing} = pickNodes(addrs)
+        if (missing) {
             logger.warn('TRANSFER', '没有可发送的节点，请先在节点配置中添加对方地址')
             return
         }
@@ -36,17 +47,17 @@ function register() {
         }
     })
 
-    ipcMain.on('sendF', (event, file) => {
+    ipcMain.on('sendF', (event, file, addrs) => {
         const fileName = path.basename(file)
         let sizeText = ''
         try {
             const bytes = fs.statSync(file).size
             sizeText = `（${formatBytes(bytes)}）`
         } catch {
-            // 取不到文件大小时跳过尺寸提示，仍继续广播发送
+            // 取不到文件大小时跳过尺寸提示，仍继续发送
         }
-        const nodes = (ctx.db.data.nodes || []).filter(n => n && n.addr)
-        if (!nodes.length) {
+        const {nodes, missing} = pickNodes(addrs)
+        if (missing) {
             logger.warn('TRANSFER', '没有可发送的节点，文件未发送', fileName)
             return
         }

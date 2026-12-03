@@ -2168,9 +2168,10 @@ async function runSuite() {
             return html.slice(a, b)
         }
         const copyFnSrc = cut('async function copyLogText', 'function openFileInExplorer')
-        const sendFnSrc = cut('function sendText', '/** 发送文件 */')
-        ok(copyFnSrc.includes('async function copyLogText') && sendFnSrc.includes('function sendText'),
-            '从 index.html 提取复制/发送函数源码成功')
+        const sendFnSrc = cut('let pendingSend', '/** 发送文件：')
+        ok(copyFnSrc.includes('async function copyLogText') && sendFnSrc.includes('function sendText') &&
+            sendFnSrc.includes('function openTargetPicker') && sendFnSrc.includes('function confirmTargetSend'),
+            '从 index.html 提取复制/目标选择/发送函数源码成功')
 
         const psCmd = '$env:PATH -split \';\' | Select-Object -First 3\r\nGet-ChildItem "C:\\Program Files"  -Force'
         // 渲染层构造：prefix 固定 9 字符（接收到新文字信息：），日志 msg 为 prefix + 原文
@@ -2183,17 +2184,50 @@ async function runSuite() {
                 logs: [],
                 sent: [],
                 pageWrites: [],
-                inputValue: psCmd + '  \n'
+                inputValue: psCmd + '  \n',
+                pickerShown: false
+            }
+            const el = (extra = {}) => Object.assign({
+                textContent: '',
+                innerHTML: '',
+                disabled: true,
+                dataset: {},
+                classList: {
+                    _set: new Set(),
+                    add(c) { this._set.add(c) },
+                    remove(c) { this._set.delete(c) },
+                    contains(c) { return this._set.has(c) }
+                }
+            }, extra)
+            const msgInputEl = el()
+            // Object.assign 会把访问器压平成数据属性，value 读写必须用 defineProperty 挂上
+            Object.defineProperty(msgInputEl, 'value', {
+                get() { return state.inputValue },
+                set(v) { state.inputValue = v }
+            })
+            const els = {
+                msgInput: msgInputEl,
+                targetSubtitle: el(),
+                targetList: el(),
+                targetModal: el(),
+                targetOkBtn: el()
             }
             const sandbox = {
                 console,
+                nodeData: [
+                    {name: '节点A', addr: '192.168.1.10:9000'},
+                    {name: '节点B', addr: '192.168.1.11:9000'}
+                ],
+                selectedFileList: null,
+                // 弹窗开合会触发原生透明窗口对齐上报，vm 沙箱里只留桩
+                reportDropRect: () => {},
                 window: {ea: {
                     copyText: async (t) => {
                         state.ipcArg = t
                         if (state.ipcThrow) throw new Error(state.ipcThrow)
                         return state.ipcResult
                     },
-                    sendT: (t) => state.sent.push(t)
+                    sendT: (t, addrs) => state.sent.push([t, addrs])
                 }},
                 navigator: {clipboard: {
                     writeText: async (t) => {
@@ -2203,17 +2237,14 @@ async function runSuite() {
                 }},
                 logData: [{msg: '接收到新文字信息：' + psCmd}],
                 pushLog: (who, msg, level) => state.logs.push({who, msg, level}),
-                document: {getElementById: (id) => {
-                    if (id !== 'msgInput') return null
-                    return {
-                        get value() { return state.inputValue },
-                        set value(v) { state.inputValue = v }
-                    }
-                }}
+                document: {
+                    getElementById: (id) => els[id] || null,
+                    querySelectorAll: () => []
+                }
             }
             vm.createContext(sandbox)
             vm.runInContext(copyFnSrc + '\n' + sendFnSrc, sandbox)
-            return {sandbox, state}
+            return {sandbox, state, els}
         }
 
         // 1. IPC 成功：走系统剪贴板，不触发页面兜底
@@ -2261,15 +2292,37 @@ async function runSuite() {
             ok(e.state.logs.some(l => l.level === 'log-err' && l.msg.includes('不支持剪贴板')),
                 '页面剪贴板 API 缺失时提示不支持')
         }
-        // 6. 发送端仅去首尾空白
+        // 6. 发送端先弹目标选择：多节点时不直接发送
         {
             const e = makeEnv()
             e.sandbox.sendText()
-            ok(e.state.sent.length === 1 && e.state.sent[0] === psCmd,
-                'PowerShell 指令内部空格/缩进/换行原样保留，仅去首尾空白')
-            ok(e.state.inputValue === '', '发送后清空输入框')
+            ok(e.state.sent.length === 0, '多节点时点发送先弹目标选择，不直接广播')
+            ok(e.els.targetModal.classList.contains('show') && e.state.inputValue !== '',
+                '目标选择弹窗已打开且内容未丢失')
+            ok(e.els.targetOkBtn.disabled === true, '多节点未选择时发送按钮禁用')
+            // 模拟点击节点B
+            e.sandbox.pickTargetItem({classList: {add() {}, remove() {}}, dataset: {addr: '192.168.1.11:9000'}})
+            ok(e.els.targetOkBtn.disabled === false, '选中节点后发送按钮启用')
+            e.sandbox.confirmTargetSend()
+            ok(e.state.sent.length === 1 && e.state.sent[0][0] === psCmd &&
+                JSON.stringify(e.state.sent[0][1]) === '["192.168.1.11:9000"]',
+                '确认后文字与目标地址一起定向发送，仅发给选中节点')
+            ok(e.state.inputValue === '' && !e.els.targetModal.classList.contains('show'),
+                '发送后清空输入框并关闭弹窗')
+            ok(e.state.logs.some(l => l.msg.includes('已发送文字给【节点B】')),
+                '发送日志指明目标节点名称')
         }
-        // 7. 全空白内容不发送
+        // 7. 单节点默认选中：一次确认即发
+        {
+            const e = makeEnv()
+            e.sandbox.nodeData = [{name: '唯一节点', addr: '10.0.0.2:9000'}]
+            e.sandbox.sendText()
+            ok(e.els.targetOkBtn.disabled === false, '仅一个节点时自动选中，发送按钮直接可用')
+            e.sandbox.confirmTargetSend()
+            ok(e.state.sent.length === 1 && JSON.stringify(e.state.sent[0][1]) === '["10.0.0.2:9000"]',
+                '单节点场景确认后定向发送')
+        }
+        // 8. 全空白内容不发送
         {
             const e = makeEnv()
             e.state.inputValue = '   \n\t  '
@@ -2750,9 +2803,10 @@ async function runSuite() {
             /clickAnchor\.get\(btn\)/.test(inputSrc) &&
             /this\.backend\.clickAt\(cpx, cpy, btn, downTime\)/.test(inputSrc) &&
             /case 'up': \{[\s\S]{0,1200}?if \(this\.backend\.button\(btn, false, clicks\) !== false\)/.test(inputSrc) &&
-            !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc) &&
-            /间隔=\$\{gapMs\}ms 阈值=\$\{this\.doubleClickLimit\}ms/.test(inputSrc),
-            '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件；d>=2 输出间隔与阈值')
+            !/case 'up': \{[\s\S]{0,600}?this\.#move\(/.test(inputSrc),
+            '按下补位定位并透传 detail；双击第二下吸附锚点；抬起是纯事件')
+        ok(!/logger\.info\('INPUT', `注入 \$\{evt\.t\}|双击判定 间隔=/ .test(inputSrc) && !/minLag/.test(inputSrc),
+            '逐事件注入日志与双击判定日志已清理：只留注入被拒绝/阻塞等失败告警')
         const monitorSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/monitor.js'), 'utf8')
         ok(/const qx = this\.hasPointer \? quantize\(this\.cache\.x\) : undefined/.test(monitorSrc) &&
             /t: 'up', b: e\.button, qx, qy/.test(monitorSrc),
@@ -3615,33 +3669,26 @@ async function runSuite() {
             /SetLayeredWindowAttributes\(hwnd, 0, 2, LWA_ALPHA\)/.test(dropSrc) &&
             !/\| WS_EX_NOACTIVATE/.test(dropSrc),
             '接收窗口用非零 alpha 透明保留鼠标 hit-test，且不带 NOACTIVATE 避免拖放被跳过')
-        ok(/WM_MOUSEMOVE/.test(dropSrc) && /鼠标命中透明窗口/.test(dropSrc),
-            '拖放命中诊断：鼠标经过透明窗口留痕，区分 hit-test 失败与 OLE 投递失败')
+        ok(!/logger\.info\('DROP', '窗口消息统计/.test(dropSrc) && !/命中诊断：鼠标/.test(dropSrc) &&
+            !/透明窗口对齐：x=/.test(dropSrc) && !/鼠标命中透明窗口（/.test(dropSrc) &&
+            !/透明窗口收到点击，/.test(dropSrc) &&
+            !/WindowFromPoint|GetClassNameW|GetWindowRect/.test(dropSrc),
+            '诊断期调试日志已清理：消息统计/命中诊断/对齐明细不再输出')
+        ok(/收到 \$\{paths\.length\} 个文件/.test(dropSrc) && /消息泵异常/.test(dropSrc) &&
+            /SetWindowPos 失败 errno=/.test(dropSrc),
+            '拖放链路只留关键事件与失败日志：收到文件、消息泵异常、窗口定位失败')
         ok(/WM_NCHITTEST = 0x0084/.test(dropSrc) && /HTCLIENT = 1/.test(dropSrc) &&
             /if \(msg === WM_NCHITTEST\) return HTCLIENT/.test(dropSrc),
             '强制命中测试返回 HTCLIENT，避免云桌面下分层窗口被判穿透')
-        ok(/WindowFromPoint: user32\.func\('uintptr WindowFromPoint\(MWFHDropPoint pt\)'\)/.test(dropSrc) &&
-            /GetClassNameW: user32\.func/.test(dropSrc) && /GetWindowRect: user32\.func/.test(dropSrc) &&
-            /命中诊断：鼠标\(/.test(dropSrc) && /窗口实际位置=/.test(dropSrc) &&
-            /insideActual/.test(dropSrc),
-            '命中点位诊断：鼠标在目标矩形或窗口真实矩形内时用 WindowFromPoint 查命中的窗口与类名，GetWindowRect 读取真实位置对比')
-        ok(/窗口消息统计/.test(dropSrc) && /msgStat\[msg\]/.test(dropSrc),
-            '窗口过程按 5 秒汇总收到的消息 ID，定位拖放最后一公里卡点')
-        ok(/内容区原点=\(\$\{bounds\.x\},\$\{bounds\.y\}\)/.test(dropSrc) &&
-            /上传区CSS=\(\$\{dropRect\.left\},\$\{dropRect\.top\}\)/.test(dropSrc) &&
-            /inside=\$\{inside\}/.test(dropSrc),
-            '对齐日志打印坐标换算输入与鼠标命中状态，验证有无二次缩放')
         ok(/ERROR_CLASS_ALREADY_EXISTS = 1410/.test(dropSrc) && /msgBuf: \{hwnd: 0/.test(dropSrc),
             '重复窗口类容错且 MSG 缓冲完整初始化，避免消息泵读脏数据')
         ok(/HWND_TOPMOST = 0xFFFFFFFFFFFFFFFFn/.test(dropSrc) && /HWND_NOTOPMOST = 0xFFFFFFFFFFFFFFFEn/.test(dropSrc),
             'Z 序常量用 64 位 BigInt：HWND_TOPMOST=(HWND)-1，32 位截断值会被判无效句柄致 SetWindowPos 失败 1400')
-        ok(/收到 WM_DROPFILES/.test(dropSrc) && /透明窗口对齐/.test(dropSrc) &&
-            /消息泵异常/.test(dropSrc),
-            '拖放接收与坐标对齐全链路留痕，追踪面板按 DROP 可排查')
+        ok(/收到 \$\{paths\.length\} 个文件/.test(dropSrc),
+            '拖放成功落一条收文件日志，供追踪面板排查')
         ok(/GetCursorPos/.test(dropSrc) && /foreground \|\| inside/.test(dropSrc),
             '鼠标进入上传区即置顶，拖放期间不受前台归属影响')
         ok(/GetCursorPos\(_Out_ MWFHDropPoint \*pt\)/.test(dropSrc) &&
-            /GetWindowRect\(uintptr hwnd, _Out_ MWFHDropRect \*rect\)/.test(dropSrc) &&
             /PeekMessageW\(_Inout_ MWFHDropMsg \*msg/.test(dropSrc),
             'koffi 输出结构体参数带 _Out_/_Inout_ 注解，原生写入才能回写 JS 对象（无注解恒为初始值）')
         ok(/process\.platform !== 'win32'/.test(dropSrc) && /logger\.warn\('DROP'/.test(dropSrc),
@@ -3756,7 +3803,7 @@ async function runSuite() {
                     'WM_DROPFILES、WM_COPYGLOBALDATA、WM_COPYDATA 三消息均已放行')
                 ok(typeof wndProcHandler === 'function', '长期窗口过程回调已注册')
                 wndProcHandler(424242, 0x0200, 0, 0)
-                ok(true, 'WM_MOUSEMOVE 命中诊断可安全处理')
+                ok(true, '未知消息安全回落到默认窗口过程')
 
                 wndProcHandler(424242, 0x0233, 999, 0)
                 ok(delivered && delivered.length === 2 && delivered[0] === files[0] && delivered[1] === files[1],

@@ -58,9 +58,9 @@ contextBridge.exposeInMainWorld('ea', {
     updateNode: (node) => ipcRenderer.send('updateNode', node),
     delNode: (node) => ipcRenderer.send('delNode', node),
 
-    // 消息发送：文本与文件分别走 sendT / sendF
-    sendT: (text) => ipcRenderer.send('sendT', text),
-    sendF: (file) => ipcRenderer.send('sendF', file),
+    // 消息发送：文本与文件分别走 sendT / sendF；addrs 为页面选定的目标节点地址列表
+    sendT: (text, addrs) => ipcRenderer.send('sendT', text, addrs),
+    sendF: (file, addrs) => ipcRenderer.send('sendF', file, addrs),
 
     // 配置与追踪项保存：路径、节点名及日志追踪记录
     saveFolderPath: (path) => ipcRenderer.send('saveFolderPath', path),
