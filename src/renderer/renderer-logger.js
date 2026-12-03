@@ -42,7 +42,9 @@
         if (global.ea && typeof global.ea.addTrace === 'function') {
             global.ea.addTrace(trace)
         }
-        if (typeof global.renderLog === 'function') global.renderLog()
+        // 界面刷新由主进程 trace-show 推送统一驱动（写库成功后推一次），
+        // 渲染层不再自己调 renderLog——否则一条日志触发两次全量重绘，
+        // 并发时多次 getTraces 交错导致列表重复/抖动
         return trace
     }
 

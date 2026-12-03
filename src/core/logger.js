@@ -113,15 +113,63 @@ function formatDetail(msg, detail) {
     return tail ? (head ? `${head}（${tail}）` : tail) : head
 }
 
-/** 把 trace 插入 ctx.db.data.traces 并异步写盘；数据库未就绪时先入缓冲，等待 bindDb 补写 */
+/** 最近写入日志的签名集合，用于挡住同一事件经多条路径重复写库 */
+const recentSignatures = []
+const MAX_RECENT_SIGNATURES = 200
+
+/** 日志签名：同秒、同来源、同正文、同类型即视为同一条，避免重复入库 */
+function signature(trace) {
+    return `${trace.time}|${trace.target}|${trace.msg}|${trace.type}`
+}
+
+/** 是否最近已写过同一条日志 */
+function isDuplicate(trace) {
+    const sig = signature(trace)
+    // 从最近往回查，命中即判重复；窗口限制 200 条，避免全表扫描
+    for (let i = recentSignatures.length - 1; i >= 0; i--) {
+        if (recentSignatures[i] === sig) return true
+    }
+    return false
+}
+
+/** 记录签名并维持滑窗长度 */
+function remember(trace) {
+    recentSignatures.push(signature(trace))
+    if (recentSignatures.length > MAX_RECENT_SIGNATURES) recentSignatures.shift()
+}
+
+/** 把 trace 插入 ctx.db.data.traces 并异步写盘；数据库未就绪时先入缓冲，等待 bindDb 补写。
+ *  @returns {boolean} 是否为本条日志的首次写入（重复返回 false） */
 function persistDb(trace) {
+    if (isDuplicate(trace)) return false
+    remember(trace)
     if (!dbReady || !ctx.db || !ctx.db.data) {
         pendingDb.push(trace)
         if (pendingDb.length > MAX_BUFFER) pendingDb.shift()
-        return
+        return true
     }
     ctx.db.data.traces.unshift(trace)
     ctx.db.write().catch(() => {})
+    return true
+}
+
+/**
+ * 写入一条已构造好的 trace（渲染层日志经 IPC 转交）。
+ * 与 write() 共用 persistDb + pushRenderer 单一出口：写库一次、推送一次，
+ * 杜绝渲染层与 main 进程各自写库造成的重复条目。
+ * @param {{time:string,target:string,msg:string,type:string}} trace
+ */
+function writeTrace(trace) {
+    if (!trace || typeof trace !== 'object') return
+    const safe = {
+        time: String(trace.time || timestamp()),
+        target: String(trace.target || '系统'),
+        msg: String(trace.msg || ''),
+        type: String(trace.type || 'log-info')
+    }
+    // 落库失败（重复）连推送一并跳过，避免界面重复刷新
+    if (!persistDb(safe)) return
+    pushRenderer(safe)
 }
 
 /** 记录数据库就绪状态，并把缓冲中的日志补写入库，供 main.js 加载数据库后调用 */
@@ -183,6 +231,7 @@ module.exports = {
     success: (scope, msg, detail) => write('success', scope, msg, detail),
     warn: (scope, msg, detail) => write('warn', scope, msg, detail),
     error: (scope, msg, detail) => write('error', scope, msg, detail),
+    writeTrace,
     bindDb,
     bindWindow,
     unbindWindow,

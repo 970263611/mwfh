@@ -11,7 +11,8 @@ const ipcHandlers = {
     rtcCallback: null,   // rtc-callback 通道的 RTC answer 接收回调
     rtcExit: null,       // rtc-exit 通道的 RTC 退出回调
     disconnectControlled: null,  // disconnect-controlled 通道的被控端主动断开回调
-    nativeFrame: null    // native-frame 通道的无光标采集帧回调
+    nativeFrame: null,   // native-frame 通道的无光标采集帧回调
+    captureHealth: null  // native-capture-health 通道的采集健康通知回调
 }
 
 // ========== 全局 IPC 监听：preload 加载时一次性注册，收到推送后转发给缓存回调 ==========
@@ -38,6 +39,10 @@ ipcRenderer.on('disconnect-controlled', () => {
 
 ipcRenderer.on('native-frame', (_, data) => {
     if (ipcHandlers.nativeFrame) ipcHandlers.nativeFrame(data)
+})
+
+ipcRenderer.on('native-capture-health', (_, kind) => {
+    if (ipcHandlers.captureHealth) ipcHandlers.captureHealth(kind)
 })
 
 // ========== 通过 contextBridge 暴露到 window.ea 的 API ==========
@@ -86,13 +91,23 @@ contextBridge.exposeInMainWorld('ea', {
     getNodeName: () => ipcRenderer.invoke('get-node-name'),
     getTraces: () => ipcRenderer.invoke('get-traces'),
     copyText: (text) => ipcRenderer.invoke('copy-text', text),
+    // 会话剪贴板互通：读取/写入系统剪贴板文本
+    getClipboardText: () => ipcRenderer.invoke('get-clipboard-text'),
+    setClipboardText: (text) => ipcRenderer.invoke('copy-text', text),
     selectFiles: () => ipcRenderer.invoke('select-files'),
     selectSaveFolder: () => ipcRenderer.invoke('select-save-folder'),
     getMySecret: () => ipcRenderer.invoke('get-my-secret'),
     getPublicIPv6: () => ipcRenderer.invoke('get-public-ipv6'),
+    // 开机自启动与屏幕常亮：invoke 返回实际生效状态，供开关回弹
+    getAutoLaunch: () => ipcRenderer.invoke('get-auto-launch'),
+    setAutoLaunch: (on) => ipcRenderer.invoke('set-auto-launch', on),
+    getKeepAwake: () => ipcRenderer.invoke('get-keep-awake'),
+    setKeepAwake: (on) => ipcRenderer.invoke('set-keep-awake', on),
     // 无光标采集：返回是否启动成功，失败回退 getDisplayMedia
     nativeCaptureStart: () => ipcRenderer.invoke('native-capture-start'),
     nativeCaptureStop: () => ipcRenderer.invoke('native-capture-stop'),
+    // 被控会话留痕：读取注入器操作统计（销毁后返回最后一次会话快照）
+    getInputSummary: () => ipcRenderer.invoke('get-input-summary'),
 
     // ----- 主进程推送监听：注入回调到 ipcHandlers，由全局监听器调用 -----
 
@@ -121,6 +136,10 @@ contextBridge.exposeInMainWorld('ea', {
     onNativeFrame: (callback) => {
         ipcHandlers.nativeFrame = callback
     },
+    /** 设置采集健康通知回调（连续全黑帧等），渲染层据此回退系统采集 */
+    onCaptureHealth: (callback) => {
+        ipcHandlers.captureHealth = callback
+    },
 
     /** 清空全部 IPC 回调，页面卸载时调用，使全局监听器持有的引用全部置空 */
     clearAllIpcCallbacks: () => {
@@ -130,6 +149,7 @@ contextBridge.exposeInMainWorld('ea', {
         ipcHandlers.rtcExit = null
         ipcHandlers.disconnectControlled = null
         ipcHandlers.nativeFrame = null
+        ipcHandlers.captureHealth = null
     },
 
     // ----- 拖拽上传：将拖入的文件路径通过 file-drop 自定义事件交给页面 -----

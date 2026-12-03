@@ -19,11 +19,22 @@ function register() {
             win.webContents.send('native-frame', frame)
         }
     })
+    // 采集健康通知：连续全黑帧（云桌面/虚拟显卡挡住 GDI 抓屏）推给渲染层回退系统采集
+    nativeCapture.setHealthSink((kind) => {
+        const win = ctx.win
+        const alive = win && !win.isDestroyed()
+        logger.info('SCREEN', `[VIDEO-DEBUG 2026-12-03-1404] 健康通知转发渲染层：${kind}，窗口可用=${!!alive}`)
+        if (alive) {
+            win.webContents.send('native-capture-health', kind)
+        }
+    })
     ipcMain.handle('native-capture-start', async () => {
         const ok = await nativeCapture.start()
+        logger.info('SCREEN', `[VIDEO-DEBUG 2026-12-03-1404] native-capture-start 结果=${ok}`)
         return ok
     })
     ipcMain.handle('native-capture-stop', () => {
+        logger.info('SCREEN', '[VIDEO-DEBUG 2026-12-03-1404] native-capture-stop 调用')
         nativeCapture.stop()
         return true
     })
@@ -78,6 +89,9 @@ function register() {
             // 非法事件载荷直接跳过
         }
     })
+
+    // 被控会话留痕：读取注入器统计（销毁后返回最后一次会话的快照）
+    ipcMain.handle('get-input-summary', () => input.sessionSummary())
 }
 
 module.exports = {register}

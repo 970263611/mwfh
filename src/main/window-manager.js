@@ -61,6 +61,11 @@ function createWindow() {
             contextIsolation: true,
             nodeIntegration: false,
             desktopCapturer: true,
+            // 被控端接通后主窗口最小化让出屏幕：Chromium 对后台窗口会停
+            // requestAnimationFrame、塌 canvas.captureStream 帧率，画面卡成
+            // 个位数 fps（实测「画面慢一大拍」的直接根因）。关闭节流后
+            // 最小化期间采集、解码、编码、视频发送与键鼠事件全部照常运转。
+            backgroundThrottling: false,
             preload: path.join(__dirname, '../renderer/preload.js')
         }
     })
@@ -180,12 +185,43 @@ function unmaximize() {
     else ctx.win.unmaximize()
 }
 
+// 被控期间主窗口的处理：最小化会让 Chromium 合成器停止绘制，
+// 渲染层 canvas.captureStream 无帧可采（远控画面黑屏根因之一）。
+// 改为把窗口移到屏幕外并跳过任务栏：渲染管线照常运转、画面持续产出，
+// 用户同样看不到窗口。
+let preControlledBounds = null
+
 function minimize() {
-    if (ctx.win && !ctx.win.isDestroyed()) ctx.win.minimize()
+    const win = ctx.win
+    if (!win || win.isDestroyed()) return
+    try {
+        preControlledBounds = win.getBounds()
+        win.setSkipTaskbar(true)
+        win.setBounds({
+            x: -20000,
+            y: -20000,
+            width: preControlledBounds.width,
+            height: preControlledBounds.height
+        })
+    } catch (e) {
+        // 移出屏幕失败退回最小化，保底不挡被控端屏幕
+        win.minimize()
+    }
 }
 
 function restore() {
-    if (ctx.win && !ctx.win.isDestroyed()) ctx.win.restore()
+    const win = ctx.win
+    if (!win || win.isDestroyed()) return
+    try {
+        if (preControlledBounds) {
+            win.setBounds(preControlledBounds)
+            preControlledBounds = null
+        }
+        win.setSkipTaskbar(false)
+        win.show()
+    } catch (e) {
+        win.restore()
+    }
 }
 
 module.exports = {

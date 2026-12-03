@@ -522,6 +522,8 @@ class RemoteInputReplayer {
         // 会话内最小端到端延迟，作时钟偏差基线：净延迟 = 延迟 - 基线
         this.minLag = Infinity
         this.lastSeq = -1
+        // 本次被控会话操作统计：点击/按键/滚轮次数与会话起点，供断开时留痕
+        this.sessionStats = {startedAt: Date.now(), down: 0, up: 0, kd: 0, ku: 0, wheel: 0}
         // 量化坐标到像素的转换结果复用，避免高频移动反复分配对象
         this.pixel = {px: 0, py: 0}
         // 每秒刷新显示器参数并巡检残留按键
@@ -630,6 +632,13 @@ class RemoteInputReplayer {
             logger.info('INPUT', `注入 ${evt.t} b=${evt.b} d=${evt.d} s=${evt.s}${lag}`)
         }
         const injectStart = Date.now()
+        // 会话操作计数：down/up/kd/ku/wheel 各计一次，move 高频不计数
+        const st = this.sessionStats
+        if (evt.t === 'down') st.down++
+        else if (evt.t === 'up') st.up++
+        else if (evt.t === 'kd') st.kd++
+        else if (evt.t === 'ku') st.ku++
+        else if (evt.t === 'wheel') st.wheel++
         try {
             switch (evt.t) {
                 case 'screen':
@@ -896,9 +905,24 @@ function playInput(evt) {
 /** 停止注入器，释放按键并销毁单例播放器。 */
 function destroy() {
     if (player) {
+        if (player.sessionStats) {
+            lastSessionSummary = {...player.sessionStats, endedAt: Date.now()}
+        }
         player.destroy()
         player = null
     }
 }
 
-module.exports = {start, playInput, destroy, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}
+// 销毁前的最后一次会话统计快照：断开流程先 stopInput 再取留痕，
+// 销毁后仍能读到刚刚结束的会话数据
+let lastSessionSummary = null
+
+/** 本次被控会话的操作统计；注入器已销毁时返回最后一次会话的快照 */
+function sessionSummary() {
+    if (player && player.sessionStats) {
+        return {...player.sessionStats, endedAt: Date.now()}
+    }
+    return lastSessionSummary
+}
+
+module.exports = {start, playInput, destroy, sessionSummary, QMAX, RemoteInputReplayer, InputPlayer: RemoteInputReplayer, wheelSteps}
