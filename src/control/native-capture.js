@@ -55,6 +55,33 @@ function setFrameSink(fn) {
     frameSink = typeof fn === 'function' ? fn : null
 }
 
+let healthSink = null
+
+/**
+ * 注册采集健康状态回调：连续全黑帧时通知（云桌面/虚拟显卡/受保护内容
+ * 会挡住 GDI 抓屏，BitBlt 却"成功"返回黑帧，渲染层据此回退系统采集）。
+ */
+function setHealthSink(fn) {
+    healthSink = typeof fn === 'function' ? fn : null
+}
+
+function emitHealth(kind) {
+    if (!healthSink) return
+    try { healthSink(kind) } catch (e) { /* 通知失败不影响采集 */ }
+}
+
+// 全黑判定：BGRA 每 16 像素抽 1 点，只看 BGR 三通道（alpha 位未定义），
+// 最多 4096 个采样点，单帧开销微秒级
+function looksAllBlack(pixels, width, height) {
+    const total = width * height
+    const step = Math.max(1, Math.floor(total / 4096))
+    for (let i = 0; i < total; i += step) {
+        const o = i * 4
+        if (pixels[o] > 6 || pixels[o + 1] > 6 || pixels[o + 2] > 6) return false
+    }
+    return true
+}
+
 function emitFrame(frame) {
     if (!frameSink || !frame || !frame.length) return
     try { frameSink(frame) } catch (e) { /* 单帧失败不影响后续帧 */ }
@@ -97,6 +124,8 @@ function createWindowsCapture(koffi) {
     const bitmap = CreateCompatibleBitmap(screenDC, width, height)
     const oldBitmap = SelectObject(memDC, bitmap)
     const pixels = Buffer.alloc(width * height * 4)
+    let grabFails = 0
+    let lastGrabFailLogAt = 0
 
     const bmi = Buffer.alloc(40)
     bmi.writeUInt32LE(40, 0)
@@ -118,8 +147,18 @@ function createWindowsCapture(koffi) {
                 const menu = FindWindowA('#32768', null)
                 if (menu && IsWindowVisible(menu)) op = SRCCOPY | CAPTUREBLT
             } catch (e) { /* 菜单探测失败按无菜单抓屏 */ }
-            BitBlt(memDC, 0, 0, width, height, screenDC, 0, 0, op)
-            GetDIBits(memDC, bitmap, 0, height, pixels, bmi, 0)
+            const bltOk = BitBlt(memDC, 0, 0, width, height, screenDC, 0, 0, op)
+            const lines = GetDIBits(memDC, bitmap, 0, height, pixels, bmi, 0)
+            if (!bltOk || lines !== height) {
+                // 抓屏失败返回 null：本帧跳过，渲染层收不到帧会走回退采集
+                grabFails++
+                const now = Date.now()
+                if (now - lastGrabFailLogAt >= 3000) {
+                    lastGrabFailLogAt = now
+                    logger.warn('SCREEN', `抓屏调用失败（BitBlt=${bltOk ? 1 : 0}，GetDIBits=${lines}/${height}，累计 ${grabFails} 次）`)
+                }
+                return null
+            }
             return pixels
         },
         close() {
@@ -204,24 +243,68 @@ function startLocal(fps) {
     }
     if (!localCapture) return Promise.resolve(false)
     const interval = Math.max(1, Math.round(1000 / fps))
-    // 上一帧像素缓存：内容未变时跳过 JPEG 编码与 IPC 推帧。
+    // 上一帧像素缓存：健康画面静止时跳过 JPEG 编码与 IPC 推帧。
     // 4K 全帧 BGRA→JPEG 编码在主进程约 10ms 且与 SendInput 同进程，
     // 静止期（远控的大多数时间）跳帧可显著降低键鼠注入延迟；
     // Buffer.equals 走 memcmp，4K 全帧对比仅数毫秒，远低于编码开销。
+    // 黑帧不参与跳帧：云桌面/虚拟显卡下 BitBlt 成功但输出全黑，
+    // 若把连续黑帧当成"静止画面"吞掉，canvas.captureStream 没有新帧，
+    // 画面就是黑屏。黑帧照常推给渲染层，健康判定据此触发系统采集回退。
     let lastPixels = null
+    let lastWasBlack = false
+    let blackStreak = 0
+    let lastBlackWarnAt = 0
+    // 启动健康判定：前 10 帧全黑即判 GDI 被挡（云桌面/虚拟显卡），
+    // 任一帧有内容即判健康；后续由健康画面转黑时，连续半秒黑帧再次通知。
+    let probeFrames = 0
+    let probeBlack = 0
+    let healthVerdict = ''
+    const blackRuntimeThreshold = Math.max(3, Math.round(fps / 2))
     timer = setInterval(() => {
         try {
             const pixels = localCapture.grab()
             if (!pixels) return
-            if (lastPixels && pixels.equals(lastPixels)) return
+            const isBlack = looksAllBlack(pixels, localCapture.width, localCapture.height)
+            if (isBlack) {
+                blackStreak++
+                probeFrames++
+                probeBlack++
+                const startupBlack = healthVerdict === '' && probeFrames >= 10 && probeBlack === probeFrames
+                const runtimeBlack = healthVerdict !== 'black-frames' && blackStreak >= blackRuntimeThreshold
+                if (healthVerdict !== 'black-frames' && (startupBlack || runtimeBlack)) {
+                    healthVerdict = 'black-frames'
+                    logger.warn('SCREEN', `抓屏输出全黑（连续 ${blackStreak} 帧）：` +
+                        '云桌面/虚拟显卡或受保护内容可能阻止 GDI 采集，改走系统采集')
+                    emitHealth('black-frames')
+                }
+                const now = Date.now()
+                if (blackStreak >= fps && now - lastBlackWarnAt >= 10000) {
+                    lastBlackWarnAt = now
+                    logger.warn('SCREEN', `抓屏输出全黑（连续 ${blackStreak} 帧）：` +
+                        '远端画面可能是黑屏，检查云桌面显示协议或虚拟显卡')
+                }
+            } else {
+                blackStreak = 0
+                probeFrames++
+                if (healthVerdict !== 'ok') {
+                    healthVerdict = 'ok'
+                    if (probeBlack > 0) {
+                        logger.info('SCREEN', '抓屏恢复有内容输出，继续走无光标 GDI 采集')
+                    }
+                    emitHealth('ok')
+                }
+            }
+            // 只有前后两帧都是健康画面且像素相同才跳帧；黑帧永远推送。
+            if (lastPixels && !isBlack && !lastWasBlack && pixels.equals(lastPixels)) return
             lastPixels = pixels
+            lastWasBlack = isBlack
             emitFrame(encodeJPEG(pixels, localCapture.width, localCapture.height))
         } catch (err) {
             lastError = err.message
         }
     }, interval)
     logger.info('SCREEN', `本地无光标采集已启动（${process.platform}，${fps}fps` +
-        '，静止跳帧' +
+        '，健康画面静止跳帧' +
         (process.platform === 'win32' ? '，菜单 CAPTUREBLT v2' : '') + '）')
     return Promise.resolve(true)
 }
@@ -311,4 +394,4 @@ function available() {
 function getError() { return lastError }
 function running() { return !!(child && !child.killed) || !!timer }
 
-module.exports = {start, stop, available, getError, running, setFrameSink}
+module.exports = {start, stop, available, getError, running, setFrameSink, setHealthSink}

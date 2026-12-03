@@ -604,8 +604,25 @@ async function runSuite() {
                 '移动通道无序不可靠，杜绝队头阻塞')
             ok(!/createDataChannel\([^)]*ordered: true[^)]*maxRetransmits/.test(rtcCode),
                 '可靠通道使用有序无重传配置')
-            ok(!/cursor:\s*['"]never['"]/.test(rtcCode),
-                '不依赖 Chromium 未实现的 cursor never 约束（crbug 394133543）')
+            // 采集源最终顺序：无光标 GDI 链路为主源（源头无光标即光标擦除），
+            // 启动健康门控判黑自动切系统采集（cursor never 为尽力而为约束）
+            ok(/nativeCaptureStart\(\)/.test(rtcCode.split('async function captureScreenStream')[1].split('getDisplayMedia')[0]) &&
+                /cursor: 'never'/.test(rtcCode),
+                '无光标采集为主源（光标擦除），系统采集为黑帧回退并请求 cursor never')
+            ok(/抓屏输出全黑/.test(rtcCode) && /black-frames/.test(rtcCode) &&
+                /onCaptureHealth/.test(rtcCode),
+                '启动健康门控：抓屏全黑自动改走系统采集')
+            ok(/ea\.onCaptureHealth\(nativeHealthHandler\)/.test(rtcCode) &&
+                !/ea\.onCaptureHealth\(watch\)/.test(rtcCode) &&
+                /captureHealthResolver/.test(rtcCode),
+                '健康回调只注册一次：启动门控与运行期回退共用同一出口')
+            ok(rtcCode.indexOf('ea.onCaptureHealth(nativeHealthHandler)') < rtcCode.indexOf('ea.nativeCaptureStart()') &&
+                rtcCode.indexOf('ea.onNativeFrame(') < rtcCode.indexOf('ea.nativeCaptureStart()'),
+                '帧与健康回调先注册再启动采集：早期黑帧和首帧不丢')
+            ok(/function switchToSystemCapture/.test(rtcCode) &&
+                /replaceTrack\(next\)/.test(rtcCode) &&
+                /systemFallbackStream = stream/.test(rtcCode),
+                '运行期转黑只替换视频发送轨道并保留流引用，不重协商 SDP')
             ok(/frameRate: \{ideal: 30, max: 30\}/.test(rtcCode),
                 '屏幕采集帧率限制为 30fps 降低编码压力')
             ok(/width: \{ideal: 3840\}[\s\S]*?height: \{ideal: 2160\}/.test(rtcCode),
@@ -3162,8 +3179,12 @@ async function runSuite() {
         const winMgrSrc = fs.readFileSync(path.join(__dirname, 'src/main/window-manager.js'), 'utf8')
         ok(/backgroundThrottling:\s*false/.test(winMgrSrc),
             '窗口关闭后台节流：被控端最小化后 captureStream 帧率不再塌')
-        ok(/pixels\.equals\(lastPixels\)/.test(captureSrc) && /静止跳帧/.test(captureSrc),
-            '静止画面跳帧：不编码不推帧，主进程 CPU 让给键鼠注入')
+        ok(/pixels\.equals\(lastPixels\)/.test(captureSrc) && /静止跳帧/.test(captureSrc) &&
+            /lastPixels && !isBlack && !lastWasBlack && pixels\.equals\(lastPixels\)/.test(captureSrc),
+            '健康画面静止跳帧：不编码不推帧，主进程 CPU 让给键鼠注入')
+        ok(/startupBlack \|\| runtimeBlack/.test(captureSrc) &&
+            /emitHealth\('black-frames'\)/.test(captureSrc),
+            '黑帧不参与静止跳帧，启动与运行期转黑都发健康回退通知')
         const sysSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
         ok(/webContents\.send\('native-frame', frame\)/.test(sysSrc) &&
             !/frame\.toString\('base64'\)/.test(sysSrc),
@@ -3173,6 +3194,8 @@ async function runSuite() {
         ok(/nativeCaptureStart: \(\) => ipcRenderer\.invoke\('native-capture-start'\)/.test(preloadSrc) &&
             /nativeCaptureStop: \(\) => ipcRenderer\.invoke\('native-capture-stop'\)/.test(preloadSrc),
             'preload 暴露原生采集启停接口')
+        ok(/ipcHandlers\.captureHealth = null/.test(preloadSrc.split('clearAllIpcCallbacks')[1] || ''),
+            '清空 IPC 回调时一并清掉采集健康回调，迟到通知不串会话')
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
         ok(pkg.build.extraResources.some(r => r.from === 'native/macos/screen-capture'),
             '打包配置把 helper 二进制纳入 extraResources')
@@ -3202,13 +3225,17 @@ async function runSuite() {
             const savedPlatform = process.platform
             Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
             const ops = []
+            const healthKinds = []
+            const W = 4
+            const H = 2
             let encodesCount = 0
             let menuVisible = false
+            let fillBlack = false
             const user32 = {
                 func: (sig) => {
                     if (/FindWindowA/.test(sig)) return () => menuVisible ? {h: 1} : null
                     if (/IsWindowVisible/.test(sig)) return (h) => !!h && menuVisible
-                    if (/GetSystemMetrics/.test(sig)) return (i) => i === 0 ? 4 : 2
+                    if (/GetSystemMetrics/.test(sig)) return (i) => i === 0 ? W : H
                     if (/GetDC\b/.test(sig)) return () => ({dc: 1})
                     if (/ReleaseDC/.test(sig)) return () => 1
                     return () => 0
@@ -3217,7 +3244,14 @@ async function runSuite() {
             const gdi32 = {
                 func: (sig) => {
                     if (/BitBlt/.test(sig)) return (dst, x, y, w, h, src, sx, sy, op) => { ops.push(op); return true }
-                    if (/GetDIBits/.test(sig)) return () => 2
+                    if (/GetDIBits/.test(sig)) return (hdc, bmp, start, lines, bits, info, usage) => {
+                        for (let i = 0; i < W * H; i++) {
+                            bits[i * 4] = fillBlack ? 0 : 10
+                            bits[i * 4 + 1] = fillBlack ? 0 : 20
+                            bits[i * 4 + 2] = fillBlack ? 0 : 30
+                        }
+                        return lines
+                    }
                     if (/CreateCompatibleDC|CreateCompatibleBitmap|SelectObject/.test(sig)) return () => ({o: 1})
                     if (/DeleteObject|DeleteDC/.test(sig)) return () => true
                     return () => 0
@@ -3237,6 +3271,7 @@ async function runSuite() {
                 }, () => {
                     delete require.cache[require.resolve('./src/control/native-capture')]
                     const cap = require('./src/control/native-capture')
+                    cap.setHealthSink(kind => healthKinds.push(kind))
                     cap.start(10)
                     ok(typeof tick === 'function', 'Windows 抓屏定时器已启动')
                     menuVisible = false
@@ -3249,8 +3284,22 @@ async function runSuite() {
                         '菜单可见时叠加 CAPTUREBLT，弹出菜单不再从画面消失',
                         ops.map(o => o.toString(16)).join(','))
                     ok(encodesCount === 1,
-                        '像素未变时跳帧：两次抓屏只编码一次，静止期不烧主进程 CPU',
+                        '健康画面像素未变时跳帧：两次抓屏只编码一次，静止期不烧主进程 CPU',
                         `encodes=${encodesCount}`)
+                    ok(healthKinds[0] === 'ok', '健康画面首帧发出 ok 结论', healthKinds.join(','))
+                    cap.stop()
+
+                    // 云桌面/GDI 被挡：连续黑帧必须照常推送并触发系统采集回退
+                    fillBlack = true
+                    encodesCount = 0
+                    healthKinds.length = 0
+                    cap.start(10)
+                    for (let i = 0; i < 10; i++) tick()
+                    ok(encodesCount === 10,
+                        '黑帧不被静止跳帧吞掉：10 帧全黑仍逐帧推送，canvas 持续有输入',
+                        `encodes=${encodesCount}`)
+                    ok(healthKinds.includes('black-frames'),
+                        '连续黑帧触发 black-frames 健康回退通知', healthKinds.join(','))
                     cap.stop()
                 })
             } finally {

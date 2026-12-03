@@ -19,6 +19,13 @@ function register() {
             win.webContents.send('native-frame', frame)
         }
     })
+    // 采集健康通知：连续全黑帧（云桌面/虚拟显卡挡住 GDI 抓屏）推给渲染层回退系统采集
+    nativeCapture.setHealthSink((kind) => {
+        const win = ctx.win
+        if (win && !win.isDestroyed()) {
+            win.webContents.send('native-capture-health', kind)
+        }
+    })
     ipcMain.handle('native-capture-start', async () => {
         const ok = await nativeCapture.start()
         return ok

@@ -6,6 +6,17 @@ let consumingFrames = false
 // 采集画布引用：消费循环与首帧超时清理共用
 const nativeCanvas = {el: null, sized: false}
 
+// 采集健康状态与等待者：回调只注册一次，启动门控和运行期回退共用同一出口。
+let captureHealthState = ''
+let captureHealthResolver = null
+let nativeHealthHandler = null
+
+// 会话期系统采集回退：主源在云桌面/虚拟显卡下输出黑帧时改用 getDisplayMedia。
+let videoSender = null
+let systemFallbackStream = null
+let systemFallbackActive = false
+let runtimeFallbackHandler = null
+
 /**
  * 帧消费循环（最新帧胜出）：取走槽位中的最新帧解码绘制。
  * createImageBitmap 在工作线程解码，比 Image.decode 少走加载管线、不占主线程；
@@ -36,11 +47,17 @@ async function consumeNativeFrameLoop() {
     }
 }
 
-/** 关闭原生无光标采集：清空帧槽位、断帧回调并停掉 helper 子进程 */
+/** 关闭原生无光标采集：清空帧槽位、断帧与健康回调并停掉 helper 子进程 */
 function stopNativeCapture() {
     pendingFrameData = null
+    captureHealthState = ''
+    captureHealthResolver = null
+    nativeHealthHandler = null
     if (window.ea && typeof window.ea.onNativeFrame === 'function') {
         window.ea.onNativeFrame(null)   // 清空帧回调，helper 停止前不再绘制
+    }
+    if (window.ea && typeof window.ea.onCaptureHealth === 'function') {
+        window.ea.onCaptureHealth(null) // 清空健康回调，迟到通知不再影响新会话
     }
     if (window.ea && typeof window.ea.nativeCaptureStop === 'function') {
         window.ea.nativeCaptureStop()
@@ -48,53 +65,61 @@ function stopNativeCapture() {
 }
 
 /**
- * 采集屏幕视频轨：优先用主进程推送的无光标 JPEG 帧，画到离屏 canvas 后
- * captureStream() 生成视频轨；失败时回退 getDisplayMedia。
- * @returns {Promise<MediaStream>} 含视频轨的流
+ * 统一处理主进程采集健康通知。启动门控与运行期回退共用这一个回调，
+ * 避免覆盖注册导致黑帧通知丢失。
  */
-async function captureScreenStream() {
-    const ea = window.ea
-    if (ea && typeof ea.nativeCaptureStart === 'function' && typeof ea.onNativeFrame === 'function') {
-        let ok = false
-        try { ok = await ea.nativeCaptureStart() } catch (e) {
-            AppLog.error('RTC', '原生采集启动异常：' + e.message)
-            ok = false
-        }
-        if (!ok) AppLog.warn('RTC', '无光标采集未启用，画面走系统采集')
-        if (ok) {
-            try {
-                // 离屏画布 + 最新帧槽位解码（见 consumeNativeFrameLoop）：
-                // 首帧确定画布尺寸，后续帧按同尺寸绘制，画面始终追最新帧。
-                nativeCanvas.el = document.createElement('canvas')
-                nativeCanvas.ctx = nativeCanvas.el.getContext('2d')
-                nativeCanvas.sized = false
-                ea.onNativeFrame((data) => {
-                    pendingFrameData = data
-                    consumeNativeFrameLoop()
-                })
-                // 等首帧到达并完成绘制，确保 captureStream 拿到有效画面
-                await new Promise((resolve, reject) => {
-                    const timer = setTimeout(() => reject(new Error('原生采集首帧超时')), 8000)
-                    const check = () => {
-                        if (nativeCanvas.sized) { clearTimeout(timer); resolve() }
-                        else requestAnimationFrame(check)
-                    }
-                    check()
-                })
-                const canvas = nativeCanvas.el
-                if (typeof canvas.captureStream !== 'function') {
-                    throw new Error('当前环境不支持 captureStream')
-                }
-                const stream = canvas.captureStream(30)
-                if (stream.getVideoTracks().length > 0) return stream
-                throw new Error('原生采集流没有视频轨')
-            } catch (err) {
-                AppLog.error('RTC', '原生无光标采集失败，回退系统采集：' + err.message)
-                stopNativeCapture()
-            }
-        }
+function handleCaptureHealth(kind) {
+    if (!nativeHealthHandler) return
+    captureHealthState = kind
+    if (kind === 'black-frames') {
+        pendingFrameData = null
+        if (captureHealthResolver) captureHealthResolver(kind)
+        switchToSystemCapture('抓屏输出全黑')
+    } else if (kind === 'ok' && captureHealthResolver) {
+        captureHealthResolver(kind)
     }
-    // 回退：Chromium 屏幕采集（会把光标叠进画面）
+}
+
+/** 等待启动健康结论：黑帧立即失败，超时按可用处理，不让健康探测卡住建连 */
+function waitCaptureHealth(timeoutMs) {
+    return new Promise((resolve, reject) => {
+        let settled = false
+        let timer = null
+        const reason = '抓屏输出全黑（云桌面/虚拟显卡可能阻止 GDI 采集）'
+        const finish = (ok) => {
+            if (settled) return
+            settled = true
+            if (timer) clearTimeout(timer)
+            captureHealthResolver = null
+            if (ok) resolve()
+            else reject(new Error(reason))
+        }
+        captureHealthResolver = (kind) => {
+            if (kind === 'black-frames') finish(false)
+            else if (kind === 'ok') finish(true)
+        }
+        timer = setTimeout(() => finish(true), timeoutMs)
+        if (systemFallbackActive || captureHealthState === 'black-frames') finish(false)
+        else if (captureHealthState === 'ok') finish(true)
+    })
+}
+
+/** 系统采集：先请求 cursor never，失败或无效轨道再走无约束兜底 */
+async function systemDisplayStream() {
+    try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+                frameRate: {ideal: 30, max: 30},
+                cursor: 'never'
+            },
+            audio: false
+        })
+        if (stream && stream.getVideoTracks().length > 0) return stream
+        if (stream) stream.getTracks().forEach(t => t.stop())
+        AppLog.warn('RTC', '系统采集没有视频轨')
+    } catch (err) {
+        AppLog.error('RTC', '系统采集失败：' + err.message)
+    }
     return navigator.mediaDevices.getDisplayMedia({
         video: {
             frameRate: {ideal: 30, max: 30},
@@ -103,6 +128,88 @@ async function captureScreenStream() {
         },
         audio: false
     })
+}
+
+/** 运行中切到系统采集：停主源、替换发送轨道，画面先保住可见 */
+function switchToSystemCapture(reason) {
+    if (systemFallbackActive) return
+    systemFallbackActive = true
+    stopNativeCapture()
+    if (typeof runtimeFallbackHandler !== 'function') return
+    Promise.resolve(runtimeFallbackHandler(reason)).catch(err => {
+        AppLog.error('RTC', '运行中切换系统采集失败：' + err.message)
+    })
+}
+
+/**
+ * 采集屏幕视频轨：主源为无光标 GDI 链路（BitBlt → JPEG → canvas →
+ * captureStream），源头无光标即光标擦除；启动健康判定发现抓屏全黑
+ * （云桌面/虚拟显卡挡住 GDI）时自动改走 Chromium 系统采集（cursor:'never'
+ * 为尽力而为约束，crbug 394133543 未实现的平台画面带光标，可用性优先）。
+ * @returns {Promise<MediaStream>} 含视频轨的流
+ */
+async function captureScreenStream() {
+    const ea = window.ea
+    systemFallbackActive = false
+    // 主源：无光标 GDI 链路。健康回调缺失时直接走系统采集，避免黑帧无人判定。
+    if (ea && typeof ea.nativeCaptureStart === 'function' &&
+        typeof ea.onNativeFrame === 'function' && typeof ea.onCaptureHealth === 'function') {
+        // 先建画布并挂回调，再启动采集：早期首帧与健康结论不会在注册前丢掉。
+        // 离屏画布 + 最新帧槽位解码（见 consumeNativeFrameLoop）：
+        // 首帧确定画布尺寸，后续帧按同尺寸绘制，画面始终追最新帧。
+        nativeCanvas.el = document.createElement('canvas')
+        nativeCanvas.ctx = nativeCanvas.el.getContext('2d')
+        nativeCanvas.sized = false
+        captureHealthState = ''
+        ea.onNativeFrame((data) => {
+            pendingFrameData = data
+            consumeNativeFrameLoop()
+        })
+        // 健康回调只注册一次：启动门控与运行期回退共用，不再互相覆盖。
+        nativeHealthHandler = handleCaptureHealth
+        ea.onCaptureHealth(nativeHealthHandler)
+
+        let ok = false
+        try { ok = await ea.nativeCaptureStart() } catch (e) {
+            AppLog.error('RTC', '原生采集启动异常：' + e.message)
+            ok = false
+        }
+        if (!ok) {
+            AppLog.warn('RTC', '无光标采集未启用，画面走系统采集')
+            stopNativeCapture()
+        } else {
+            try {
+                // 等首帧到达并完成绘制，确保 captureStream 拿到有效画面
+                await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('原生采集首帧超时')), 8000)
+                    const check = () => {
+                        if (systemFallbackActive) {
+                            clearTimeout(timer)
+                            reject(new Error('抓屏输出全黑（云桌面/虚拟显卡可能阻止 GDI 采集）'))
+                            return
+                        }
+                        if (nativeCanvas.sized) { clearTimeout(timer); resolve() }
+                        else requestAnimationFrame(check)
+                    }
+                    check()
+                })
+                // 启动健康门控：主进程取前 10 帧判黑，收到结论才建流；
+                // 通知超时（4 秒）按可用处理，中途变黑由运行期回退处理。
+                await waitCaptureHealth(4000)
+                const canvas = nativeCanvas.el
+                if (typeof canvas.captureStream !== 'function') {
+                    throw new Error('当前环境不支持 captureStream')
+                }
+                const stream = canvas.captureStream(30)
+                if (stream.getVideoTracks().length > 0) return stream
+                throw new Error('原生采集流没有视频轨')
+            } catch (err) {
+                AppLog.error('RTC', '无光标采集不可用（' + err.message + '），改走系统采集')
+                stopNativeCapture()
+            }
+        }
+    }
+    return systemDisplayStream()
 }
 
 // 发起方持有的 PeerConnection 以及控制、移动两条 DataChannel
@@ -868,6 +975,12 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     // 收到请求即预热注入器并进入被控模式，与选屏和 ICE 收集并行
     if (window.ea && typeof window.ea.prepareInput === 'function') window.ea.prepareInput()
     enterControlledMode(name)
+    // 新会话重置采集回退状态，上一轮系统采集轨道不留到本轮
+    if (systemFallbackStream) systemFallbackStream.getTracks().forEach(t => t.stop())
+    systemFallbackStream = null
+    systemFallbackActive = false
+    runtimeFallbackHandler = null
+    videoSender = null
     // 会话留痕：被控会话起点
     controlledStartedAt = Date.now()
 
@@ -916,6 +1029,26 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
             if (track.kind === 'video') {
                 applyVideoQuality(track, sender)
                 startBitrateAdaptation(sender, pc_)
+                videoSender = sender
+                // 运行期黑帧回退：只换发送轨道，SDP 不重协商，画面先保住可见。
+                const fallbackSession = sessionSeq
+                runtimeFallbackHandler = async (reason) => {
+                    const stream = await systemDisplayStream()
+                    if (fallbackSession !== sessionSeq) {
+                        stream.getTracks().forEach(t => t.stop())
+                        return
+                    }
+                    const next = stream.getVideoTracks()[0]
+                    if (!next) throw new Error('系统采集没有视频轨')
+                    const previous = videoSender && videoSender.track
+                    if (videoSender && typeof videoSender.replaceTrack === 'function') {
+                        await videoSender.replaceTrack(next)
+                    }
+                    systemFallbackStream = stream
+                    if (previous && previous !== next) previous.stop()
+                    applyVideoQuality(next, videoSender)
+                    AppLog.warn('RTC', '抓屏异常，已切系统采集：' + reason)
+                }
             }
         }
     } catch (err) {
@@ -976,8 +1109,17 @@ async function peerClose(peer, side) {
     if (!side || side === 'controlled') stopBitrateAdaptation()
     // 主控侧停止质量采样并清空控制条徽标
     if (!side || side === 'watch') stopWatchStats()
-    // 被控侧停止无光标采集并回收帧资源
-    if (!side || side === 'controlled') stopNativeCapture()
+    // 被控侧停止无光标采集并回收帧资源，同时停掉系统采集回退轨道
+    if (!side || side === 'controlled') {
+        stopNativeCapture()
+        runtimeFallbackHandler = null
+        videoSender = null
+        systemFallbackActive = false
+        if (systemFallbackStream) {
+            systemFallbackStream.getTracks().forEach(t => t.stop())
+            systemFallbackStream = null
+        }
+    }
     // 被控侧断连立即释放所有按键：up 丢失时系统残留按下态，
     // 不主动释放鼠标会一直卡住，直到用户手动动一次物理鼠标才恢复。
     if (!side || side === 'controlled') {

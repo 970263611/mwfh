@@ -11,7 +11,8 @@ const ipcHandlers = {
     rtcCallback: null,   // rtc-callback 通道的 RTC answer 接收回调
     rtcExit: null,       // rtc-exit 通道的 RTC 退出回调
     disconnectControlled: null,  // disconnect-controlled 通道的被控端主动断开回调
-    nativeFrame: null    // native-frame 通道的无光标采集帧回调
+    nativeFrame: null,   // native-frame 通道的无光标采集帧回调
+    captureHealth: null  // native-capture-health 通道的采集健康通知回调
 }
 
 // ========== 全局 IPC 监听：preload 加载时一次性注册，收到推送后转发给缓存回调 ==========
@@ -38,6 +39,10 @@ ipcRenderer.on('disconnect-controlled', () => {
 
 ipcRenderer.on('native-frame', (_, data) => {
     if (ipcHandlers.nativeFrame) ipcHandlers.nativeFrame(data)
+})
+
+ipcRenderer.on('native-capture-health', (_, kind) => {
+    if (ipcHandlers.captureHealth) ipcHandlers.captureHealth(kind)
 })
 
 // ========== 通过 contextBridge 暴露到 window.ea 的 API ==========
@@ -131,6 +136,10 @@ contextBridge.exposeInMainWorld('ea', {
     onNativeFrame: (callback) => {
         ipcHandlers.nativeFrame = callback
     },
+    /** 设置采集健康通知回调（连续全黑帧等），渲染层据此回退系统采集 */
+    onCaptureHealth: (callback) => {
+        ipcHandlers.captureHealth = callback
+    },
 
     /** 清空全部 IPC 回调，页面卸载时调用，使全局监听器持有的引用全部置空 */
     clearAllIpcCallbacks: () => {
@@ -140,6 +149,7 @@ contextBridge.exposeInMainWorld('ea', {
         ipcHandlers.rtcExit = null
         ipcHandlers.disconnectControlled = null
         ipcHandlers.nativeFrame = null
+        ipcHandlers.captureHealth = null
     },
 
     // ----- 拖拽上传：将拖入的文件路径通过 file-drop 自定义事件交给页面 -----
