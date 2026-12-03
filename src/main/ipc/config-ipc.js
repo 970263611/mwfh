@@ -86,6 +86,16 @@ function register() {
         }
     })
 
+    // 读取系统剪贴板文本，供远控会话的剪贴板互通轮询使用
+    ipcMain.handle('get-clipboard-text', async () => {
+        try {
+            return clipboard.readText()
+        } catch (err) {
+            logger.error('CONFIG', '读取剪贴板失败，请检查系统剪贴板权限', err)
+            return ''
+        }
+    })
+
     ipcMain.handle('select-files', async () => {
         const {canceled, filePaths} = await dialog.showOpenDialog({
             properties: ['openFile', 'multiSelections']

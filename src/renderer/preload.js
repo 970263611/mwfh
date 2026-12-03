@@ -86,13 +86,23 @@ contextBridge.exposeInMainWorld('ea', {
     getNodeName: () => ipcRenderer.invoke('get-node-name'),
     getTraces: () => ipcRenderer.invoke('get-traces'),
     copyText: (text) => ipcRenderer.invoke('copy-text', text),
+    // 会话剪贴板互通：读取/写入系统剪贴板文本
+    getClipboardText: () => ipcRenderer.invoke('get-clipboard-text'),
+    setClipboardText: (text) => ipcRenderer.invoke('copy-text', text),
     selectFiles: () => ipcRenderer.invoke('select-files'),
     selectSaveFolder: () => ipcRenderer.invoke('select-save-folder'),
     getMySecret: () => ipcRenderer.invoke('get-my-secret'),
     getPublicIPv6: () => ipcRenderer.invoke('get-public-ipv6'),
+    // 开机自启动与屏幕常亮：invoke 返回实际生效状态，供开关回弹
+    getAutoLaunch: () => ipcRenderer.invoke('get-auto-launch'),
+    setAutoLaunch: (on) => ipcRenderer.invoke('set-auto-launch', on),
+    getKeepAwake: () => ipcRenderer.invoke('get-keep-awake'),
+    setKeepAwake: (on) => ipcRenderer.invoke('set-keep-awake', on),
     // 无光标采集：返回是否启动成功，失败回退 getDisplayMedia
     nativeCaptureStart: () => ipcRenderer.invoke('native-capture-start'),
     nativeCaptureStop: () => ipcRenderer.invoke('native-capture-stop'),
+    // 被控会话留痕：读取注入器操作统计（销毁后返回最后一次会话快照）
+    getInputSummary: () => ipcRenderer.invoke('get-input-summary'),
 
     // ----- 主进程推送监听：注入回调到 ipcHandlers，由全局监听器调用 -----
 

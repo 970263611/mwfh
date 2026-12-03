@@ -40,7 +40,8 @@
         "nsis",
         "zip"
       ],
-      "icon": "./icons/icon-256.ico"
+      "icon": "./icons/icon-256.ico",
+      "requestedExecutionLevel": "requireAdministrator"
     },
     "mac": {
       "target": [

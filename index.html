@@ -268,6 +268,46 @@
             transform: translateY(-1px);
         }
 
+        /* 收起按钮：幽灵样式，与断开按钮并排 */
+        .watch-collapse {
+            height: 32px;
+            padding: 0 12px;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            border-radius: var(--radius-full);
+            background: rgba(255, 255, 255, 0.08);
+            color: rgba(255, 255, 255, 0.85);
+            font-size: 13px;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: background 0.2s ease, color 0.2s ease;
+        }
+
+        .watch-collapse:hover {
+            background: rgba(255, 255, 255, 0.18);
+            color: #fff;
+        }
+
+        /* 连接质量徽标：延迟/丢包/码率/帧率，等宽数字避免跳动 */
+        .watch-stats {
+            display: inline-flex;
+            align-items: center;
+            height: 26px;
+            padding: 0 12px;
+            border-radius: var(--radius-full);
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+            letter-spacing: 0.2px;
+            color: rgba(255, 255, 255, 0.82);
+            white-space: nowrap;
+        }
+
+        .watch-stats.bad {
+            color: var(--warning, #E4A160);
+            border-color: rgba(228, 161, 96, 0.4);
+        }
+
         .watch-hint {
             position: absolute;
             right: 20px;
@@ -773,6 +813,90 @@
             margin-top: 4px;
         }
 
+        /* 设置弹窗行内开关 */
+        .switch-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .switch {
+            position: relative;
+            display: inline-block;
+            flex: none;
+        }
+
+        .switch input {
+            position: absolute;
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+
+        .switch .track {
+            display: block;
+            width: 44px;
+            height: 26px;
+            border-radius: 13px;
+            background: var(--border-strong);
+            transition: background 0.2s ease;
+            cursor: pointer;
+        }
+
+        .switch .track::after {
+            content: '';
+            position: absolute;
+            top: 3px;
+            left: 3px;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: #fff;
+            box-shadow: 0 1px 3px rgba(16, 20, 32, 0.25);
+            transition: transform 0.2s ease;
+        }
+
+        .switch input:checked + .track {
+            background: var(--brand);
+        }
+
+        .switch input:checked + .track::after {
+            transform: translateX(18px);
+        }
+
+        .switch input:focus-visible + .track {
+            outline: 2px solid var(--brand);
+            outline-offset: 2px;
+        }
+
+        .switch-tip {
+            display: block;
+            font-size: 12px;
+            font-weight: 400;
+            color: var(--text-3);
+            margin-top: 2px;
+        }
+
+        /* 通用确认弹窗：替代原生 confirm()，Windows 上与整体风格一致 */
+        .confirm-inner {
+            width: min(100%, 360px);
+            gap: 12px;
+            padding: 24px;
+        }
+
+        .confirm-title {
+            font-size: 16px;
+            font-weight: 500;
+            color: var(--text-1);
+        }
+
+        .confirm-msg {
+            font-size: 14px;
+            color: var(--text-2);
+            line-height: 1.6;
+        }
+
         .empty-tip {
             text-align: center;
             color: var(--text-3);
@@ -1002,6 +1126,8 @@
             <!-- 顶部浮动控制条：鼠标活动时淡入，静止后自动隐藏，不遮挡画面 -->
             <div class="watch-top-bar" id="watchTopBar">
                 <span class="watch-peer" id="watchPeerName">远程画面</span>
+                <span class="watch-stats" id="watchStats" title="连接质量：延迟 / 丢包 / 码率 / 帧率">采样中…</span>
+                <button class="watch-collapse" onclick="collapseWatchBar()" title="收起控制条，移到画面顶部边缘唤回">收起</button>
                 <button class="watch-leave" onclick="disconnectWatch()">断开连接</button>
             </div>
             <div class="watch-hint" id="watchHint">移动鼠标显示控制 · ESC 断开</div>
@@ -1087,9 +1213,37 @@
                     <button class="btn btn-default" onclick="selectSaveFolder()">浏览</button>
                 </div>
             </div>
+            <!-- 开机自启动开关：toggle 立即生效并持久化，不依赖储存配置按钮 -->
+            <div class="form-item switch-row">
+                <label class="form-label">开机自动启动<span class="switch-tip">登录系统后自动运行 mwfh</span></label>
+                <label class="switch">
+                    <input type="checkbox" id="autoLaunchSwitch" onchange="onAutoLaunchToggle(this)">
+                    <span class="track"></span>
+                </label>
+            </div>
+            <!-- 屏幕常亮开关：阻止熄屏/屏保/休眠/空闲锁屏 -->
+            <div class="form-item switch-row">
+                <label class="form-label">保持屏幕常亮<span class="switch-tip">阻止熄屏、屏保、休眠与空闲锁屏</span></label>
+                <label class="switch">
+                    <input type="checkbox" id="keepAwakeSwitch" onchange="onKeepAwakeToggle(this)">
+                    <span class="track"></span>
+                </label>
+            </div>
             <div class="modal-foot">
                 <button class="btn btn-default" onclick="closeSettingModal()">取消</button>
                 <button class="btn btn-primary" onclick="saveSettingPath()">储存配置</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 通用确认弹窗：替代原生 confirm()，Windows 上与整体风格一致 -->
+    <div class="modal" id="confirmModal">
+        <div class="modal-inner confirm-inner">
+            <div class="confirm-title" id="confirmTitle">确认操作</div>
+            <div class="confirm-msg" id="confirmMsg"></div>
+            <div class="modal-foot">
+                <button class="btn btn-default" onclick="settleConfirm(false)">取消</button>
+                <button class="btn btn-danger" id="confirmOkBtn" onclick="settleConfirm(true)">确认</button>
             </div>
         </div>
     </div>
@@ -1369,7 +1523,7 @@
      */
     async function deleteNode(name) {
         const item = nodeData.find(i => i.name === name)
-        if (!confirm('确认删除节点【' + item.name + '】？')) return
+        if (!await showConfirm('删除节点', '确认删除节点【' + item.name + '】？删除后需重新添加。', '删除')) return
         window.ea.delNode({name: item.name})
         nodeData = await window.ea.getNodes()
         renderNode()
@@ -1379,14 +1533,40 @@
     // ========== 模式1：我观看别人（主控端） ==========
 
     let watchBarTimer = null
+    // 收起状态：控制条被手动收起后不再随鼠标移动弹出，
+    // 鼠标移到画面顶部边缘 48px 内才重新唤出
+    let watchBarCollapsed = false
 
-    /** 观看端控制条：鼠标活动时淡入，静止后收起，默认不遮挡画面 */
-    function revealWatchBar() {
+    /** hint 文案随收起状态切换 */
+    function updateWatchHint() {
+        const hint = document.getElementById('watchHint')
+        if (hint) hint.textContent = watchBarCollapsed
+            ? '鼠标移到屏幕顶部唤出控制条 · ESC 断开'
+            : '移动鼠标显示控制 · ESC 断开'
+    }
+
+    /**
+     * 观看端控制条：鼠标活动时淡入，静止后收起，默认不遮挡画面。
+     * 手动收起后只有鼠标移到顶部边缘才唤回，长时间观看操作不再被遮挡。
+     */
+    function revealWatchBar(e) {
+        if (watchBarCollapsed) {
+            if (!e || e.clientY > 48) return
+            watchBarCollapsed = false
+            updateWatchHint()
+        }
         const bar = document.getElementById('watchTopBar')
         if (!bar) return
         bar.classList.add('visible')
         clearTimeout(watchBarTimer)
         watchBarTimer = setTimeout(() => bar.classList.remove('visible'), 2600)
+    }
+
+    /** 手动收起控制条：断开按钮挡画面时用，ESC 断开路径不受影响 */
+    function collapseWatchBar() {
+        watchBarCollapsed = true
+        hideWatchBar()
+        updateWatchHint()
     }
 
     /** 断开观看时立即收起控制条 */
@@ -1396,11 +1576,44 @@
         if (bar) bar.classList.remove('visible')
     }
 
-    // 鼠标在画面内移动时唤出控制条
+    /**
+     * 连接质量徽标渲染：webrtc 模块每 2 秒采样后回调。
+     * RTT>150ms、丢包>2%、码率<1.5Mbps 任一命中即标黄提示链路不佳。
+     * @param {object|null} s {rtt, loss, kbps, fps}；null 表示会话结束清空
+     */
+    function updateWatchStats(s) {
+        const el = document.getElementById('watchStats')
+        if (!el) return
+        if (!s) {
+            el.textContent = '已断开'
+            el.classList.remove('bad')
+            return
+        }
+        const rttText = s.rtt > 0 ? s.rtt + 'ms' : '—'
+        const lossText = s.loss > 0 ? s.loss.toFixed(1) + '%' : '0%'
+        const kbpsText = s.kbps > 0 ? (s.kbps >= 1000 ? (s.kbps / 1000).toFixed(1) + 'Mbps' : Math.round(s.kbps) + 'kbps') : '—'
+        const fpsText = s.fps > 0 ? Math.round(s.fps) + 'fps' : '—'
+        el.textContent = `延迟 ${rttText} · 丢包 ${lossText} · ${kbpsText} · ${fpsText}`
+        const bad = s.rtt > 150 || s.loss > 2 || (s.kbps > 0 && s.kbps < 1500)
+        el.classList.toggle('bad', bad)
+    }
+
+    /** 格式化会话时长：1小时12分 / 5分08秒 / 42秒 */
+    function formatSessionDuration(ms) {
+        const total = Math.max(0, Math.round(ms / 1000))
+        const h = Math.floor(total / 3600)
+        const m = Math.floor((total % 3600) / 60)
+        const s = total % 60
+        if (h > 0) return `${h}小时${m}分`
+        if (m > 0) return `${m}分${String(s).padStart(2, '0')}秒`
+        return `${s}秒`
+    }
+
+    // 鼠标在画面内移动时唤出控制条（传入坐标供收起状态的顶部边缘判定）
     const watchBox = document.querySelector('.watch-video-box')
     if (watchBox) {
-        watchBox.addEventListener('mousemove', revealWatchBar)
-        watchBox.addEventListener('mouseenter', revealWatchBar)
+        watchBox.addEventListener('mousemove', (e) => revealWatchBar(e))
+        watchBox.addEventListener('mouseenter', (e) => revealWatchBar(e))
     }
 
     /**
@@ -1444,8 +1657,17 @@
                 video.srcObject = null
             }
             mask.classList.remove('show')
+            // 控制条状态复位：下次观看默认自动弹出，不被上次的手动收起影响
+            watchBarCollapsed = false
+            updateWatchHint()
             hideWatchBar()
             pushLog('RTC', `已断开与【${currentWatchTarget?.name}】的连接`, 'log-succ')
+            // 会话留痕：起止时间、时长与本次控制操作量
+            const summary = monitorSummary()
+            const {startedAt} = rtcSessionInfo('watch')
+            if (summary && startedAt > 0) {
+                pushLog('RTC', `会话留痕【${currentWatchTarget?.name}】 ${new Date(startedAt).toLocaleString('zh-CN')} 起，时长 ${formatSessionDuration(Date.now() - startedAt)} · 点击 ${summary.down} · 按键 ${summary.kd} · 滚轮 ${summary.wheel}`, 'log-info')
+            }
             currentWatchTarget = null
             remoteScreen = null
             // 先释放被控端按键（通道仍 open），再关闭连接
@@ -1474,6 +1696,14 @@
         if (!mask.classList.contains('show')) return
         mask.classList.remove('show')
         pushLog('RTC', '已断开对方的远程控制', 'log-succ')
+        // 会话留痕：注入器统计需在 stopInput（销毁注入器）之后取——
+        // 销毁时会快照最后一次会话数据，getInputSummary 销毁前后都能读到
+        const {startedAt} = rtcSessionInfo('controlled')
+        window.ea.getInputSummary().then(summary => {
+            if (summary && startedAt > 0) {
+                pushLog('RTC', `会话留痕【被控】 ${new Date(summary.startedAt || startedAt).toLocaleString('zh-CN')} 起，时长 ${formatSessionDuration((summary.endedAt || Date.now()) - (summary.startedAt || startedAt))} · 被点击 ${summary.down} · 被按键 ${summary.kd} · 滚轮 ${summary.wheel}`, 'log-info')
+            }
+        }).catch(() => { /* 统计读取失败不影响断开流程 */ })
         // 释放所有按键并停止注入器，使断开后按键保持松开
         window.ea.stopInput()
         // 关闭 PeerConnection
@@ -1569,9 +1799,49 @@
             .catch(err => AppLog.error('UI', '读取历史日志失败：' + err.message))
     }
 
+    // ========== 通用确认弹窗 ==========
+
+    let confirmResolve = null
+
+    /**
+     * 风格化确认弹窗（替代原生 confirm()，Windows 上与整体 UI 一致）。
+     * @param {string} title 标题
+     * @param {string} msg 正文说明
+     * @param {string} okText 确认按钮文案，如「清空」「删除」
+     * @returns {Promise<boolean>} 用户点确认返回 true，取消返回 false
+     */
+    function showConfirm(title, msg, okText = '确认') {
+        return new Promise(resolve => {
+            // 上一个确认未关闭时先按取消结算，避免悬挂的 resolve
+            if (confirmResolve) {
+                const prev = confirmResolve
+                confirmResolve = null
+                prev(false)
+            }
+            confirmResolve = resolve
+            document.getElementById('confirmTitle').textContent = title
+            document.getElementById('confirmMsg').textContent = msg
+            document.getElementById('confirmOkBtn').textContent = okText
+            document.getElementById('confirmModal').classList.add('show')
+            document.getElementById('confirmOkBtn').focus()
+        })
+    }
+
+    /** 结算确认弹窗：关闭并回传结果；重复调用只生效一次 */
+    function settleConfirm(result) {
+        document.getElementById('confirmModal').classList.remove('show')
+        if (confirmResolve) {
+            const resolve = confirmResolve
+            confirmResolve = null
+            resolve(result)
+        }
+    }
+
+    // ========== 日志操作 ==========
+
     /** 清空所有日志 */
-    function clearLog() {
-        if (!confirm('清空全部日志？')) return
+    async function clearLog() {
+        if (!await showConfirm('清空日志', '将删除全部追踪日志，删除后不可恢复。', '清空')) return
         window.ea.clearTrace()
         renderLog()
         pushLog('系统', '日志已全部清空', 'log-warn')
@@ -1613,6 +1883,13 @@
         secretInput.type = 'password'
         secretInput.nextElementSibling.classList.remove('is-open')
         document.getElementById('settingModal').classList.add('show')
+        // 同步两个持久化开关的实际状态（主进程返回真实生效值）
+        window.ea.getAutoLaunch()
+            .then(on => { document.getElementById('autoLaunchSwitch').checked = !!on })
+            .catch(() => {})
+        window.ea.getKeepAwake()
+            .then(on => { document.getElementById('keepAwakeSwitch').checked = !!on })
+            .catch(() => {})
     }
 
     /** 关闭设置弹窗 */
@@ -1631,6 +1908,43 @@
             .catch(err => {
                 pushLog('系统', '选择保存目录失败：' + err, 'log-err')
             })
+    }
+
+    /**
+     * 开机自启动开关：toggle 即写库并调系统 API，立即生效；
+     * 主进程返回实际生效状态（未打包/平台不支持时 false），回弹开关
+     * @param {HTMLInputElement} el 开关输入框
+     */
+    async function onAutoLaunchToggle(el) {
+        const on = el.checked
+        try {
+            const applied = await window.ea.setAutoLaunch(on)
+            el.checked = applied
+            if (on && !applied) {
+                pushLog('CONFIG', '开机自启动未生效：应用需安装到系统（打包后）且平台支持', 'log-warn')
+            } else {
+                pushLog('CONFIG', on ? '开机自动启动已开启' : '开机自动启动已关闭', 'log-succ')
+            }
+        } catch (err) {
+            el.checked = !on
+            pushLog('CONFIG', '设置开机自启动失败：' + err, 'log-err')
+        }
+    }
+
+    /**
+     * 屏幕常亮开关：toggle 即写库并切换电源请求，立即生效
+     * @param {HTMLInputElement} el 开关输入框
+     */
+    async function onKeepAwakeToggle(el) {
+        const on = el.checked
+        try {
+            const applied = await window.ea.setKeepAwake(on)
+            el.checked = applied
+            pushLog('CONFIG', on ? '屏幕常亮已开启：防熄屏/屏保/休眠/空闲锁屏' : '屏幕常亮已关闭', 'log-succ')
+        } catch (err) {
+            el.checked = !on
+            pushLog('CONFIG', '设置屏幕常亮失败：' + err, 'log-err')
+        }
     }
 
     /** 保存系统配置 */

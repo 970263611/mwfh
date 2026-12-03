@@ -78,6 +78,9 @@ function register() {
             // 非法事件载荷直接跳过
         }
     })
+
+    // 被控会话留痕：读取注入器统计（销毁后返回最后一次会话的快照）
+    ipcMain.handle('get-input-summary', () => input.sessionSummary())
 }
 
 module.exports = {register}

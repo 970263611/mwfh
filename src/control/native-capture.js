@@ -204,16 +204,24 @@ function startLocal(fps) {
     }
     if (!localCapture) return Promise.resolve(false)
     const interval = Math.max(1, Math.round(1000 / fps))
+    // 上一帧像素缓存：内容未变时跳过 JPEG 编码与 IPC 推帧。
+    // 4K 全帧 BGRA→JPEG 编码在主进程约 10ms 且与 SendInput 同进程，
+    // 静止期（远控的大多数时间）跳帧可显著降低键鼠注入延迟；
+    // Buffer.equals 走 memcmp，4K 全帧对比仅数毫秒，远低于编码开销。
+    let lastPixels = null
     timer = setInterval(() => {
         try {
             const pixels = localCapture.grab()
             if (!pixels) return
+            if (lastPixels && pixels.equals(lastPixels)) return
+            lastPixels = pixels
             emitFrame(encodeJPEG(pixels, localCapture.width, localCapture.height))
         } catch (err) {
             lastError = err.message
         }
     }, interval)
     logger.info('SCREEN', `本地无光标采集已启动（${process.platform}，${fps}fps` +
+        '，静止跳帧' +
         (process.platform === 'win32' ? '，菜单 CAPTUREBLT v2' : '') + '）')
     return Promise.resolve(true)
 }

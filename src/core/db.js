@@ -52,7 +52,9 @@ async function start(appArgs = {}) {
         traces: [],
         nodes: [],
         saveFolderPath: '',
-        secret: ''
+        secret: '',
+        autoLaunch: false,
+        keepAwake: false
     }
 
     const db = new Low(new JSONFile(dbFile), defaultData)
