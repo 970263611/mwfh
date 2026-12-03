@@ -32,6 +32,8 @@ const windows = require('./window-manager')
 const message = require('./message')
 const http = require('./http')
 const power = require('./ipc/power-ipc')
+const configIpc = require('./ipc/config-ipc')
+const dropTarget = require('./win-drop-target')
 
 ctx.app = app
 ctx.args = parseAppArgs()
@@ -55,6 +57,25 @@ app.whenReady().then(async () => {
 
         // 按持久化开关恢复：校正登录项注册路径、恢复屏幕常亮电源请求
         power.restoreOnStart()
+
+        // Windows 提权后 Explorer 的拖放消息被 UIPI 拦截，启动原生透明接收窗口。
+        // 文件路径统一经 native-file-drop 推给页面，点击透明窗口复用文件选择对话框。
+        if (process.platform === 'win32') {
+            const sendFiles = (paths) => {
+                const current = ctx.win
+                if (paths && paths.length && current && !current.isDestroyed()) {
+                    current.webContents.send('native-file-drop', paths)
+                }
+            }
+            dropTarget.start({
+                onFiles: sendFiles,
+                onOpenDialog: async () => {
+                    try { sendFiles(await configIpc.chooseFiles()) } catch (err) {
+                        logger.error('DROP', '选择文件失败', err)
+                    }
+                }
+            })
+        }
     } catch (err) {
         logger.error('MAIN', '程序启动失败，请查看日志排查', err)
     }
@@ -64,6 +85,7 @@ app.whenReady().then(async () => {
 app.on('before-quit', () => {
     ctx.quitting = true
     power.stopKeepAwake()
+    dropTarget.stop()
     logger.unbindWindow()
 })
 

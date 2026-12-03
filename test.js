@@ -2636,7 +2636,7 @@ async function runSuite() {
             '鼠标活动时控制条淡入')
         ok(/setTimeout\(\(\) => bar\.classList\.remove\('visible'\), 2600\)/.test(html),
             '静止 2.6 秒后自动收起控制条')
-        ok(/watchBox\.addEventListener\('mousemove', \(e\) => revealWatchBar\(e\)\)/.test(html),
+        ok(/watchBox\.addEventListener\('mousemove', \(\) => revealWatchBar\(\)\)/.test(html),
             '画面内移动鼠标可唤出控制条')
 
         // 被控端：玻璃提示卡片，断开按钮居中不遮挡
@@ -3569,8 +3569,12 @@ async function runSuite() {
             '两端会话起点：answer 落地与收到 offer 时分别计时')
         ok(/watch-collapse/.test(htmlSrc) && /function collapseWatchBar/.test(htmlSrc),
             '观看控制条含收起按钮：挡画面时可手动隐藏')
-        ok(/watchBarCollapsed/.test(htmlSrc) && /e\.clientY > 48/.test(htmlSrc),
-            '收起后不随鼠标移动弹出，移到顶部边缘 48px 内才唤回')
+        ok(/if \(watchBarCollapsed\) return/.test(htmlSrc) &&
+            /function revealWatchBarFromStats/.test(htmlSrc),
+            '收起后鼠标移动一律不唤回，仅点击网速徽标显式唤出')
+        ok(/id="watchStats"[\s\S]{0,240}onclick="revealWatchBarFromStats\(\)"/.test(htmlSrc) &&
+            /\.watch-stats[\s\S]{0,220}position:\s*absolute/.test(htmlSrc),
+            '网速徽标独立于控制条常驻，收起期间仍可见且可点击唤回')
         ok(/watchBarCollapsed = false/.test(htmlSrc) && /updateWatchHint\(\)/.test(htmlSrc),
             '断开观看时复位收起状态与 hint 文案')
         ok(/renderLogPending/.test(htmlSrc) && /window\.ea\.onTraceShow/.test(htmlSrc),
@@ -3582,6 +3586,140 @@ async function runSuite() {
             '窄屏下设置弹窗铺满宽度并压缩内边距')
         ok(/@media \(max-height: 580px\)[\s\S]{0,500}\.modal-inner/.test(htmlSrc),
             '矮屏下设置弹窗进一步压缩间距')
+    }
+
+    // ========== AB. Windows 提权下原生透明拖放接收窗口 ==========
+    {
+        const dropSrc = fs.readFileSync(path.join(__dirname, 'src/main/win-drop-target.js'), 'utf8')
+        const mainSrc = fs.readFileSync(path.join(__dirname, 'src/main/main.js'), 'utf8')
+        const preSrc = fs.readFileSync(path.join(__dirname, 'src/renderer/preload.js'), 'utf8')
+        const cfgSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/config-ipc.js'), 'utf8')
+        const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+        ok(/WM_DROPFILES = 0x0233/.test(dropSrc) && /WM_COPYGLOBALDATA = 0x0049/.test(dropSrc) &&
+            /MSGFLT_ALLOW = 1/.test(dropSrc) && /ChangeWindowMessageFilterEx/.test(dropSrc),
+            '原生窗口单独放行 WM_DROPFILES/WM_COPYGLOBALDATA，绕开 UIPI')
+        ok(/DragAcceptFiles\(hwnd, true\)/.test(dropSrc) && /DragQueryFileW/.test(dropSrc) &&
+            /DragFinish/.test(dropSrc), 'DragAcceptFiles 注册传统拖放并用 DragQueryFileW 取路径')
+        ok(/WS_EX_LAYERED \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE \| WS_EX_ACCEPTFILES/.test(dropSrc) &&
+            /SetLayeredWindowAttributes\(hwnd, 0, 1, LWA_ALPHA\)/.test(dropSrc),
+            '接收窗口分层透明、不激活、不进任务栏')
+        ok(/process\.platform !== 'win32'/.test(dropSrc) && /logger\.warn\('DROP'/.test(dropSrc),
+            '非 Windows 或原生初始化失败静默降级到前端标准拖放')
+        ok(/dropTarget\.start\(/.test(mainSrc) && /dropTarget\.stop\(\)/.test(mainSrc) &&
+            /native-file-drop/.test(mainSrc) && /configIpc\.chooseFiles\(\)/.test(mainSrc),
+            '主进程启动/退出管理原生窗口，点击复用文件选择对话框')
+        ok(/ipcRenderer\.on\('native-file-drop'/.test(preSrc) && /reportDropRect: \(rect\)/.test(preSrc),
+            'preload 把原生文件路径转成 file-drop 并暴露上传区坐标报告')
+        ok(/function reportDropRect\(\)/.test(htmlSrc) && /window\.ea\.reportDropRect\(/.test(htmlSrc) &&
+            /ResizeObserver/.test(htmlSrc), '页面报告上传区坐标并跟随尺寸变化')
+        ok(/module\.exports = \{register, chooseFiles\}/.test(cfgSrc),
+            '文件选择对话框导出供原生窗口点击复用')
+
+        const savedPlatform = process.platform
+        Object.defineProperty(process, 'platform', {value: 'win32', configurable: true})
+        const files = ['C:\\tmp\\a.txt', 'D:\\照片\\b.png']
+        const captured = {filters: [], pos: [], create: null, accept: false}
+        let wndProcHandler = null
+        let rectHandler = null
+        let opened = 0
+        let delivered = null
+        let fgHandle = 0
+        const fakeUser32 = {
+            func: (sig) => {
+                if (/RegisterClassExW/.test(sig)) return () => 1
+                if (/CreateWindowExW/.test(sig)) return (...args) => { captured.create = args; return 424242 }
+                if (/PeekMessageW/.test(sig)) return () => 0
+                if (/ChangeWindowMessageFilterEx/.test(sig)) return (h, msg, action) => captured.filters.push([msg, action])
+                if (/SetLayeredWindowAttributes/.test(sig)) return () => true
+                if (/SetWindowPos/.test(sig)) return (h, after, x, y, w, ht) => captured.pos.push([after, x, y, w, ht])
+                if (/GetForegroundWindow/.test(sig)) return () => fgHandle
+                if (/ShowWindow|DestroyWindow|TranslateMessage/.test(sig)) return () => true
+                if (/DefWindowProcW/.test(sig)) return () => 1
+                return () => 0
+            }
+        }
+        const fakeShell32 = {
+            func: (sig) => {
+                if (/DragQueryFileW/.test(sig)) return (hDrop, i, buf, cch) => {
+                    if (i === 0xFFFFFFFF) return files.length
+                    const s = files[i]
+                    if (!s || !buf) return s ? s.length : 0
+                    Buffer.from(s + '\0', 'utf16le').copy(buf, 0, 0, cch * 2)
+                    return s.length
+                }
+                if (/DragAcceptFiles/.test(sig)) return (h, on) => { captured.accept = !!on }
+                return () => 0
+            }
+        }
+        const fakeKoffi = {
+            load: (name) => /shell32/.test(name) ? fakeShell32 : /kernel32/.test(name)
+                ? {func: () => () => 1} : fakeUser32,
+            proto: () => ({}),
+            struct: () => ({}),
+            pointer: () => ({}),
+            register: (fn) => { wndProcHandler = fn; return {cb: true} },
+            unregister: () => {}
+        }
+        const fakeElectron = {
+            ipcMain: {
+                on: (ch, fn) => { if (ch === 'drop-rect') rectHandler = fn },
+                removeListener: (ch, fn) => { if (ch === 'drop-rect' && fn === rectHandler) rectHandler = null }
+            },
+            screen: {getDisplayMatching: () => ({scaleFactor: 1})}
+        }
+        const mainHandleBuf = Buffer.alloc(8)
+        mainHandleBuf.writeBigUInt64LE(777n)
+        const fakeCtx = {
+            win: {
+                isDestroyed: () => false, isMinimized: () => false, isVisible: () => true,
+                getContentBounds: () => ({x: 100, y: 200}),
+                getBounds: () => ({x: 100, y: 200, width: 800, height: 600}),
+                getNativeWindowHandle: () => mainHandleBuf
+            }
+        }
+        try {
+            withMocks({
+                electron: fakeElectron,
+                koffi: fakeKoffi,
+                '../core/context': fakeCtx,
+                '../core/logger': {info() {}, warn() {}, error() {}}
+            }, () => {
+                delete require.cache[require.resolve('./src/main/win-drop-target')]
+                const drop = require('./src/main/win-drop-target')
+                ok(drop.start({
+                    onFiles: (p) => { delivered = p },
+                    onOpenDialog: () => { opened++ }
+                }) === true && drop.available() === true,
+                    'Windows 下原生接收窗口启动成功')
+                ok((captured.create[0] & 0x00080000) !== 0 && (captured.create[0] & 0x00000010) !== 0 &&
+                    captured.accept === true, '窗口带分层透明与 ACCEPTFILES 样式并注册拖放')
+                ok(captured.filters.some(([m, a]) => m === 0x0233 && a === 1) &&
+                    captured.filters.some(([m, a]) => m === 0x0049 && a === 1),
+                    'WM_DROPFILES 与 WM_COPYGLOBALDATA 均已放行')
+                ok(typeof wndProcHandler === 'function', '长期窗口过程回调已注册')
+
+                wndProcHandler(424242, 0x0233, 999, 0)
+                ok(delivered && delivered.length === 2 && delivered[0] === files[0] && delivered[1] === files[1],
+                    'WM_DROPFILES 经 DragQueryFileW 取回全部 Unicode 路径并派发', JSON.stringify(delivered))
+                wndProcHandler(424242, 0x0202, 0, 0)
+                ok(opened === 1, '透明窗口点击复用文件选择流程')
+                rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
+                ok(captured.pos.length === 1 && captured.pos[0].slice(1).join(',') === '110,220,300,200',
+                    '上传区坐标按 DIP 与缩放换算为物理像素并对齐', JSON.stringify(captured.pos))
+                ok(captured.pos[0][0] === 0xFFFFFFFE, '主窗口非前台时透明窗口退回普通 Z 序')
+                rectHandler({}, {left: 0, top: 0, width: 0, height: 0})
+                ok(captured.pos.length === 1, '弹窗关闭后坐标归零，不再更新透明窗口')
+                fgHandle = 777
+                rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
+                ok(captured.pos.length === 2 && captured.pos[1][0] === 0xFFFFFFFF,
+                    '主窗口回到前台时透明窗口置顶，不被主窗口盖住')
+                drop.stop()
+                ok(drop.available() === false && rectHandler === null,
+                    '停止后释放回调、定时器与原生窗口')
+            })
+        } finally {
+            Object.defineProperty(process, 'platform', {value: savedPlatform, configurable: true})
+        }
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)

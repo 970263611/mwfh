@@ -287,20 +287,28 @@
             color: #fff;
         }
 
-        /* 连接质量徽标：延迟/丢包/码率/帧率，等宽数字避免跳动 */
+        /* 连接质量徽标：独立于控制条常驻左下角，收起后仍可见；点击唤出控制条 */
         .watch-stats {
+            position: absolute;
+            left: 20px;
+            bottom: 18px;
+            z-index: 18;
             display: inline-flex;
             align-items: center;
             height: 26px;
             padding: 0 12px;
             border-radius: var(--radius-full);
-            background: rgba(255, 255, 255, 0.1);
+            background: rgba(24, 29, 39, 0.52);
             border: 1px solid rgba(255, 255, 255, 0.14);
             font-size: 12px;
             font-variant-numeric: tabular-nums;
             letter-spacing: 0.2px;
             color: rgba(255, 255, 255, 0.82);
             white-space: nowrap;
+            cursor: pointer;
+            user-select: none;
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
         }
 
         .watch-stats.bad {
@@ -1228,10 +1236,10 @@
             <!-- 顶部浮动控制条：鼠标活动时淡入，静止后自动隐藏，不遮挡画面 -->
             <div class="watch-top-bar" id="watchTopBar">
                 <span class="watch-peer" id="watchPeerName">远程画面</span>
-                <span class="watch-stats" id="watchStats" title="连接质量：延迟 / 丢包 / 码率 / 帧率">采样中…</span>
-                <button class="watch-collapse" onclick="collapseWatchBar()" title="收起控制条，移到画面顶部边缘唤回">收起</button>
+                <button class="watch-collapse" onclick="collapseWatchBar()" title="收起控制条，点击左下角网速徽标唤回">收起</button>
                 <button class="watch-leave" onclick="disconnectWatch()">断开连接</button>
             </div>
+            <div class="watch-stats" id="watchStats" title="连接质量：延迟 / 丢包 / 码率 / 帧率；点击唤出控制条" onclick="revealWatchBarFromStats()">采样中…</div>
             <div class="watch-hint" id="watchHint">移动鼠标显示控制 · ESC 断开</div>
         </div>
     </div>
@@ -1533,10 +1541,26 @@
 
     // ========== 文件上传 ==========
 
+    /**
+     * 把上传区相对窗口内容区的位置报告给主进程，供 Windows 原生透明接收窗口对齐。
+     * 弹窗关闭时宽高为 0，主进程据此收起窗口，避免挡住其他程序。
+     */
+    function reportDropRect() {
+        if (!window.ea || typeof window.ea.reportDropRect !== 'function') return
+        const wrap = document.getElementById('uploadDom')
+        if (!wrap) return
+        const r = wrap.getBoundingClientRect()
+        window.ea.reportDropRect({left: r.left, top: r.top, width: r.width, height: r.height})
+    }
+
     /** 绑定文件上传区域的点击和拖拽事件 */
     function bindUpload() {
         const wrap = document.getElementById('uploadDom')
         const tip = document.getElementById('fileTip')
+
+        reportDropRect()
+        window.addEventListener('resize', reportDropRect)
+        if (typeof ResizeObserver === 'function') new ResizeObserver(reportDropRect).observe(wrap)
 
         // 点击打开文件选择对话框
         wrap.onclick = async () => {
@@ -1652,33 +1676,41 @@
     // ========== 模式1：我观看别人（主控端） ==========
 
     let watchBarTimer = null
-    // 收起状态：控制条被手动收起后不再随鼠标移动弹出，
-    // 鼠标移到画面顶部边缘 48px 内才重新唤出
+    // 收起状态：手动收起后控制条彻底不随鼠标移动弹出，只有点击常驻网速徽标才唤回。
+    // 网速徽标独立于控制条常驻左下角，收起期间照常显示实时网速。
     let watchBarCollapsed = false
 
     /** hint 文案随收起状态切换 */
     function updateWatchHint() {
         const hint = document.getElementById('watchHint')
         if (hint) hint.textContent = watchBarCollapsed
-            ? '鼠标移到屏幕顶部唤出控制条 · ESC 断开'
+            ? '点击左下角网速徽标唤出控制条 · ESC 断开'
             : '移动鼠标显示控制 · ESC 断开'
     }
 
     /**
      * 观看端控制条：鼠标活动时淡入，静止后收起，默认不遮挡画面。
-     * 手动收起后只有鼠标移到顶部边缘才唤回，长时间观看操作不再被遮挡。
+     * 手动收起后鼠标移动一律不唤回，避免画面边缘误触；只有点击网速徽标才显式唤回。
      */
-    function revealWatchBar(e) {
-        if (watchBarCollapsed) {
-            if (!e || e.clientY > 48) return
-            watchBarCollapsed = false
-            updateWatchHint()
-        }
+    function revealWatchBar() {
+        if (watchBarCollapsed) return
         const bar = document.getElementById('watchTopBar')
         if (!bar) return
         bar.classList.add('visible')
         clearTimeout(watchBarTimer)
         watchBarTimer = setTimeout(() => bar.classList.remove('visible'), 2600)
+    }
+
+    /** 点击常驻网速徽标：解除收起并唤出控制条 */
+    function revealWatchBarFromStats() {
+        if (!watchBarCollapsed) {
+            // 未收起时点击徽标同样唤出（控制条可能已被静止定时器隐藏）
+            revealWatchBar()
+            return
+        }
+        watchBarCollapsed = false
+        updateWatchHint()
+        revealWatchBar()
     }
 
     /** 手动收起控制条：断开按钮挡画面时用，ESC 断开路径不受影响 */
@@ -1728,11 +1760,12 @@
         return `${s}秒`
     }
 
-    // 鼠标在画面内移动时唤出控制条（传入坐标供收起状态的顶部边缘判定）
+    // 鼠标在画面内移动时唤出控制条；手动收起后 revealWatchBar 直接忽略，
+    // 不再因鼠标移动或进入画面弹出，只有点击网速徽标才唤回。
     const watchBox = document.querySelector('.watch-video-box')
     if (watchBox) {
-        watchBox.addEventListener('mousemove', (e) => revealWatchBar(e))
-        watchBox.addEventListener('mouseenter', (e) => revealWatchBar(e))
+        watchBox.addEventListener('mousemove', () => revealWatchBar())
+        watchBox.addEventListener('mouseenter', () => revealWatchBar())
     }
 
     /**
@@ -2002,6 +2035,8 @@
         secretInput.type = 'password'
         secretInput.nextElementSibling.classList.remove('is-open')
         document.getElementById('settingModal').classList.add('show')
+        // 上传区此刻才有实际尺寸，报告给原生透明接收窗口
+        reportDropRect()
         // 同步两个持久化开关的实际状态（主进程返回真实生效值）
         window.ea.getAutoLaunch()
             .then(on => { document.getElementById('autoLaunchSwitch').checked = !!on })
@@ -2014,6 +2049,7 @@
     /** 关闭设置弹窗 */
     function closeSettingModal() {
         document.getElementById('settingModal').classList.remove('show')
+        reportDropRect()
     }
 
     /** 选择文件保存目录 */

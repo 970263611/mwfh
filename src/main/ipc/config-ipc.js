@@ -96,12 +96,7 @@ function register() {
         }
     })
 
-    ipcMain.handle('select-files', async () => {
-        const {canceled, filePaths} = await dialog.showOpenDialog({
-            properties: ['openFile', 'multiSelections']
-        })
-        return canceled ? [] : filePaths
-    })
+    ipcMain.handle('select-files', async () => chooseFiles())
 
     ipcMain.handle('select-save-folder', async () => {
         let defaultPath = ctx.db.data.saveFolderPath
@@ -130,4 +125,12 @@ function register() {
     ipcMain.handle('get-public-ipv6', async () => ctx.ipv6)
 }
 
-module.exports = {register}
+/** 弹出多选文件对话框并返回路径；Windows 原生透明接收窗口的点击也复用此入口 */
+async function chooseFiles() {
+    const {canceled, filePaths} = await dialog.showOpenDialog({
+        properties: ['openFile', 'multiSelections']
+    })
+    return canceled ? [] : filePaths
+}
+
+module.exports = {register, chooseFiles}

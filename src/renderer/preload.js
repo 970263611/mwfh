@@ -40,6 +40,14 @@ ipcRenderer.on('native-frame', (_, data) => {
     if (ipcHandlers.nativeFrame) ipcHandlers.nativeFrame(data)
 })
 
+// Windows 原生透明窗口收到拖放或点击选择的文件后，转成页面可监听的 file-drop
+ipcRenderer.on('native-file-drop', (_, paths) => {
+    const el = document.getElementById('uploadDom')
+    if (el && Array.isArray(paths) && paths.length) {
+        el.dispatchEvent(new CustomEvent('file-drop', {detail: paths}))
+    }
+})
+
 // ========== 通过 contextBridge 暴露到 window.ea 的 API ==========
 
 contextBridge.exposeInMainWorld('ea', {
@@ -143,6 +151,12 @@ contextBridge.exposeInMainWorld('ea', {
     },
 
     // ----- 拖拽上传：将拖入的文件路径通过 file-drop 自定义事件交给页面 -----
+
+    /**
+     * 报告上传区相对窗口内容区的位置与尺寸，供 Windows 原生透明接收窗口对齐。
+     * @param {{left:number, top:number, width:number, height:number}} rect
+     */
+    reportDropRect: (rect) => ipcRenderer.send('drop-rect', rect),
 
     /**
      * 为指定元素绑定拖拽监听，拖放后用 webUtils.getPathForFile 取路径并派发 file-drop 事件
