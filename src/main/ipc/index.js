@@ -10,7 +10,8 @@ const modules = [
     require('./config-ipc'),
     require('./transfer-ipc'),
     require('./rtc-ipc'),
-    require('./system-ipc')
+    require('./system-ipc'),
+    require('./power-ipc')
 ]
 
 function register() {

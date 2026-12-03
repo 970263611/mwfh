@@ -181,6 +181,69 @@ let hbStartedAt = 0
 let hbRole = null      // 取值 'watch' 为主控端，'controlled' 为被控端
 let hbClosing = false  // 同一轮断开只触发一次，心跳与 ICE 状态不重复清理
 
+// ========== 会话剪贴板互通 ==========
+// 会话期间双向同步文本剪贴板：任一端复制 → 对端粘贴直接可用。
+// 两端对称轮询本地剪贴板，变化即经控制通道发送 {t:'clip'}；
+// 对端写入后记住内容，避免同一份文本在两端之间无限回环。
+const CLIP_POLL_INTERVAL = 1500
+// 单次同步的文本上限：剪贴板塞超大内容（如整文件文本）时截断保护通道
+const CLIP_MAX_CHARS = 1024 * 1024
+let clipPollTimer = null
+let lastClipSent = null   // 本端最近一次发给对端的内容，防止自产自销
+let lastClipRecv = null   // 本端最近一次收到并写入的内容，防止对端回环
+
+/** 会话期间轮询本地剪贴板，检测到新内容即发给对端 */
+function clipSyncPoll() {
+    const ea = window.ea
+    if (!ea || typeof ea.getClipboardText !== 'function') return
+    ea.getClipboardText().then((text) => {
+        if (typeof text !== 'string' || text.length === 0) return
+        if (text.length > CLIP_MAX_CHARS) return
+        // 与刚收到写入的内容相同（对端发来的回声）或刚发过的内容则跳过
+        if (text === lastClipRecv || text === lastClipSent) return
+        lastClipSent = text
+        const ch = hbRole === 'controlled' ? dc_ : dc
+        sendMessage(ch, {t: 'clip', text, ts: Date.now()})
+    }).catch(() => { /* 单轮读取失败跳过，下一轮继续 */ })
+}
+
+/** 启动剪贴板轮询（仅在心跳启动即会话建立时调用） */
+function clipSyncStart() {
+    clipSyncStop()
+    lastClipSent = null
+    lastClipRecv = null
+    clipPollTimer = setInterval(clipSyncPoll, CLIP_POLL_INTERVAL)
+}
+
+/** 停止剪贴板轮询 */
+function clipSyncStop() {
+    if (clipPollTimer) {
+        clearInterval(clipPollTimer)
+        clipPollTimer = null
+    }
+}
+
+/**
+ * 消费对端发来的剪贴板内容，返回 true 表示已被处理。
+ * 收到即记录内容并写入本地剪贴板，本端轮询据此跳过，不产生回环。
+ */
+function clipConsume(raw) {
+    let msg
+    try {
+        msg = typeof raw === 'string' ? JSON.parse(raw) : raw
+    } catch (e) {
+        return false
+    }
+    if (!msg || msg.t !== 'clip' || typeof msg.text !== 'string' || msg.text.length === 0) return false
+    lastClipRecv = msg.text
+    const ea = window.ea
+    if (ea && typeof ea.setClipboardText === 'function') {
+        ea.setClipboardText(msg.text).catch(() => { /* 写入失败由用户手动重试 */ })
+    }
+    return true
+}
+
+
 /**
  * 通道在 ondatachannel 回调返回时可能已处于 open，此时 onopen 不会再触发。
  * 统一处理两种时序：已 open 立即启动保活，否则挂 onopen 等待其 open。
@@ -254,6 +317,8 @@ function heartbeatStart(role) {
     hbLastAt = 0
     hbStartedAt = Date.now()
     hbClosing = false
+    // 会话建立即开始剪贴板互通，断开时随心跳一并停止
+    clipSyncStart()
     hbSendTimer = setInterval(() => {
         const ch = role === 'watch' ? dc : dc_
         if (!ch || ch.readyState !== 'open') {
@@ -275,6 +340,7 @@ function heartbeatStop() {
     hbSendTimer = null
     hbCheckTimer = null
     hbRole = null
+    clipSyncStop()
 }
 
 /** 主动断开前通知对端，使两端同步退出，无需等待 ICE 状态变迁 */
@@ -433,6 +499,8 @@ async function startRtc(node, videoDom) {
     dcMove = pc.createDataChannel(CH_MOVE, {ordered: false, maxRetransmits: 0})
     startHeartbeatWhenOpen(dc, 'watch')
     dc.onmessage = (ev) => {
+        // 对端剪贴板变化先消费，其余心跳消息按保活逻辑处理
+        if (clipConsume(ev.data)) return
         heartbeatConsume(ev.data)
     }
     // 通道关闭/出错立即触发断开，不等待心跳轮询；窗口最小化时轮询会被节流，
@@ -489,6 +557,10 @@ async function handleRemoteAnswer(screen, {sdp, candidates}) {
     window.ea.maximize()
     // 记录远端屏幕尺寸供展示与映射使用
     setRemoteScreen(screen)
+    // 会话留痕：画面真正可用即计会话起点
+    watchStartedAt = Date.now()
+    // 启动连接质量采样，结果渲染到观看控制条
+    startWatchStats()
     // 按远端屏幕尺寸更新键鼠坐标映射基准
     if (typeof updateRemoteDisplay === 'function') {
         updateRemoteDisplay(screen.width, screen.height)
@@ -667,6 +739,92 @@ function stopBitrateAdaptation() {
     }
 }
 
+// ========== 主控端连接质量实时展示 ==========
+// 观看端每 2 秒读一次 getStats：RTT、丢包率、码率、帧率全部来自接收侧统计，
+// 结果经页面钩子 updateWatchStats 渲染到观看控制条，排查卡顿不用翻日志。
+const WATCH_STATS_INTERVAL = 2000
+let watchStatsTimer = null
+// 上一次采样基线，用于差分计算：码率/丢包/帧率都取区间增量
+let lastWatchStats = null
+
+/** 采集一轮接收侧统计并差分出可读指标 */
+async function collectWatchStats() {
+    if (!pc || typeof pc.getStats !== 'function') return
+    try {
+        const stats = await pc.getStats()
+        let bytesRecv = 0
+        let packetsRecv = 0
+        let packetsLost = 0
+        let framesDecoded = 0
+        let rtt = 0
+        stats.forEach(r => {
+            if (r.type === 'inbound-rtp' &&
+                (r.kind === 'video' || r.mediaType === 'video') && !r.isRemote) {
+                bytesRecv = r.bytesReceived || 0
+                packetsRecv = r.packetsReceived || 0
+                packetsLost = r.packetsLost || 0
+                framesDecoded = r.framesDecoded || 0
+            }
+            if (r.type === 'candidate-pair' &&
+                (r.selected || r.nominated) && r.state === 'succeeded') {
+                rtt = r.currentRoundTripTime || 0
+            }
+        })
+        const now = Date.now()
+        let kbps = 0
+        let lossPct = 0
+        let fps = 0
+        if (lastWatchStats && now > lastWatchStats.at) {
+            const seconds = (now - lastWatchStats.at) / 1000
+            if (bytesRecv >= lastWatchStats.bytes) {
+                kbps = (bytesRecv - lastWatchStats.bytes) * 8 / seconds / 1000
+            }
+            const pktDelta = packetsRecv - lastWatchStats.packetsRecv
+            const lostDelta = Math.max(0, packetsLost - lastWatchStats.packetsLost)
+            if (pktDelta + lostDelta > 0) {
+                lossPct = lostDelta / (pktDelta + lostDelta) * 100
+            }
+            if (framesDecoded >= lastWatchStats.frames) {
+                fps = (framesDecoded - lastWatchStats.frames) / seconds
+            }
+        }
+        lastWatchStats = {bytes: bytesRecv, packetsRecv, packetsLost, frames: framesDecoded, at: now}
+        if (typeof updateWatchStats === 'function') {
+            updateWatchStats({rtt: Math.round(rtt * 1000), loss: lossPct, kbps, fps})
+        }
+    } catch (e) {
+        // 统计接口偶发不可用，下一轮继续
+    }
+}
+
+/** 观看会话建立后启动质量采样 */
+function startWatchStats() {
+    stopWatchStats()
+    lastWatchStats = null
+    watchStatsTimer = setInterval(collectWatchStats, WATCH_STATS_INTERVAL)
+}
+
+/** 停止质量采样并清空展示 */
+function stopWatchStats() {
+    if (watchStatsTimer) {
+        clearInterval(watchStatsTimer)
+        watchStatsTimer = null
+    }
+    lastWatchStats = null
+    if (typeof updateWatchStats === 'function') updateWatchStats(null)
+}
+
+// ========== 会话留痕 ==========
+// 两端会话起点：主控端在 answer 落地（真正看到画面）时计，被控端在收到
+// offer 进入被控模式时计。断开时页面据此生成操作摘要写入追踪面板。
+let watchStartedAt = 0
+let controlledStartedAt = 0
+
+/** 读取会话起点供页面生成留痕摘要；role 取 'watch' 或 'controlled' */
+function rtcSessionInfo(role) {
+    return {startedAt: role === 'controlled' ? controlledStartedAt : watchStartedAt}
+}
+
 /**
  * 应答方处理收到的 offer，采集屏幕并回送 answer。
  * @param {string} name - 对方节点名称
@@ -678,6 +836,8 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     // 收到请求即预热注入器并进入被控模式，与选屏和 ICE 收集并行
     if (window.ea && typeof window.ea.prepareInput === 'function') window.ea.prepareInput()
     enterControlledMode(name)
+    // 会话留痕：被控会话起点
+    controlledStartedAt = Date.now()
 
     sessionSeq++
     hbClosing = false
@@ -698,7 +858,8 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
         dc_ = ch
         startHeartbeatWhenOpen(dc_, 'controlled')
         ch.onmessage = (ev) => {
-            // 保活消息在此消费，其余消息交给注入器
+            // 对端剪贴板内容与保活消息在此消费，其余交给注入器
+            if (clipConsume(ev.data)) return
             if (heartbeatConsume(ev.data)) return
             window.ea.monitorInput(ev.data)
         }
@@ -781,6 +942,8 @@ async function peerClose(peer, side) {
     // 码率自适应只属于被控侧（发送屏幕的一方），
     // 关闭主控侧时保留被控会话的码率控制。
     if (!side || side === 'controlled') stopBitrateAdaptation()
+    // 主控侧停止质量采样并清空控制条徽标
+    if (!side || side === 'watch') stopWatchStats()
     // 被控侧停止无光标采集并回收帧资源
     if (!side || side === 'controlled') stopNativeCapture()
     // 被控侧断连立即释放所有按键：up 丢失时系统残留按下态，

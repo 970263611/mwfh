@@ -31,6 +31,7 @@ const dbManager = require('../core/db')
 const windows = require('./window-manager')
 const message = require('./message')
 const http = require('./http')
+const power = require('./ipc/power-ipc')
 
 ctx.app = app
 ctx.args = parseAppArgs()
@@ -51,14 +52,18 @@ app.whenReady().then(async () => {
 
         message.start()
         http.start()
+
+        // 按持久化开关恢复：校正登录项注册路径、恢复屏幕常亮电源请求
+        power.restoreOnStart()
     } catch (err) {
         logger.error('MAIN', '程序启动失败，请查看日志排查', err)
     }
 })
 
-// 退出流程：放行窗口关闭
+// 退出流程：放行窗口关闭，并释放屏幕常亮电源请求
 app.on('before-quit', () => {
     ctx.quitting = true
+    power.stopKeepAwake()
     logger.unbindWindow()
 })
 
