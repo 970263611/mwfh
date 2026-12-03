@@ -50,6 +50,7 @@ const SWP_SHOWWINDOW = 0x0040
 const HWND_TOPMOST = 0xFFFFFFFF
 const HWND_NOTOPMOST = 0xFFFFFFFE
 const SW_HIDE = 0
+const SW_SHOWNOACTIVATE = 4
 const PM_REMOVE = 0x0001
 const CLASS_NAME = 'MWFHDropTarget\0'
 const DIAG_CLASS_NAME = 'MWFHDropDiagClass\0'
@@ -69,6 +70,7 @@ let lastPumpErrorAt = 0
 let lastMoveLogAt = 0
 let lastMsgStatAt = 0
 let lastHitLogAt = 0
+let lastPosLogAt = 0
 let msgStat = {}
 let oleInitedByUs = false
 
@@ -203,7 +205,17 @@ function sync() {
             }
         } catch { /* 取鼠标位置失败按前台状态处理 */ }
         const after = (foreground || inside) ? HWND_TOPMOST : HWND_NOTOPMOST
-        api.SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        // SetWindowPos 返回值不能忽略：16:57 包证实窗口停在创建时的 1x1@原点，
+        // 说明此调用一直静默失败，而失败原因只能靠 GetLastError 还原。
+        const posOk = api.SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        if (!posOk) {
+            const posNow = Date.now()
+            if (posNow - lastPosLogAt >= 5000) {
+                lastPosLogAt = posNow
+                const err = api.GetLastError ? api.GetLastError() : 0
+                logger.warn('DROP', `SetWindowPos 失败 errno=${err} 目标=(${x},${y}) ${w}x${h}`)
+            }
+        }
         // 读窗口真实位置：若系统对坐标做了 DPI 虚拟化缩放，实际位置会偏离目标，
         // 此时鼠标落在真实位置上而目标矩形判 inside=false，诊断必须以实际矩形为准。
         const actual = {left: x, top: y, right: x + w, bottom: y + h}
@@ -403,6 +415,10 @@ function start(callbacks = {}) {
         api.ChangeWindowMessageFilter(WM_DROPFILES, MSGFLT_ALLOW)
         api.ChangeWindowMessageFilter(WM_COPYGLOBALDATA, MSGFLT_ALLOW)
         api.ChangeWindowMessageFilter(WM_COPYDATA, MSGFLT_ALLOW)
+        // 从未显示过的窗口在部分会话（尤其云桌面/RDP）里 SetWindowPos 会静默
+        // 失败，16:57 包证实窗口停在创建时的 1x1@原点。创建后立即以不激活方式
+        // 显示，后续 SetWindowPos 才有稳定的生效基础。
+        api.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
 
         ipcMain.on('drop-rect', onDropRect)
         pumpTimer = setInterval(pump, 25)
