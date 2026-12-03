@@ -1474,7 +1474,8 @@
         saveFolderPath = await window.ea.getSaveFolderPath()
         currentNodeName = await window.ea.getNodeName()
         secretKey = await window.ea.getMySecret()
-        logData = await window.ea.getTraces()
+        // 与 renderLog 一致：反转为时间正序，复制/打开位置的索引对齐展示顺序
+        logData = (await window.ea.getTraces()).slice().reverse()
         // 公网 IPv6 展示
         publicIpv6 = await window.ea.getPublicIPv6()
         document.getElementById('publicIpv6Input').value = '[' + publicIpv6 + ']'
@@ -1881,7 +1882,9 @@
     function renderLog() {
         window.ea.getTraces()
             .then(traces => {
-                logData = traces
+                // 库内最新在前（unshift），展示层反转为时间正序：旧在上新在下，
+                // 同一秒内按落库先后排列，阅读顺序与事件发生顺序一致
+                logData = traces.slice().reverse()
                 const box = document.getElementById('logBox')
                 if (logData.length === 0) {
                     box.innerHTML = '<div class="empty-tip">暂无交互记录</div>'
@@ -1966,9 +1969,9 @@
 
     // ========== 消息发送 ==========
 
-    // 发送目标选择：待发送内容暂存，选中节点后由 confirmTargetSend 统一发出
-    let pendingSend = null          // {type:'text', text} 或 {type:'file'}
-    let selectedTargetAddr = null   // 当前选中的节点地址
+    // 发送目标选择：待发送内容暂存，可多选节点，由 confirmTargetSend 统一发出
+    let pendingSend = null                  // {type:'text', text} 或 {type:'file'}
+    let selectedTargetAddrs = new Set()     // 当前选中的节点地址集合
 
     /**
      * 打开发送目标选择弹窗。
@@ -1981,7 +1984,7 @@
             return
         }
         pendingSend = pending
-        selectedTargetAddr = null
+        selectedTargetAddrs = new Set()
         // 副标题展示内容摘要：文字截断 80 字，文件显示个数
         const subtitle = pending.type === 'text'
             ? `发送文字：${pending.text.length > 80 ? pending.text.slice(0, 80) + '…' : pending.text}`
@@ -1990,7 +1993,7 @@
         const okBtn = document.getElementById('targetOkBtn')
         okBtn.disabled = true
         okBtn.textContent = '发送'
-        // 节点单选列表：单节点时默认选中，多节点需手动点选
+        // 节点多选列表：仅一个节点时默认选中，多个需手动勾选
         const listDom = document.getElementById('targetList')
         listDom.innerHTML = targets.map((item, i) => `
             <div class="target-item${targets.length === 1 && i === 0 ? ' selected' : ''}" data-addr="${item.addr}" onclick="pickTargetItem(this)">
@@ -2002,46 +2005,55 @@
             </div>
         `).join('')
         if (targets.length === 1) {
-            selectedTargetAddr = targets[0].addr
+            selectedTargetAddrs.add(targets[0].addr)
             okBtn.disabled = false
+            okBtn.textContent = '发送给 1 个节点'
         }
         document.getElementById('targetModal').classList.add('show')
         // 立即收起原生透明窗口，不等 1 秒兜底上报
         reportDropRect()
     }
 
-    /** 点击节点卡片切换选中态 */
+    /** 点击节点卡片切换选中/取消，支持多选 */
     function pickTargetItem(dom) {
-        document.querySelectorAll('#targetList .target-item').forEach(el => el.classList.remove('selected'))
-        dom.classList.add('selected')
-        selectedTargetAddr = dom.dataset.addr
-        document.getElementById('targetOkBtn').disabled = false
+        const addr = dom.dataset.addr
+        if (selectedTargetAddrs.has(addr)) {
+            selectedTargetAddrs.delete(addr)
+            dom.classList.remove('selected')
+        } else {
+            selectedTargetAddrs.add(addr)
+            dom.classList.add('selected')
+        }
+        const okBtn = document.getElementById('targetOkBtn')
+        okBtn.disabled = selectedTargetAddrs.size === 0
+        okBtn.textContent = selectedTargetAddrs.size ? `发送给 ${selectedTargetAddrs.size} 个节点` : '发送'
     }
 
     /** 关闭目标选择弹窗，清除暂存内容 */
     function closeTargetPicker() {
         document.getElementById('targetModal').classList.remove('show')
         pendingSend = null
-        selectedTargetAddr = null
+        selectedTargetAddrs = new Set()
         // 弹窗关闭后恢复原生透明窗口对齐
         reportDropRect()
     }
 
-    /** 确认发送：把暂存内容定向发给选中的节点 */
+    /** 确认发送：把暂存内容定向发给选中的全部节点 */
     function confirmTargetSend() {
-        if (!pendingSend || !selectedTargetAddr) return
-        const target = (nodeData || []).find(n => n.addr === selectedTargetAddr)
-        const targetName = target ? target.name : selectedTargetAddr
-        const addrs = [selectedTargetAddr]
+        if (!pendingSend || !selectedTargetAddrs.size) return
+        const targets = (nodeData || []).filter(n => selectedTargetAddrs.has(n.addr))
+        const nameText = targets.map(n => n.name).join('、')
+        const addrs = targets.map(n => n.addr)
         if (pendingSend.type === 'text') {
+            // 意图日志先于 IPC 发送落库，保证面板里「正在发送」在「开始发送」之前
+            pushLog('TRANSFER', `已发送文字给【${nameText}】：` + pendingSend.text, 'log-succ')
             window.ea.sendT(pendingSend.text, addrs)
-            pushLog('TRANSFER', `已发送文字给【${targetName}】：` + pendingSend.text, 'log-succ')
             document.getElementById('msgInput').value = ''
         } else {
+            pushLog('TRANSFER', `正在发送 ${selectedFileList.length} 个文件给【${nameText}】`, 'log-info')
             for (let f of selectedFileList) {
                 window.ea.sendF(f, addrs)
             }
-            pushLog('TRANSFER', `正在发送 ${selectedFileList.length} 个文件给【${targetName}】`, 'log-info')
             // 清空选择
             document.getElementById('fileInput').value = ''
             selectedFileList = null

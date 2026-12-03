@@ -2183,6 +2183,7 @@ async function runSuite() {
                 ipcArg: null,
                 logs: [],
                 sent: [],
+                seq: [],            // 记录日志与发送调用的先后，验证意图日志先落库
                 pageWrites: [],
                 inputValue: psCmd + '  \n',
                 pickerShown: false
@@ -2227,7 +2228,7 @@ async function runSuite() {
                         if (state.ipcThrow) throw new Error(state.ipcThrow)
                         return state.ipcResult
                     },
-                    sendT: (t, addrs) => state.sent.push([t, addrs])
+                    sendT: (t, addrs) => { state.seq.push('sent'); state.sent.push([t, addrs]) }
                 }},
                 navigator: {clipboard: {
                     writeText: async (t) => {
@@ -2236,7 +2237,7 @@ async function runSuite() {
                     }
                 }},
                 logData: [{msg: '接收到新文字信息：' + psCmd}],
-                pushLog: (who, msg, level) => state.logs.push({who, msg, level}),
+                pushLog: (who, msg, level) => { state.seq.push('log'); state.logs.push({who, msg, level}) },
                 document: {
                     getElementById: (id) => els[id] || null,
                     querySelectorAll: () => []
@@ -2292,7 +2293,7 @@ async function runSuite() {
             ok(e.state.logs.some(l => l.level === 'log-err' && l.msg.includes('不支持剪贴板')),
                 '页面剪贴板 API 缺失时提示不支持')
         }
-        // 6. 发送端先弹目标选择：多节点时不直接发送
+        // 6. 发送端先弹目标选择：多节点时不直接发送，支持多选定向
         {
             const e = makeEnv()
             e.sandbox.sendText()
@@ -2302,7 +2303,8 @@ async function runSuite() {
             ok(e.els.targetOkBtn.disabled === true, '多节点未选择时发送按钮禁用')
             // 模拟点击节点B
             e.sandbox.pickTargetItem({classList: {add() {}, remove() {}}, dataset: {addr: '192.168.1.11:9000'}})
-            ok(e.els.targetOkBtn.disabled === false, '选中节点后发送按钮启用')
+            ok(e.els.targetOkBtn.disabled === false && e.els.targetOkBtn.textContent === '发送给 1 个节点',
+                '选中单个节点后发送按钮启用并显示目标数')
             e.sandbox.confirmTargetSend()
             ok(e.state.sent.length === 1 && e.state.sent[0][0] === psCmd &&
                 JSON.stringify(e.state.sent[0][1]) === '["192.168.1.11:9000"]',
@@ -2311,13 +2313,36 @@ async function runSuite() {
                 '发送后清空输入框并关闭弹窗')
             ok(e.state.logs.some(l => l.msg.includes('已发送文字给【节点B】')),
                 '发送日志指明目标节点名称')
+            ok(e.state.seq[0] === 'log' && e.state.seq[1] === 'sent',
+                '意图日志先于 IPC 发送调用，落库顺序确定不乱序')
+        }
+        // 6b. 多选：同时勾选两个节点一起发送
+        {
+            const e = makeEnv()
+            e.sandbox.sendText()
+            e.sandbox.pickTargetItem({classList: {add() {}, remove() {}}, dataset: {addr: '192.168.1.10:9000'}})
+            e.sandbox.pickTargetItem({classList: {add() {}, remove() {}}, dataset: {addr: '192.168.1.11:9000'}})
+            ok(e.els.targetOkBtn.textContent === '发送给 2 个节点', '勾选两个节点后按钮显示目标数')
+            e.sandbox.confirmTargetSend()
+            ok(e.state.sent.length === 1 &&
+                JSON.stringify(e.state.sent[0][1]) === '["192.168.1.10:9000","192.168.1.11:9000"]',
+                '多选时一次发给全部选中节点')
+            ok(e.state.logs.some(l => l.msg.includes('已发送文字给【节点A、节点B】')),
+                '日志按选择顺序列出全部目标节点')
+            // 取消勾选再确认：不发送
+            const e2 = makeEnv()
+            e2.sandbox.sendText()
+            e2.sandbox.pickTargetItem({classList: {add() {}, remove() {}}, dataset: {addr: '192.168.1.10:9000'}})
+            e2.sandbox.pickTargetItem({classList: {add() {}, remove() {}}, dataset: {addr: '192.168.1.10:9000'}})
+            ok(e2.els.targetOkBtn.disabled === true, '全部取消勾选后发送按钮回到禁用')
         }
         // 7. 单节点默认选中：一次确认即发
         {
             const e = makeEnv()
             e.sandbox.nodeData = [{name: '唯一节点', addr: '10.0.0.2:9000'}]
             e.sandbox.sendText()
-            ok(e.els.targetOkBtn.disabled === false, '仅一个节点时自动选中，发送按钮直接可用')
+            ok(e.els.targetOkBtn.disabled === false && e.els.targetOkBtn.textContent === '发送给 1 个节点',
+                '仅一个节点时自动选中，发送按钮直接可用')
             e.sandbox.confirmTargetSend()
             ok(e.state.sent.length === 1 && JSON.stringify(e.state.sent[0][1]) === '["10.0.0.2:9000"]',
                 '单节点场景确认后定向发送')
