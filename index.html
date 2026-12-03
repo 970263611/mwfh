@@ -199,95 +199,8 @@
             background: transparent;
         }
 
-        /* 顶部浮动控制条：默认完全透明，鼠标活动时淡入，不占用画面常驻空间 */
-        .watch-top-bar {
-            position: absolute;
-            top: 18px;
-            left: 50%;
-            transform: translate(-50%, -10px);
-            z-index: 20;
-            display: flex;
-            align-items: center;
-            gap: 14px;
-            padding: 8px 8px 8px 18px;
-            border-radius: var(--radius-full);
-            background: rgba(24, 29, 39, 0.64);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            backdrop-filter: blur(18px) saturate(1.3);
-            -webkit-backdrop-filter: blur(18px) saturate(1.3);
-            box-shadow: 0 10px 32px rgba(0, 0, 0, 0.3);
-            color: #EDF0F6;
-            font-size: 13px;
-            opacity: 0;
-            pointer-events: none;
-            transition: opacity 0.28s ease, transform 0.28s ease;
-        }
-
-        .watch-top-bar.visible {
-            opacity: 1;
-            transform: translate(-50%, 0);
-            pointer-events: auto;
-        }
-
-        .watch-peer {
-            display: flex;
-            align-items: center;
-            gap: 9px;
-            max-width: 240px;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-
-        .watch-peer::before {
-            content: "";
-            width: 7px;
-            height: 7px;
-            flex-shrink: 0;
-            border-radius: 50%;
-            background: var(--success);
-            box-shadow: 0 0 0 3px rgba(53, 168, 118, 0.18);
-        }
-
-        .watch-leave {
-            height: 32px;
-            padding: 0 15px;
-            border: none;
-            border-radius: var(--radius-full);
-            background: rgba(228, 96, 90, 0.9);
-            color: #fff;
-            font-size: 13px;
-            font-weight: 500;
-            cursor: pointer;
-            white-space: nowrap;
-            transition: background 0.2s ease, transform 0.2s ease;
-        }
-
-        .watch-leave:hover {
-            background: var(--danger);
-            transform: translateY(-1px);
-        }
-
-        /* 收起按钮：幽灵样式，与断开按钮并排 */
-        .watch-collapse {
-            height: 32px;
-            padding: 0 12px;
-            border: 1px solid rgba(255, 255, 255, 0.22);
-            border-radius: var(--radius-full);
-            background: rgba(255, 255, 255, 0.08);
-            color: rgba(255, 255, 255, 0.85);
-            font-size: 13px;
-            cursor: pointer;
-            white-space: nowrap;
-            transition: background 0.2s ease, color 0.2s ease;
-        }
-
-        .watch-collapse:hover {
-            background: rgba(255, 255, 255, 0.18);
-            color: #fff;
-        }
-
-        /* 连接质量徽标：独立于控制条常驻左上角，收起后仍可见；点击展开/收起控制条 */
+        /* 连接质量水印徽标：常驻左上角纯展示，颜色极淡不干扰画面；
+           pointer-events:none 让鼠标点击与拖放完全穿透，断开走 ESC 键 */
         .watch-stats {
             position: absolute;
             left: 20px;
@@ -295,37 +208,34 @@
             z-index: 25;
             display: inline-flex;
             align-items: center;
-            height: 26px;
-            padding: 0 12px;
+            height: 22px;
+            padding: 0 10px;
             border-radius: var(--radius-full);
-            background: rgba(24, 29, 39, 0.52);
-            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: transparent;
+            border: none;
             font-size: 12px;
             font-variant-numeric: tabular-nums;
-            letter-spacing: 0.2px;
-            color: rgba(255, 255, 255, 0.82);
+            letter-spacing: 0.3px;
+            color: rgba(255, 255, 255, 0.38);
             white-space: nowrap;
-            cursor: pointer;
+            pointer-events: none;
             user-select: none;
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
+            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+        }
+
+        .watch-stats .watch-esc-tip {
+            margin-left: 8px;
+            padding-left: 8px;
+            border-left: 1px solid rgba(255, 255, 255, 0.16);
+            color: rgba(255, 255, 255, 0.3);
         }
 
         .watch-stats.bad {
-            color: var(--warning, #E4A160);
-            border-color: rgba(228, 161, 96, 0.4);
+            color: rgba(228, 161, 96, 0.55);
         }
 
-        .watch-hint {
-            position: absolute;
-            right: 20px;
-            bottom: 18px;
-            z-index: 15;
-            color: rgba(255, 255, 255, 0.34);
-            font-size: 12px;
-            letter-spacing: 0.3px;
-            pointer-events: none;
-            transition: opacity 0.3s ease;
+        .watch-stats.bad .watch-esc-tip {
+            color: rgba(228, 161, 96, 0.42);
         }
 
         /* ========== 全屏被控遮罩（别人看我） ========== */
@@ -1233,14 +1143,8 @@
     <div class="watch-full-screen" id="watchScreenMask">
         <div class="watch-video-box">
             <video id="remoteWatchVideo" tabindex="0" autoplay muted playsinline></video>
-            <!-- 顶部浮动控制条：鼠标活动时淡入，静止后自动隐藏，不遮挡画面 -->
-            <div class="watch-top-bar" id="watchTopBar">
-                <span class="watch-peer" id="watchPeerName">远程画面</span>
-                <button class="watch-collapse" onclick="collapseWatchBar()" title="收起控制条，点击左上角网速徽标展开">收起</button>
-                <button class="watch-leave" onclick="disconnectWatch()">断开连接</button>
-            </div>
-            <div class="watch-stats" id="watchStats" title="连接质量：延迟 / 丢包 / 码率 / 帧率；点击唤出控制条" onclick="revealWatchBarFromStats()">采样中…</div>
-            <div class="watch-hint" id="watchHint">移动鼠标显示控制 · ESC 断开</div>
+            <!-- 水印徽标：纯展示不可点击，鼠标事件穿透；ESC 键断开连接 -->
+            <div class="watch-stats" id="watchStats">采样中…</div>
         </div>
     </div>
 
@@ -1677,71 +1581,13 @@
 
     // ========== 模式1：我观看别人（主控端） ==========
 
-    let watchBarTimer = null
-    // 收起状态：手动收起后控制条彻底不随鼠标移动弹出，只有点击常驻网速徽标才展开。
-    // 网速徽标独立于控制条常驻左上角，收起期间照常显示实时网速。
-    let watchBarCollapsed = false
-    // 固定展开：点徽标展开后控制条常驻，不再被 2.6 秒静止定时器收起；再点徽标收起。
-    let watchBarPinned = false
-
-    /** hint 文案随收起状态切换 */
-    function updateWatchHint() {
-        const hint = document.getElementById('watchHint')
-        if (hint) hint.textContent = watchBarCollapsed
-            ? '点击左上角网速徽标展开控制条 · ESC 断开'
-            : '移动鼠标显示控制 · ESC 断开'
-    }
+    // 观看端无控制条：断开只走 ESC 键；左上角水印徽标纯展示网速与 ESC 提示，
+    // pointer-events:none 鼠标事件穿透，不挡画面点击与拖放。
 
     /**
-     * 观看端控制条：鼠标活动时淡入，静止后收起，默认不遮挡画面。
-     * 手动收起后鼠标移动一律不唤回，避免画面边缘误触；只有点击网速徽标才显式唤回。
-     */
-    function revealWatchBar() {
-        if (watchBarCollapsed || watchBarPinned) return
-        const bar = document.getElementById('watchTopBar')
-        if (!bar) return
-        bar.classList.add('visible')
-        clearTimeout(watchBarTimer)
-        watchBarTimer = setTimeout(() => bar.classList.remove('visible'), 2600)
-    }
-
-    /**
-     * 点击常驻网速徽标切换控制条：收起时展开并固定显示，已固定时再点收起。
-     * 固定显示不受静止定时器和鼠标移动影响，避免展开后一闪就没了。
-     */
-    function revealWatchBarFromStats() {
-        if (watchBarPinned) {
-            collapseWatchBar()
-            return
-        }
-        watchBarCollapsed = false
-        watchBarPinned = true
-        updateWatchHint()
-        const bar = document.getElementById('watchTopBar')
-        if (!bar) return
-        clearTimeout(watchBarTimer)
-        watchBarTimer = null
-        bar.classList.add('visible')
-    }
-
-    /** 手动收起控制条：断开按钮挡画面时用，ESC 断开路径不受影响 */
-    function collapseWatchBar() {
-        watchBarCollapsed = true
-        watchBarPinned = false
-        hideWatchBar()
-        updateWatchHint()
-    }
-
-    /** 断开观看时立即收起控制条 */
-    function hideWatchBar() {
-        clearTimeout(watchBarTimer)
-        const bar = document.getElementById('watchTopBar')
-        if (bar) bar.classList.remove('visible')
-    }
-
-    /**
-     * 连接质量徽标渲染：webrtc 模块每 2 秒采样后回调。
+     * 连接质量水印徽标渲染：webrtc 模块每 2 秒采样后回调。
      * RTT>150ms、丢包>2%、码率<1.5Mbps 任一命中即标黄提示链路不佳。
+     * 徽标内固定带「ESC 断开」提示，纯展示不可点击。
      * @param {object|null} s {rtt, loss, kbps, fps}；null 表示会话结束清空
      */
     function updateWatchStats(s) {
@@ -1756,7 +1602,8 @@
         const lossText = s.loss > 0 ? s.loss.toFixed(1) + '%' : '0%'
         const kbpsText = s.kbps > 0 ? (s.kbps >= 1000 ? (s.kbps / 1000).toFixed(1) + 'Mbps' : Math.round(s.kbps) + 'kbps') : '—'
         const fpsText = s.fps > 0 ? Math.round(s.fps) + 'fps' : '—'
-        el.textContent = `延迟 ${rttText} · 丢包 ${lossText} · ${kbpsText} · ${fpsText}`
+        el.innerHTML = `<span>延迟 ${rttText} · 丢包 ${lossText} · ${kbpsText} · ${fpsText}</span>` +
+            '<span class="watch-esc-tip">ESC 断开</span>'
         const bad = s.rtt > 150 || s.loss > 2 || (s.kbps > 0 && s.kbps < 1500)
         el.classList.toggle('bad', bad)
     }
@@ -1772,14 +1619,6 @@
         return `${s}秒`
     }
 
-    // 鼠标在画面内移动时唤出控制条；手动收起后 revealWatchBar 直接忽略，
-    // 不再因鼠标移动或进入画面弹出，只有点击网速徽标才唤回。
-    const watchBox = document.querySelector('.watch-video-box')
-    if (watchBox) {
-        watchBox.addEventListener('mousemove', () => revealWatchBar())
-        watchBox.addEventListener('mouseenter', () => revealWatchBar())
-    }
-
     /**
      * 发起观看对方屏幕
      * @param {object} nodeObj - 节点对象
@@ -1789,9 +1628,6 @@
         // 显示全屏观看遮罩
         const mask = document.getElementById('watchScreenMask')
         mask.classList.add('show')
-        const peerName = document.getElementById('watchPeerName')
-        if (peerName) peerName.textContent = nodeObj.name
-        revealWatchBar()
         pushLog('RTC', `正在连接【${nodeObj.name}】，地址：${nodeObj.addr}`, 'log-info')
         // 延迟重绘，解决 Electron 最大化初次渲染拉伸问题
         setTimeout(() => {
@@ -1821,11 +1657,6 @@
                 video.srcObject = null
             }
             mask.classList.remove('show')
-            // 控制条状态复位：下次观看默认自动弹出，不被上次的手动收起/固定展开影响
-            watchBarCollapsed = false
-            watchBarPinned = false
-            updateWatchHint()
-            hideWatchBar()
             pushLog('RTC', `已断开与【${currentWatchTarget?.name}】的连接`, 'log-succ')
             // 会话留痕：起止时间、时长与本次控制操作量
             const summary = monitorSummary()

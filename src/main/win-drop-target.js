@@ -52,6 +52,7 @@ const HWND_NOTOPMOST = 0xFFFFFFFE
 const SW_HIDE = 0
 const PM_REMOVE = 0x0001
 const CLASS_NAME = 'MWFHDropTarget\0'
+const DIAG_CLASS_NAME = 'MWFHDropDiagClass\0'
 
 let started = false
 let active = false
@@ -67,6 +68,7 @@ let lastSyncLogAt = 0
 let lastPumpErrorAt = 0
 let lastMoveLogAt = 0
 let lastMsgStatAt = 0
+let lastHitLogAt = 0
 let msgStat = {}
 let oleInitedByUs = false
 
@@ -200,6 +202,28 @@ function sync() {
                 inside = cursor.x >= x && cursor.x <= x + w && cursor.y >= y && cursor.y <= y + h
             }
         } catch { /* 取鼠标位置失败按前台状态处理 */ }
+        // 决定性诊断：鼠标确实在目标区内时，查鼠标点位下实际命中的窗口。
+        // 若不是本窗口，说明位置/DPI/遮挡有问题；若是本窗口却仍无拖放消息，
+        // 卡点就在 OLE 投递层。类名能直接指出挡住的是谁。
+        if (inside && api.WindowFromPoint && api.GetClassNameW) {
+            try {
+                const hitNow = Date.now()
+                if (hitNow - lastHitLogAt >= 5000) {
+                    lastHitLogAt = hitNow
+                    const hit = api.WindowFromPoint(cursor)
+                    const nameBuf = Buffer.alloc(256 * 2)
+                    const got = api.GetClassNameW(hit, nameBuf, 256)
+                    const cls = got ? nameBuf.toString('utf16le', 0, got * 2) : '?'
+                    const rect = {left: 0, top: 0, right: 0, bottom: 0}
+                    api.GetWindowRect(hwnd, rect)
+                    logger.info('DROP',
+                        `命中诊断：鼠标(${cursor.x},${cursor.y})在目标区内，命中的窗口=0x${Number(hit).toString(16)}` +
+                        `(类名=${cls}) 本窗口=0x${Number(hwnd).toString(16)} ` +
+                        `本窗口实际位置=(${rect.left},${rect.top})-(${rect.right},${rect.bottom}) ` +
+                        `目标位置=(${x},${y})-(${x + w},${y + h})`)
+                }
+            } catch { /* 诊断失败不影响主流程 */ }
+        }
         const after = (foreground || inside) ? HWND_TOPMOST : HWND_NOTOPMOST
         api.SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
         const now = Date.now()
@@ -248,6 +272,12 @@ function start(callbacks = {}) {
         // 每条消息都处理失败、原生拖放路径整体不可用。hwnd 全程按数值传递。
         const WndProcType = koffi.proto('uintptr WndProc(uintptr hwnd, uint32 msg, uintptr wParam, uintptr lParam)')
         const POINT = koffi.struct('MWFHDropPoint', {x: 'int32', y: 'int32'})
+        const RECT = koffi.struct('MWFHDropRect', {
+            left: 'int32',
+            top: 'int32',
+            right: 'int32',
+            bottom: 'int32'
+        })
         const MSG = koffi.struct('MWFHDropMsg', {
             hwnd: 'uintptr',
             message: 'uint32',
@@ -285,6 +315,9 @@ function start(callbacks = {}) {
             SetWindowPos: user32.func('bool SetWindowPos(uintptr hwnd, uintptr after, int32 x, int32 y, int32 cx, int32 cy, uint32 flags)'),
             GetForegroundWindow: user32.func('uintptr GetForegroundWindow()'),
             GetCursorPos: user32.func('bool GetCursorPos(MWFHDropPoint *pt)'),
+            WindowFromPoint: user32.func('uintptr WindowFromPoint(MWFHDropPoint pt)'),
+            GetClassNameW: user32.func('int32 GetClassNameW(uintptr hwnd, void *buffer, int32 maxCount)'),
+            GetWindowRect: user32.func('bool GetWindowRect(uintptr hwnd, MWFHDropRect *rect)'),
             ShowWindow: user32.func('bool ShowWindow(uintptr hwnd, int32 cmd)'),
             DestroyWindow: user32.func('bool DestroyWindow(uintptr hwnd)'),
             UnregisterClassW: user32.func('bool UnregisterClassW(void *className, uintptr instance)'),

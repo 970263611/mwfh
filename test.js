@@ -70,6 +70,10 @@ async function runSuite() {
     {
         const ctx = require('./src/core/context')
         const savedDb = ctx.db
+        // 去重签名含秒级时间，测试若恰跨秒边界会偶发不命中。
+        // 冻结 Date 使本块所有日志落在同一秒，断言确定；finally 恢复真实时钟。
+        const RealDate = Date
+        let clockFrozen = false
         const savedStream = process.stdout.write
         let consoleSilent = true
         process.stdout.write = function (chunk) {
@@ -83,6 +87,13 @@ async function runSuite() {
             }
             const logger = require('./src/core/logger')
             logger.bindDb()
+            const fixedMs = Date.now()
+            const FrozenDate = class extends Date {
+                constructor(...args) { args.length ? super(...args) : super(fixedMs) }
+                static now() { return fixedMs }
+            }
+            Date = FrozenDate
+            clockFrozen = true
             const before = ctx.db.data.traces.length
             logger.info('MAIN', '测试信息')
             logger.success('RTC', '测试成功', {port: 5216, debug: false})
@@ -114,6 +125,7 @@ async function runSuite() {
                 'writeTrace 对重复日志同样去重，不重复落库也不重复推送')
             logger.unbindWindow()
         } finally {
+            if (clockFrozen) Date = RealDate
             process.stdout.write = savedStream
             ctx.db = savedDb
         }
@@ -2629,15 +2641,8 @@ async function runSuite() {
         // 控制端断开按钮：顶部浮动、默认透明、静止自动收起
         ok(!/watch-float-exit/.test(html) && !/watch-bottom-bar/.test(html),
             '移除右下角常驻断开按钮与空底部栏')
-        const barCss = html.slice(html.indexOf('.watch-top-bar {'), html.indexOf('.watch-top-bar.visible'))
-        ok(/opacity:\s*0/.test(barCss) && /pointer-events:\s*none/.test(barCss),
-            '观看端控制条默认透明且不拦截画面操作')
-        ok(/\.watch-top-bar\.visible[\s\S]{0,120}opacity:\s*1/.test(html),
-            '鼠标活动时控制条淡入')
-        ok(/setTimeout\(\(\) => bar\.classList\.remove\('visible'\), 2600\)/.test(html),
-            '静止 2.6 秒后自动收起控制条')
-        ok(/watchBox\.addEventListener\('mousemove', \(\) => revealWatchBar\(\)\)/.test(html),
-            '画面内移动鼠标可唤出控制条')
+        ok(!/watch-top-bar/.test(html) && !/watch-collapse/.test(html) && !/watch-hint/.test(html),
+            '观看端顶部控制条整条移除，断开只走 ESC 键')
 
         // 被控端：玻璃提示卡片，断开按钮居中不遮挡
         ok(/controlled-panel/.test(html) && /controlled-badge/.test(html) && /controlled-sub/.test(html),
@@ -3567,20 +3572,15 @@ async function runSuite() {
             '被控端断开时写会话留痕日志（销毁注入器后取快照）')
         ok(/watchStartedAt = Date\.now\(\)/.test(rtc) && /controlledStartedAt = Date\.now\(\)/.test(rtc),
             '两端会话起点：answer 落地与收到 offer 时分别计时')
-        ok(/watch-collapse/.test(htmlSrc) && /function collapseWatchBar/.test(htmlSrc),
-            '观看控制条含收起按钮：挡画面时可手动隐藏')
-        ok(/if \(watchBarCollapsed \|\| watchBarPinned\) return/.test(htmlSrc) &&
-            /function revealWatchBarFromStats/.test(htmlSrc),
-            '收起后鼠标移动一律不唤回，仅点击网速徽标显式展开')
-        ok(/if \(watchBarPinned\) \{[\s\S]{0,40}collapseWatchBar\(\)/.test(htmlSrc) &&
-            /watchBarPinned = true/.test(htmlSrc) && /watchBarTimer = null/.test(htmlSrc),
-            '点徽标展开后控制条固定显示，再点徽标才收起')
-        ok(/id="watchStats"[\s\S]{0,240}onclick="revealWatchBarFromStats\(\)"/.test(htmlSrc) &&
-            /\.watch-stats[\s\S]{0,160}left:\s*20px;\s*top:\s*18px/.test(htmlSrc),
-            '网速徽标常驻左上角，收起期间仍可见且可点击展开')
-        ok(/watchBarCollapsed = false/.test(htmlSrc) && /watchBarPinned = false/.test(htmlSrc) &&
-            /updateWatchHint\(\)/.test(htmlSrc),
-            '断开观看时复位收起与固定展开状态')
+        ok(!/function collapseWatchBar/.test(htmlSrc) && !/revealWatchBar/.test(htmlSrc) &&
+            !/watchBarCollapsed/.test(htmlSrc) && !/watchBarPinned/.test(htmlSrc),
+            '控制条展开/收起逻辑整体移除，无残留引用')
+        ok(/pointer-events:\s*none/.test(htmlSrc.slice(htmlSrc.indexOf('.watch-stats {'), htmlSrc.indexOf('.watch-stats .watch-esc-tip'))) &&
+            /\.watch-stats[\s\S]{0,160}left:\s*20px;\s*top:\s*18px/.test(htmlSrc) &&
+            /background:\s*transparent/.test(htmlSrc.slice(htmlSrc.indexOf('.watch-stats {'), htmlSrc.indexOf('.watch-stats .watch-esc-tip'))),
+            '网速徽标常驻左上角：水印样式、鼠标事件完全穿透不可点击')
+        ok(/watch-esc-tip/.test(htmlSrc) && /ESC 断开/.test(htmlSrc),
+            '徽标内提示 ESC 按键断开连接')
         ok(/renderLogPending/.test(htmlSrc) && /window\.ea\.onTraceShow/.test(htmlSrc),
             'trace-show 刷新合并：一帧内多条日志只触发一次全量重绘')
         ok(/\.modal-inner[\s\S]{0,120}max-height:\s*calc\(100vh - 40px\)/.test(htmlSrc) &&
@@ -3620,6 +3620,10 @@ async function runSuite() {
         ok(/WM_NCHITTEST = 0x0084/.test(dropSrc) && /HTCLIENT = 1/.test(dropSrc) &&
             /if \(msg === WM_NCHITTEST\) return HTCLIENT/.test(dropSrc),
             '强制命中测试返回 HTCLIENT，避免云桌面下分层窗口被判穿透')
+        ok(/WindowFromPoint: user32\.func\('uintptr WindowFromPoint\(MWFHDropPoint pt\)'\)/.test(dropSrc) &&
+            /GetClassNameW: user32\.func/.test(dropSrc) && /GetWindowRect: user32\.func/.test(dropSrc) &&
+            /命中诊断：鼠标\(/.test(dropSrc) && /本窗口实际位置=/.test(dropSrc),
+            '命中点位诊断：鼠标在目标区内时用 WindowFromPoint 查实际命中的窗口与类名，GetWindowRect 对比目标位置')
         ok(/窗口消息统计/.test(dropSrc) && /msgStat\[msg\]/.test(dropSrc),
             '窗口过程按 5 秒汇总收到的消息 ID，定位拖放最后一公里卡点')
         ok(/内容区原点=\(\$\{bounds\.x\},\$\{bounds\.y\}\)/.test(dropSrc) &&
