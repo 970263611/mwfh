@@ -94,6 +94,25 @@ async function runSuite() {
             const succ = ctx.db.data.traces.find(x => x.target === '远程连接')
             ok(succ && succ.msg.includes('端口=5216') && succ.msg.includes('调试模式=关'), '模块名与详情键中文化', succ && succ.msg)
             ok(consoleSilent, '主进程日志不写 stdout')
+            // 同一条日志经多条路径重复写入时只保留一份
+            const dupLen = ctx.db.data.traces.length
+            logger.info('MAIN', '测试信息')
+            ok(ctx.db.data.traces.length === dupLen,
+                '同秒同来源同正文的日志去重，重复事件不再入库')
+            // 渲染层日志转交统一出口：落库 + 推送各一次
+            const pushed = []
+            const fakeWin = {isDestroyed: () => false, webContents: {send: (ch, trace) => {
+                if (ch === 'trace-show' && trace && trace.msg === '渲染层转交') pushed.push(trace)
+            }}}
+            logger.bindWindow(fakeWin)
+            const n = ctx.db.data.traces.length
+            logger.writeTrace({time: '2026-12-03 00:00:00', target: '系统', msg: '渲染层转交', type: 'log-info'})
+            ok(ctx.db.data.traces.length === n + 1 && pushed.length === 1,
+                'writeTrace 写库一次、trace-show 推送一次（写入与刷新统一出口）')
+            logger.writeTrace({time: '2026-12-03 00:00:00', target: '系统', msg: '渲染层转交', type: 'log-info'})
+            ok(ctx.db.data.traces.length === n + 1 && pushed.length === 1,
+                'writeTrace 对重复日志同样去重，不重复落库也不重复推送')
+            logger.unbindWindow()
         } finally {
             process.stdout.write = savedStream
             ctx.db = savedDb
@@ -116,7 +135,7 @@ async function runSuite() {
         fakeWindow.pushLog('UI', '兼容调用')
         ok(traces.length === 2 && traces[0].type === 'log-succ', 'AppLog 与 pushLog 共用输出链路')
         ok(traces[0].target === '远程连接', '渲染层模块名中文化')
-        ok(rendered === 2, '每次写日志均触发页面刷新')
+        ok(rendered === 0, '渲染层不自行刷新页面，由主进程 trace-show 统一驱动')
     }
 
     // ========== E. 数据库初始化（db.js） ==========
@@ -3508,6 +3527,14 @@ async function runSuite() {
         ok(/autoLaunchSwitch/.test(htmlSrc) && /keepAwakeSwitch/.test(htmlSrc) &&
             /onAutoLaunchToggle/.test(htmlSrc) && /onKeepAwakeToggle/.test(htmlSrc),
             '设置弹窗含两个行内开关并绑定 toggle 处理')
+        ok(/class="switch-grid"/.test(htmlSrc) &&
+            /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/.test(htmlSrc),
+            '开机自启动与屏幕常亮并排成两列卡片')
+        ok(!/form-item switch-row/.test(htmlSrc) && !/max-height: 580px[\s\S]{0,200}\.switch-row/.test(htmlSrc),
+            '旧的两行式开关布局已移除')
+        ok(/@media \(max-width: 420px\)/.test(htmlSrc) &&
+            /@media \(max-width: 420px\) \{[\s\S]{0,120}grid-template-columns: 1fr/.test(htmlSrc),
+            '极窄窗口下两张开关卡片折为单列')
         ok(/function showConfirm/.test(htmlSrc) && /function settleConfirm/.test(htmlSrc) &&
             /showConfirm\('清空日志'/.test(htmlSrc) && /showConfirm\('删除节点'/.test(htmlSrc),
             '清空日志与删除节点改用风格化确认弹窗')
@@ -3560,6 +3587,15 @@ async function runSuite() {
             '收起后不随鼠标移动弹出，移到顶部边缘 48px 内才唤回')
         ok(/watchBarCollapsed = false/.test(htmlSrc) && /updateWatchHint\(\)/.test(htmlSrc),
             '断开观看时复位收起状态与 hint 文案')
+        ok(/renderLogPending/.test(htmlSrc) && /window\.ea\.onTraceShow/.test(htmlSrc),
+            'trace-show 刷新合并：一帧内多条日志只触发一次全量重绘')
+        ok(/\.modal-inner[\s\S]{0,120}max-height:\s*calc\(100vh - 40px\)/.test(htmlSrc) &&
+            /overflow-y:\s*auto/.test(htmlSrc),
+            '设置弹窗限高可滚动，矮屏不被底部按钮遮挡')
+        ok(/@media \(max-width: 768px\)[\s\S]{0,3000}\.modal-inner[\s\S]{0,160}width:\s*100%/.test(htmlSrc),
+            '窄屏下设置弹窗铺满宽度并压缩内边距')
+        ok(/@media \(max-height: 580px\)[\s\S]{0,500}\.modal-inner/.test(htmlSrc),
+            '矮屏下设置弹窗进一步压缩间距')
     }
 
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)

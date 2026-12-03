@@ -813,14 +813,23 @@
             margin-top: 4px;
         }
 
-        /* 设置弹窗行内开关 */
-        .switch-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
+        /* 设置弹窗响应式：窄屏压内边距、按钮铺满，长内容可滚动，键盘不被遮挡 */
+        .modal-inner {
+            max-height: calc(100vh - 40px);
+            overflow-y: auto;
+            overscroll-behavior: contain;
         }
 
+        .modal-inner::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        .modal-inner::-webkit-scrollbar-thumb {
+            background: var(--border);
+            border-radius: var(--radius-full);
+        }
+
+        /* 设置弹窗行内开关 */
         .switch {
             position: relative;
             display: inline-block;
@@ -876,6 +885,44 @@
             font-weight: 400;
             color: var(--text-3);
             margin-top: 2px;
+        }
+
+        /* 开机自启动 / 屏幕常亮并排成两张卡片，避免各占一行显得空旷 */
+        .switch-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .switch-card {
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            gap: 8px;
+            min-width: 0;
+            padding: 12px 14px;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: rgba(127, 140, 170, 0.05);
+        }
+
+        .switch-card-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            min-width: 0;
+        }
+
+        .switch-card .form-label {
+            min-width: 0;
+            line-height: 1.4;
+            cursor: pointer;
+        }
+
+        .switch-card .switch-tip {
+            margin-top: 0;
+            line-height: 1.5;
         }
 
         /* 通用确认弹窗：替代原生 confirm()，Windows 上与整体风格一致 */
@@ -1036,6 +1083,48 @@
                 display: flex;
                 justify-content: space-between;
             }
+
+            /* 设置弹窗：窄屏铺满宽度、压缩内边距，表单行与按钮纵向自适应 */
+            .modal {
+                padding: 12px;
+            }
+
+            .modal-inner {
+                width: 100%;
+                max-height: calc(100vh - 24px);
+                padding: 18px;
+                gap: 14px;
+                border-radius: 16px;
+            }
+
+            .form-row {
+                flex-wrap: wrap;
+            }
+
+            .form-row input {
+                min-width: 0;
+                flex: 1 1 140px;
+            }
+
+            .form-row .btn {
+                flex: 0 0 auto;
+            }
+
+            .switch-grid {
+                gap: 8px;
+            }
+
+            .switch-card {
+                padding: 10px 12px;
+            }
+
+            .modal-foot {
+                flex-wrap: wrap;
+            }
+
+            .modal-foot .btn {
+                flex: 1 1 auto;
+            }
         }
 
         @media (max-height: 580px) {
@@ -1059,6 +1148,19 @@
 
             .upload-area {
                 padding: 14px;
+            }
+
+            /* 矮屏弹窗：进一步压缩间距，保证底部按钮可滚动到 */
+            .modal-inner {
+                padding: 14px;
+                gap: 10px;
+            }
+        }
+
+        /* 极窄窗口：两张开关卡片纵向排列，说明文字不被挤断 */
+        @media (max-width: 420px) {
+            .switch-grid {
+                grid-template-columns: 1fr;
             }
         }
     </style>
@@ -1213,21 +1315,28 @@
                     <button class="btn btn-default" onclick="selectSaveFolder()">浏览</button>
                 </div>
             </div>
-            <!-- 开机自启动开关：toggle 立即生效并持久化，不依赖储存配置按钮 -->
-            <div class="form-item switch-row">
-                <label class="form-label">开机自动启动<span class="switch-tip">登录系统后自动运行 mwfh</span></label>
-                <label class="switch">
-                    <input type="checkbox" id="autoLaunchSwitch" onchange="onAutoLaunchToggle(this)">
-                    <span class="track"></span>
-                </label>
-            </div>
-            <!-- 屏幕常亮开关：阻止熄屏/屏保/休眠/空闲锁屏 -->
-            <div class="form-item switch-row">
-                <label class="form-label">保持屏幕常亮<span class="switch-tip">阻止熄屏、屏保、休眠与空闲锁屏</span></label>
-                <label class="switch">
-                    <input type="checkbox" id="keepAwakeSwitch" onchange="onKeepAwakeToggle(this)">
-                    <span class="track"></span>
-                </label>
+            <!-- 两个系统开关并排：toggle 立即生效并持久化，不依赖储存配置按钮 -->
+            <div class="switch-grid">
+                <div class="switch-card">
+                    <div class="switch-card-head">
+                        <label class="form-label" for="autoLaunchSwitch">开机自动启动</label>
+                        <label class="switch">
+                            <input type="checkbox" id="autoLaunchSwitch" onchange="onAutoLaunchToggle(this)">
+                            <span class="track"></span>
+                        </label>
+                    </div>
+                    <span class="switch-tip">登录系统后自动运行 mwfh</span>
+                </div>
+                <div class="switch-card">
+                    <div class="switch-card-head">
+                        <label class="form-label" for="keepAwakeSwitch">保持屏幕常亮</label>
+                        <label class="switch">
+                            <input type="checkbox" id="keepAwakeSwitch" onchange="onKeepAwakeToggle(this)">
+                            <span class="track"></span>
+                        </label>
+                    </div>
+                    <span class="switch-tip">阻止熄屏、屏保、休眠与空闲锁屏</span>
+                </div>
             </div>
             <div class="modal-foot">
                 <button class="btn btn-default" onclick="closeSettingModal()">取消</button>
@@ -1256,7 +1365,17 @@
     // ========== IPC 事件监听 ==========
 
     /** 主进程推送追踪日志刷新信号（日志已由主进程落库，此处只刷新界面） */
-    window.ea.onTraceShow(() => renderLog())
+    // 合并刷新：高频日志（如连续按键）会在一帧内推来多条 trace-show，
+    // 各自 async getTraces 交错会导致列表重复/抖动；用标志合并成一次刷新
+    let renderLogPending = false
+    window.ea.onTraceShow(() => {
+        if (renderLogPending) return
+        renderLogPending = true
+        Promise.resolve().then(() => {
+            renderLogPending = false
+            renderLog()
+        })
+    })
 
     /** 主进程推送 RTC offer（被控端收到对方请求） */
     window.ea.rtcRecv(async (payload) => {

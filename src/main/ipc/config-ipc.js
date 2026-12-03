@@ -36,9 +36,9 @@ function register() {
         await ctx.db.write()
     })
 
-    ipcMain.on('addTrace', async (event, trace) => {
-        ctx.db.data.traces.unshift(trace)
-        await ctx.db.write()
+    // 渲染层日志转交主进程统一出口：写库、去重、推送刷新各只做一次
+    ipcMain.on('addTrace', (event, trace) => {
+        logger.writeTrace(trace)
     })
 
     ipcMain.on('clearTrace', async () => {
