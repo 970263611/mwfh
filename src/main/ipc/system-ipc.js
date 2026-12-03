@@ -22,15 +22,19 @@ function register() {
     // 采集健康通知：连续全黑帧（云桌面/虚拟显卡挡住 GDI 抓屏）推给渲染层回退系统采集
     nativeCapture.setHealthSink((kind) => {
         const win = ctx.win
-        if (win && !win.isDestroyed()) {
+        const alive = win && !win.isDestroyed()
+        logger.info('SCREEN', `[VIDEO-DEBUG 2026-12-03-1404] 健康通知转发渲染层：${kind}，窗口可用=${!!alive}`)
+        if (alive) {
             win.webContents.send('native-capture-health', kind)
         }
     })
     ipcMain.handle('native-capture-start', async () => {
         const ok = await nativeCapture.start()
+        logger.info('SCREEN', `[VIDEO-DEBUG 2026-12-03-1404] native-capture-start 结果=${ok}`)
         return ok
     })
     ipcMain.handle('native-capture-stop', () => {
+        logger.info('SCREEN', '[VIDEO-DEBUG 2026-12-03-1404] native-capture-stop 调用')
         nativeCapture.stop()
         return true
     })

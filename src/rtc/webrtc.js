@@ -17,6 +17,24 @@ let systemFallbackStream = null
 let systemFallbackActive = false
 let runtimeFallbackHandler = null
 
+// 黑屏排查日志标记：渲染层按这个关键字过滤即可看到采集/解码/回退全过程。
+const VIDEO_DEBUG_TAG = '[VIDEO-DEBUG 2026-12-03-1404]'
+let decodedFrameCount = 0
+let lastDecodeLogAt = 0
+let lastDecodeErrorAt = 0
+
+/** 轨道摘要：把 id/状态/静音/实际分辨率打进日志，区分"没轨道"和"轨道黑" */
+function trackDebug(track) {
+    if (!track) return 'null'
+    let settings = ''
+    try {
+        settings = JSON.stringify(typeof track.getSettings === 'function' ? track.getSettings() : {})
+    } catch (e) {
+        settings = '{}'
+    }
+    return `${track.kind || '?'}:${track.id || '?'}:${track.readyState || '?'}:muted=${!!track.muted}:${settings}`
+}
+
 /**
  * 帧消费循环（最新帧胜出）：取走槽位中的最新帧解码绘制。
  * createImageBitmap 在工作线程解码，比 Image.decode 少走加载管线、不占主线程；
@@ -30,16 +48,30 @@ async function consumeNativeFrameLoop() {
             const data = pendingFrameData
             pendingFrameData = null
             const bitmap = await createImageBitmap(new Blob([data], {type: 'image/jpeg'}))
+            const bitmapW = bitmap.width
+            const bitmapH = bitmap.height
             if (!nativeCanvas.sized) {
-                nativeCanvas.el.width = bitmap.width
-                nativeCanvas.el.height = bitmap.height
+                nativeCanvas.el.width = bitmapW
+                nativeCanvas.el.height = bitmapH
                 nativeCanvas.sized = true
             }
             nativeCanvas.ctx.drawImage(bitmap, 0, 0, nativeCanvas.el.width, nativeCanvas.el.height)
             bitmap.close()
+            decodedFrameCount++
+            const now = Date.now()
+            if (decodedFrameCount <= 5 || now - lastDecodeLogAt >= 5000) {
+                lastDecodeLogAt = now
+                AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 渲染层解码帧 #${decodedFrameCount}` +
+                    ` bytes=${data.length} bitmap=${bitmapW}x${bitmapH}` +
+                    ` canvas=${nativeCanvas.el.width}x${nativeCanvas.el.height}`)
+            }
         }
     } catch (e) {
-        // 单帧解码失败跳过，下一帧继续
+        const now = Date.now()
+        if (now - lastDecodeErrorAt >= 3000) {
+            lastDecodeErrorAt = now
+            AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 帧解码失败：${e.message}`)
+        }
     } finally {
         consumingFrames = false
         // 关闭循环前若又有新帧到达，重新拉起消费，不漏最后一帧
@@ -49,6 +81,7 @@ async function consumeNativeFrameLoop() {
 
 /** 关闭原生无光标采集：清空帧槽位、断帧与健康回调并停掉 helper 子进程 */
 function stopNativeCapture() {
+    AppLog.info('RTC', `${VIDEO_DEBUG_TAG} stopNativeCapture：已解码 ${decodedFrameCount} 帧，健康状态=${captureHealthState || '-'}`)
     pendingFrameData = null
     captureHealthState = ''
     captureHealthResolver = null
@@ -69,8 +102,12 @@ function stopNativeCapture() {
  * 避免覆盖注册导致黑帧通知丢失。
  */
 function handleCaptureHealth(kind) {
-    if (!nativeHealthHandler) return
+    if (!nativeHealthHandler) {
+        AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 健康通知被忽略：回调已清空，kind=${kind}`)
+        return
+    }
     captureHealthState = kind
+    AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 渲染层收到健康通知：${kind}，门控等待=${!!captureHealthResolver}`)
     if (kind === 'black-frames') {
         pendingFrameData = null
         if (captureHealthResolver) captureHealthResolver(kind)
@@ -91,6 +128,9 @@ function waitCaptureHealth(timeoutMs) {
             settled = true
             if (timer) clearTimeout(timer)
             captureHealthResolver = null
+            AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 启动健康门控结束：ok=${ok ? 1 : 0}` +
+                ` state=${captureHealthState || '-'} fallback=${systemFallbackActive ? 1 : 0}` +
+                ` 已解码=${decodedFrameCount}`)
             if (ok) resolve()
             else reject(new Error(reason))
         }
@@ -106,6 +146,7 @@ function waitCaptureHealth(timeoutMs) {
 
 /** 系统采集：先请求 cursor never，失败或无效轨道再走无约束兜底 */
 async function systemDisplayStream() {
+    AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 系统采集尝试 1：cursor=never frameRate=30`)
     try {
         const stream = await navigator.mediaDevices.getDisplayMedia({
             video: {
@@ -114,13 +155,17 @@ async function systemDisplayStream() {
             },
             audio: false
         })
-        if (stream && stream.getVideoTracks().length > 0) return stream
+        const tracks = stream ? stream.getVideoTracks() : []
+        AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 系统采集尝试 1 返回：轨道数=${tracks.length}` +
+            ` ${tracks.map(trackDebug).join(' | ')}`)
+        if (tracks.length > 0) return stream
         if (stream) stream.getTracks().forEach(t => t.stop())
-        AppLog.warn('RTC', '系统采集没有视频轨')
+        AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 系统采集尝试 1 没有视频轨`)
     } catch (err) {
-        AppLog.error('RTC', '系统采集失败：' + err.message)
+        AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 系统采集尝试 1 失败：${err.name || ''} ${err.message}`)
     }
-    return navigator.mediaDevices.getDisplayMedia({
+    AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 系统采集尝试 2：无 cursor 约束，3840x2160/30fps 兜底`)
+    const stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
             frameRate: {ideal: 30, max: 30},
             width: {ideal: 3840},
@@ -128,16 +173,24 @@ async function systemDisplayStream() {
         },
         audio: false
     })
+    const tracks = stream ? stream.getVideoTracks() : []
+    AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 系统采集尝试 2 返回：轨道数=${tracks.length}` +
+        ` ${tracks.map(trackDebug).join(' | ')}`)
+    return stream
 }
 
 /** 运行中切到系统采集：停主源、替换发送轨道，画面先保住可见 */
 function switchToSystemCapture(reason) {
-    if (systemFallbackActive) return
+    if (systemFallbackActive) {
+        AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 系统采集回退已激活，忽略重复触发：${reason}`)
+        return
+    }
     systemFallbackActive = true
+    AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 触发系统采集回退：${reason}，运行期换轨器=${typeof runtimeFallbackHandler === 'function'}`)
     stopNativeCapture()
     if (typeof runtimeFallbackHandler !== 'function') return
     Promise.resolve(runtimeFallbackHandler(reason)).catch(err => {
-        AppLog.error('RTC', '运行中切换系统采集失败：' + err.message)
+        AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 运行中切换系统采集失败：${err.message}`)
     })
 }
 
@@ -150,10 +203,15 @@ function switchToSystemCapture(reason) {
  */
 async function captureScreenStream() {
     const ea = window.ea
+    const nativeReady = !!(ea && typeof ea.nativeCaptureStart === 'function' &&
+        typeof ea.onNativeFrame === 'function' && typeof ea.onCaptureHealth === 'function')
+    AppLog.info('RTC', `${VIDEO_DEBUG_TAG} captureScreenStream 开始：ea=${!!ea}` +
+        ` start=${!!(ea && typeof ea.nativeCaptureStart === 'function')}` +
+        ` frameCb=${!!(ea && typeof ea.onNativeFrame === 'function')}` +
+        ` healthCb=${!!(ea && typeof ea.onCaptureHealth === 'function')} nativeReady=${nativeReady}`)
     systemFallbackActive = false
     // 主源：无光标 GDI 链路。健康回调缺失时直接走系统采集，避免黑帧无人判定。
-    if (ea && typeof ea.nativeCaptureStart === 'function' &&
-        typeof ea.onNativeFrame === 'function' && typeof ea.onCaptureHealth === 'function') {
+    if (nativeReady) {
         // 先建画布并挂回调，再启动采集：早期首帧与健康结论不会在注册前丢掉。
         // 离屏画布 + 最新帧槽位解码（见 consumeNativeFrameLoop）：
         // 首帧确定画布尺寸，后续帧按同尺寸绘制，画面始终追最新帧。
@@ -168,20 +226,26 @@ async function captureScreenStream() {
         // 健康回调只注册一次：启动门控与运行期回退共用，不再互相覆盖。
         nativeHealthHandler = handleCaptureHealth
         ea.onCaptureHealth(nativeHealthHandler)
+        AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 帧/健康回调已注册，准备启动原生采集`)
 
         let ok = false
         try { ok = await ea.nativeCaptureStart() } catch (e) {
-            AppLog.error('RTC', '原生采集启动异常：' + e.message)
+            AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 原生采集启动异常：${e.message}`)
             ok = false
         }
+        AppLog.info('RTC', `${VIDEO_DEBUG_TAG} nativeCaptureStart 返回=${ok}`)
         if (!ok) {
-            AppLog.warn('RTC', '无光标采集未启用，画面走系统采集')
+            AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 无光标采集未启用，画面走系统采集`)
             stopNativeCapture()
         } else {
             try {
                 // 等首帧到达并完成绘制，确保 captureStream 拿到有效画面
                 await new Promise((resolve, reject) => {
-                    const timer = setTimeout(() => reject(new Error('原生采集首帧超时')), 8000)
+                    const timer = setTimeout(() => {
+                        AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 原生采集首帧超时：已解码=${decodedFrameCount}` +
+                            ` canvas=${nativeCanvas.el.width}x${nativeCanvas.el.height} health=${captureHealthState || '-'}`)
+                        reject(new Error('原生采集首帧超时'))
+                    }, 8000)
                     const check = () => {
                         if (systemFallbackActive) {
                             clearTimeout(timer)
@@ -193,6 +257,8 @@ async function captureScreenStream() {
                     }
                     check()
                 })
+                AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 首帧就绪：canvas=${nativeCanvas.el.width}x${nativeCanvas.el.height}` +
+                    ` 已解码=${decodedFrameCount} health=${captureHealthState || '-'}`)
                 // 启动健康门控：主进程取前 10 帧判黑，收到结论才建流；
                 // 通知超时（4 秒）按可用处理，中途变黑由运行期回退处理。
                 await waitCaptureHealth(4000)
@@ -201,14 +267,20 @@ async function captureScreenStream() {
                     throw new Error('当前环境不支持 captureStream')
                 }
                 const stream = canvas.captureStream(30)
-                if (stream.getVideoTracks().length > 0) return stream
+                const tracks = stream.getVideoTracks()
+                AppLog.info('RTC', `${VIDEO_DEBUG_TAG} canvas.captureStream(30) 返回：轨道数=${tracks.length}` +
+                    ` ${tracks.map(trackDebug).join(' | ')} 健康=${captureHealthState || '-'}`)
+                if (tracks.length > 0) return stream
                 throw new Error('原生采集流没有视频轨')
             } catch (err) {
-                AppLog.error('RTC', '无光标采集不可用（' + err.message + '），改走系统采集')
+                AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 无光标采集不可用（${err.message}），改走系统采集`)
                 stopNativeCapture()
             }
         }
+    } else {
+        AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 原生采集接口不全，直接使用系统采集`)
     }
+    AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 进入系统采集兜底路径`)
     return systemDisplayStream()
 }
 
@@ -1024,17 +1096,24 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
     try {
         // 三端统一走无光标采集，失败回退 getDisplayMedia
         localStream = await captureScreenStream()
-        for (const track of localStream.getTracks()) {
+        const localTracks = localStream.getTracks()
+        AppLog.info('RTC', `${VIDEO_DEBUG_TAG} captureScreenStream 返回：轨道数=${localTracks.length}` +
+            ` ${localTracks.map(trackDebug).join(' | ')}`)
+        for (const track of localTracks) {
             const sender = pc_.addTrack(track, localStream)
             if (track.kind === 'video') {
                 applyVideoQuality(track, sender)
                 startBitrateAdaptation(sender, pc_)
                 videoSender = sender
+                AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 视频轨道已加入 PeerConnection：${trackDebug(track)}` +
+                    ` sender有轨道=${!!sender.track} 回退激活=${systemFallbackActive ? 1 : 0}`)
                 // 运行期黑帧回退：只换发送轨道，SDP 不重协商，画面先保住可见。
                 const fallbackSession = sessionSeq
                 runtimeFallbackHandler = async (reason) => {
+                    AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 运行期换轨开始：${reason}`)
                     const stream = await systemDisplayStream()
                     if (fallbackSession !== sessionSeq) {
+                        AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 运行期换轨取消：会话已从 ${fallbackSession} 变为 ${sessionSeq}`)
                         stream.getTracks().forEach(t => t.stop())
                         return
                     }
@@ -1047,12 +1126,12 @@ async function handleRemoteOffer(name, addr, secret, {sdp, candidates}) {
                     systemFallbackStream = stream
                     if (previous && previous !== next) previous.stop()
                     applyVideoQuality(next, videoSender)
-                    AppLog.warn('RTC', '抓屏异常，已切系统采集：' + reason)
+                    AppLog.warn('RTC', `${VIDEO_DEBUG_TAG} 运行期换轨完成：旧=${trackDebug(previous)} 新=${trackDebug(next)}`)
                 }
             }
         }
     } catch (err) {
-        AppLog.error('RTC', '屏幕采集失败：' + err.message)
+        AppLog.error('RTC', `${VIDEO_DEBUG_TAG} 屏幕采集失败：${err.message}`)
         // enterControlledMode 已显示被控遮罩、prepareInput 已预热注入器，
         // 采集失败时统一走 disconnectControlled 清理，界面不会停在"正在被控制"。
         if (typeof disconnectControlled === 'function') disconnectControlled()
@@ -1116,6 +1195,7 @@ async function peerClose(peer, side) {
         videoSender = null
         systemFallbackActive = false
         if (systemFallbackStream) {
+            AppLog.info('RTC', `${VIDEO_DEBUG_TAG} 断开时停掉系统采集轨道：${systemFallbackStream.getTracks().map(trackDebug).join(' | ')}`)
             systemFallbackStream.getTracks().forEach(t => t.stop())
             systemFallbackStream = null
         }

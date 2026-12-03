@@ -619,6 +619,10 @@ async function runSuite() {
             ok(rtcCode.indexOf('ea.onCaptureHealth(nativeHealthHandler)') < rtcCode.indexOf('ea.nativeCaptureStart()') &&
                 rtcCode.indexOf('ea.onNativeFrame(') < rtcCode.indexOf('ea.nativeCaptureStart()'),
                 '帧与健康回调先注册再启动采集：早期黑帧和首帧不丢')
+            ok(/VIDEO_DEBUG_TAG/.test(rtcCode) && /渲染层收到健康通知/.test(rtcCode) &&
+                /系统采集尝试 1/.test(rtcCode) && /canvas\.captureStream\(30\) 返回/.test(rtcCode) &&
+                /运行期换轨完成/.test(rtcCode),
+                '渲染层黑屏排查日志覆盖回调、解码、换轨与系统采集')
             ok(/function switchToSystemCapture/.test(rtcCode) &&
                 /replaceTrack\(next\)/.test(rtcCode) &&
                 /systemFallbackStream = stream/.test(rtcCode),
@@ -790,7 +794,7 @@ async function runSuite() {
                 navigator: {mediaDevices: {
                     getDisplayMedia: async (c) => {
                         capturedConstraints = c
-                        return {getTracks: () => [videoTrack]}
+                        return {getTracks: () => [videoTrack], getVideoTracks: () => [videoTrack]}
                     }
                 }},
                 window: {ea: {
@@ -802,11 +806,10 @@ async function runSuite() {
             vm.runInContext(rtcCode, sandbox)
             await sandbox.handleRemoteOffer('N', 'a:1', 's',
                 {sdp: {type: 'offer', sdp: 'y'}, candidates: []})
-            ok(capturedConstraints && capturedConstraints.video.width.ideal === 3840 &&
-                capturedConstraints.video.height.ideal === 2160 &&
+            ok(capturedConstraints && capturedConstraints.video.cursor === 'never' &&
                 capturedConstraints.video.frameRate.ideal === 30 &&
-                capturedConstraints.video.cursor === undefined,
-                '完整链路：采集请求原生 4K + 30fps，不传未实现的 cursor 约束')
+                capturedConstraints.video.width === undefined,
+                '完整链路：系统采集优先请求 cursor never + 30fps，保留无光标意图')
             ok(videoTrack.contentHint === 'detail', '完整链路：采集轨道设 contentHint=detail')
             ok(appliedParams && appliedParams.encodings[0].maxBitrate === 20000000 &&
                 appliedParams.encodings[0].minBitrate === 0 &&
@@ -3179,12 +3182,20 @@ async function runSuite() {
         const winMgrSrc = fs.readFileSync(path.join(__dirname, 'src/main/window-manager.js'), 'utf8')
         ok(/backgroundThrottling:\s*false/.test(winMgrSrc),
             '窗口关闭后台节流：被控端最小化后 captureStream 帧率不再塌')
-        ok(/pixels\.equals\(lastPixels\)/.test(captureSrc) && /静止跳帧/.test(captureSrc) &&
-            /lastPixels && !isBlack && !lastWasBlack && pixels\.equals\(lastPixels\)/.test(captureSrc),
+        ok(/sameAsLast = lastPixels \? pixels\.equals\(lastPixels\) : false/.test(captureSrc) &&
+            /静止跳帧/.test(captureSrc) &&
+            /lastPixels && !isBlack && !lastWasBlack && sameAsLast/.test(captureSrc),
             '健康画面静止跳帧：不编码不推帧，主进程 CPU 让给键鼠注入')
         ok(/startupBlack \|\| runtimeBlack/.test(captureSrc) &&
             /emitHealth\('black-frames'\)/.test(captureSrc),
             '黑帧不参与静止跳帧，启动与运行期转黑都发健康回退通知')
+        ok(/VIDEO_DEBUG_TAG/.test(captureSrc) && /抓屏 #/.test(captureSrc) &&
+            /主进程推帧 #/.test(captureSrc) && /健康状态产生/.test(captureSrc),
+            '主进程黑屏排查日志覆盖抓屏、跳帧判定、推帧与健康状态')
+        const ipcSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
+        ok(/VIDEO-DEBUG 2026-12-03-1404/.test(ipcSrc) && /健康通知转发渲染层/.test(ipcSrc) &&
+            /native-capture-start 结果/.test(ipcSrc),
+            'IPC 层黑屏排查日志覆盖采集启停与健康通知转发')
         const sysSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/system-ipc.js'), 'utf8')
         ok(/webContents\.send\('native-frame', frame\)/.test(sysSrc) &&
             !/frame\.toString\('base64'\)/.test(sysSrc),
