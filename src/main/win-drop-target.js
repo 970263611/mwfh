@@ -10,9 +10,15 @@
  *
  * 方案：另建一个属于本进程的原生 HWND 覆盖上传区，设置 WS_EX_ACCEPTFILES 并
  * DragAcceptFiles，让 Explorer 走传统 WM_DROPFILES 路径投递到这个自有窗口；
- * 对该窗口单独放行 WM_DROPFILES / WM_COPYGLOBALDATA，绕过 UIPI。窗口分层透明、
- * 不激活、不进任务栏，点击也由它接管并复用「选择文件」流程，因此不影响原有
- * 点击上传。非 Windows 或原生初始化失败时整条路径静默禁用，页面继续使用
+ * 对该窗口单独放行 WM_DROPFILES / WM_COPYGLOBALDATA / WM_COPYDATA 三个消息，
+ * 绕过 UIPI。三个决定成败的细节：
+ *   1) DragAcceptFiles 内部 RegisterDragDrop 要求 COM 处于 STA，主线程必须
+ *      OleInitialize，否则注册静默失败、消息永远不到；
+ *   2) 分层窗口里颜色键色/alpha=0 的像素会让鼠标穿透，窗口不绘制任何内容时
+ *      用颜色键透明等于整块失效，必须用非零 alpha（2）；
+ *   3) 不能带 WS_EX_NOACTIVATE，否则 OLE 拖放命中测试跳过该窗口。
+ * 窗口分层透明、不进任务栏，点击也由它接管并复用「选择文件」流程，因此不影响
+ * 原有点击上传。非 Windows 或原生初始化失败时整条路径静默禁用，页面继续使用
  * webUtils 的标准拖放实现。
  */
 
@@ -24,15 +30,19 @@ const logger = require('../core/logger')
 // Win32 消息与样式常量
 const WM_DROPFILES = 0x0233
 const WM_LBUTTONUP = 0x0202
+const WM_MOUSEMOVE = 0x0200
 const WM_COPYGLOBALDATA = 0x0049
+const WM_COPYDATA = 0x004A
 const MSGFLT_ALLOW = 1
 const WS_POPUP = 0x80000000
 const WS_EX_ACCEPTFILES = 0x00000010
 const WS_EX_TOOLWINDOW = 0x00000080
 const WS_EX_LAYERED = 0x00080000
-const WS_EX_NOACTIVATE = 0x08000000
-const LWA_COLORKEY = 0x00000001
+const LWA_ALPHA = 0x00000002
 const ERROR_CLASS_ALREADY_EXISTS = 1410
+const S_OK = 0
+const S_FALSE = 1
+const RPC_E_CHANGED_MODE = 0x80010106
 const SWP_NOACTIVATE = 0x0010
 const SWP_SHOWWINDOW = 0x0040
 const HWND_TOPMOST = 0xFFFFFFFF
@@ -53,6 +63,8 @@ let api = null
 let lastError = ''
 let lastSyncLogAt = 0
 let lastPumpErrorAt = 0
+let lastMoveLogAt = 0
+let oleInitedByUs = false
 
 /** 把 JS 字符串转成 Win32 宽字符缓冲区（含结尾 NUL） */
 function wide(text) {
@@ -95,6 +107,16 @@ function wndProc(target, msg, wParam, lParam) {
             try { handlers.onOpenDialog() } catch (err) { logger.error('DROP', '透明窗口点击处理失败', err) }
         }
         return 0
+    }
+    // 命中诊断：拖放期间鼠标经过上传区会触发 WM_MOUSEMOVE。日志里出现这条
+    // 而始终没有 WM_DROPFILES，说明窗口 hit-test 正常、是 OLE 投递或过滤的问题；
+    // 连这条都没有，则是透明窗口没盖到位置或被别的窗口挡住。5 秒限流避免刷屏。
+    if (msg === WM_MOUSEMOVE) {
+        const now = Date.now()
+        if (now - lastMoveLogAt >= 5000) {
+            lastMoveLogAt = now
+            logger.info('DROP', '鼠标命中透明窗口（hit-test 正常，拖放消息待投递）')
+        }
     }
     return api.DefWindowProcW(target, msg, wParam, lParam)
 }
@@ -194,8 +216,13 @@ function start(callbacks = {}) {
         const user32 = koffi.load('user32.dll')
         const kernel32 = koffi.load('kernel32.dll')
         const shell32 = koffi.load('shell32.dll')
+        const ole32 = koffi.load('ole32.dll')
 
-        const WndProcType = koffi.proto('uintptr WndProc(void *hwnd, uint32 msg, uintptr wParam, uintptr lParam)')
+        // 第一个参数必须是 uintptr 而不是 void *：koffi 回调里 void * 会传成
+        // object 指针，而 DefWindowProcW 等 API 的 hwnd 参数是 uintptr(number)，
+        // 把 object 传进去会抛 "Unexpected void * value, expected number"，导致
+        // 每条消息都处理失败、原生拖放路径整体不可用。hwnd 全程按数值传递。
+        const WndProcType = koffi.proto('uintptr WndProc(uintptr hwnd, uint32 msg, uintptr wParam, uintptr lParam)')
         const POINT = koffi.struct('MWFHDropPoint', {x: 'int32', y: 'int32'})
         const MSG = koffi.struct('MWFHDropMsg', {
             hwnd: 'uintptr',
@@ -240,6 +267,11 @@ function start(callbacks = {}) {
             DragQueryFileW: shell32.func('uint32 DragQueryFileW(uintptr hDrop, uint32 index, void *buffer, uint32 cch)'),
             DragFinish: shell32.func('void DragFinish(uintptr hDrop)'),
             DragAcceptFiles: shell32.func('void DragAcceptFiles(uintptr hwnd, bool accept)'),
+            // DragAcceptFiles 内部走 RegisterDragDrop，要求调用线程处于 STA。
+            // Node/Electron 主线程默认没有 COM 套间，注册会静默失败（窗口不收到
+            // WM_DROPFILES）。这里显式把本线程初始化为 STA，S_FALSE 表示已被初始化。
+            OleInitialize: ole32.func('int32 OleInitialize(void *reserved)'),
+            OleUninitialize: ole32.func('void OleUninitialize()'),
             GetLastError: kernel32.func('uint32 GetLastError()'),
             msgBuf: {hwnd: 0, message: 0, wParam: 0, lParam: 0, time: 0, pt: {x: 0, y: 0}, lResult: 0}
         }
@@ -261,6 +293,15 @@ function start(callbacks = {}) {
             lpszClassName: className,
             hIconSm: 0
         }
+        // DragAcceptFiles -> RegisterDragDrop 要求 STA。Electron 主线程的 COM
+        // 套间未初始化时注册会失败，窗口永远收不到 WM_DROPFILES。这里显式初始化；
+        // 返回 S_OK 表示本次初始化成功，S_FALSE 表示线程已是 STA（同样可用）。
+        // 其他值（如 RPC_E_CHANGED_MODE=0x80010106，线程已是 MTA）记录诊断但不中断，
+        // 仍尝试注册，避免把本来可用的场景直接禁用。
+        const oleHr = api.OleInitialize(null) >>> 0
+        oleInitedByUs = oleHr === S_OK
+        const oleOk = oleHr === S_OK || oleHr === S_FALSE
+
         const atom = api.RegisterClassExW(wc)
         if (!atom) {
             const err = api.GetLastError ? api.GetLastError() : 0
@@ -268,8 +309,10 @@ function start(callbacks = {}) {
             // 同类名已注册时直接用类名建窗，不因重建中断拖放能力
         }
 
+        // 去掉 WS_EX_NOACTIVATE：带该样式的窗口在 OLE 拖放命中测试里会被跳过，
+        // 鼠标拖文件经过上传区时不会把它当成放置目标。
         hwnd = api.CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES,
             className, null,
             WS_POPUP,
             0, 0, 1, 1,
@@ -277,22 +320,26 @@ function start(callbacks = {}) {
         )
         if (!hwnd) throw new Error('CreateWindowExW 失败')
 
-        // DragAcceptFiles 必须在窗口首次显示前调用；分层属性随后设置，
-        // 窗口不绘制任何内容，颜色键透明让整体 alpha 保持 255，避免部分系统
-        // 对 alpha 透明的分层窗口静默丢弃拖放消息。
+        // DragAcceptFiles 必须在窗口首次显示前调用。透明方式用 LWA_ALPHA + 小
+        // 而非零的 alpha：分层窗口里颜色键色/alpha=0 的像素会让鼠标消息穿透，
+        // 而窗口本身不绘制任何内容，用颜色键透明会导致整块区域 hit-test 失效。
+        // alpha=2（约 0.8%）肉眼不可见，但保留鼠标命中。
         api.DragAcceptFiles(hwnd, true)
-        const layered = api.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_COLORKEY)
+        const layered = api.SetLayeredWindowAttributes(hwnd, 0, 2, LWA_ALPHA)
         const allowDrop = api.ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, 0)
         const allowCopy = api.ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, 0)
+        const allowCopyData = api.ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, 0)
         api.ChangeWindowMessageFilter(WM_DROPFILES, MSGFLT_ALLOW)
         api.ChangeWindowMessageFilter(WM_COPYGLOBALDATA, MSGFLT_ALLOW)
+        api.ChangeWindowMessageFilter(WM_COPYDATA, MSGFLT_ALLOW)
 
         ipcMain.on('drop-rect', onDropRect)
         pumpTimer = setInterval(pump, 25)
         syncTimer = setInterval(sync, 120)
         active = true
         logger.info('DROP',
-            `Windows 原生透明拖放接收窗口已启用 hwnd=${hwnd} layered=${layered} filter=${allowDrop}/${allowCopy}`)
+            `Windows 原生透明拖放接收窗口已启用 hwnd=${hwnd} layered=${layered} ` +
+            `ole=0x${oleHr.toString(16)}(sta=${oleOk}) filter=${allowDrop}/${allowCopy}/${allowCopyData}`)
         return true
     } catch (err) {
         lastError = err.message
@@ -322,11 +369,13 @@ function stop() {
         }
         const koffi = require('koffi')
         if (wndProcPtr) koffi.unregister(wndProcPtr)
+        if (oleInitedByUs && api && typeof api.OleUninitialize === 'function') api.OleUninitialize()
     } catch { /* 退出期资源释放失败不影响主流程 */ }
     hwnd = 0
     wndProcPtr = null
     api = null
     dropRect = null
+    oleInitedByUs = false
 }
 
 /** 原生接收窗口是否成功启用 */

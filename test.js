@@ -3600,13 +3600,23 @@ async function runSuite() {
         const cfgSrc = fs.readFileSync(path.join(__dirname, 'src/main/ipc/config-ipc.js'), 'utf8')
         const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
         ok(/WM_DROPFILES = 0x0233/.test(dropSrc) && /WM_COPYGLOBALDATA = 0x0049/.test(dropSrc) &&
+            /WM_COPYDATA = 0x004A/.test(dropSrc) &&
             /MSGFLT_ALLOW = 1/.test(dropSrc) && /ChangeWindowMessageFilterEx/.test(dropSrc),
-            '原生窗口单独放行 WM_DROPFILES/WM_COPYGLOBALDATA，绕开 UIPI')
+            '原生窗口单独放行 WM_DROPFILES/WM_COPYGLOBALDATA/WM_COPYDATA 三消息，绕开 UIPI')
         ok(/DragAcceptFiles\(hwnd, true\)/.test(dropSrc) && /DragQueryFileW/.test(dropSrc) &&
             /DragFinish/.test(dropSrc), 'DragAcceptFiles 注册传统拖放并用 DragQueryFileW 取路径')
-        ok(/WS_EX_LAYERED \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE \| WS_EX_ACCEPTFILES/.test(dropSrc) &&
-            /SetLayeredWindowAttributes\(hwnd, 0, 255, LWA_COLORKEY\)/.test(dropSrc),
-            '接收窗口用颜色键透明（alpha 保持 255）、不激活、不进任务栏')
+        ok(/uintptr WndProc\(uintptr hwnd, uint32 msg, uintptr wParam, uintptr lParam\)/.test(dropSrc) &&
+            !/uintptr WndProc\(void \*hwnd/.test(dropSrc),
+            '窗口过程 hwnd 用 uintptr 而非 void*，避免 koffi 回调传 object 触发 expected number 错误')
+        ok(/OleInitialize\(null\)/.test(dropSrc) && /ole32\.dll/.test(dropSrc) &&
+            /oleInitedByUs/.test(dropSrc) && /OleUninitialize\(\)/.test(dropSrc),
+            'DragAcceptFiles 前把主线程初始化为 STA 并在退出时对称释放，修复注册静默失败')
+        ok(/WS_EX_LAYERED \| WS_EX_TOOLWINDOW \| WS_EX_ACCEPTFILES/.test(dropSrc) &&
+            /SetLayeredWindowAttributes\(hwnd, 0, 2, LWA_ALPHA\)/.test(dropSrc) &&
+            !/\| WS_EX_NOACTIVATE/.test(dropSrc),
+            '接收窗口用非零 alpha 透明保留鼠标 hit-test，且不带 NOACTIVATE 避免拖放被跳过')
+        ok(/WM_MOUSEMOVE/.test(dropSrc) && /鼠标命中透明窗口/.test(dropSrc),
+            '拖放命中诊断：鼠标经过透明窗口留痕，区分 hit-test 失败与 OLE 投递失败')
         ok(/ERROR_CLASS_ALREADY_EXISTS = 1410/.test(dropSrc) && /msgBuf: \{hwnd: 0/.test(dropSrc),
             '重复窗口类容错且 MSG 缓冲完整初始化，避免消息泵读脏数据')
         ok(/收到 WM_DROPFILES/.test(dropSrc) && /透明窗口对齐/.test(dropSrc) &&
@@ -3670,9 +3680,16 @@ async function runSuite() {
                 return () => 0
             }
         }
+        const fakeOle32 = {
+            func: (sig) => {
+                if (/OleInitialize/.test(sig)) return () => 0
+                if (/OleUninitialize/.test(sig)) return () => {}
+                return () => 0
+            }
+        }
         const fakeKoffi = {
             load: (name) => /shell32/.test(name) ? fakeShell32 : /kernel32/.test(name)
-                ? {func: () => () => 1} : fakeUser32,
+                ? {func: () => () => 1} : /ole32/.test(name) ? fakeOle32 : fakeUser32,
             proto: () => ({}),
             struct: () => ({}),
             pointer: () => ({}),
@@ -3711,11 +3728,15 @@ async function runSuite() {
                 }) === true && drop.available() === true,
                     'Windows 下原生接收窗口启动成功')
                 ok((captured.create[0] & 0x00080000) !== 0 && (captured.create[0] & 0x00000010) !== 0 &&
-                    captured.accept === true, '窗口带分层透明与 ACCEPTFILES 样式并注册拖放')
+                    (captured.create[0] & 0x08000000) === 0 && captured.accept === true,
+                    '窗口带分层透明与 ACCEPTFILES、无 NOACTIVATE 样式并注册拖放')
                 ok(captured.filters.some(([m, a]) => m === 0x0233 && a === 1) &&
-                    captured.filters.some(([m, a]) => m === 0x0049 && a === 1),
-                    'WM_DROPFILES 与 WM_COPYGLOBALDATA 均已放行')
+                    captured.filters.some(([m, a]) => m === 0x0049 && a === 1) &&
+                    captured.filters.some(([m, a]) => m === 0x004A && a === 1),
+                    'WM_DROPFILES、WM_COPYGLOBALDATA、WM_COPYDATA 三消息均已放行')
                 ok(typeof wndProcHandler === 'function', '长期窗口过程回调已注册')
+                wndProcHandler(424242, 0x0200, 0, 0)
+                ok(true, 'WM_MOUSEMOVE 命中诊断可安全处理')
 
                 wndProcHandler(424242, 0x0233, 999, 0)
                 ok(delivered && delivered.length === 2 && delivered[0] === files[0] && delivered[1] === files[1],
