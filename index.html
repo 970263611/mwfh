@@ -287,12 +287,12 @@
             color: #fff;
         }
 
-        /* 连接质量徽标：独立于控制条常驻左下角，收起后仍可见；点击唤出控制条 */
+        /* 连接质量徽标：独立于控制条常驻左上角，收起后仍可见；点击展开/收起控制条 */
         .watch-stats {
             position: absolute;
             left: 20px;
-            bottom: 18px;
-            z-index: 18;
+            top: 18px;
+            z-index: 25;
             display: inline-flex;
             align-items: center;
             height: 26px;
@@ -1236,7 +1236,7 @@
             <!-- 顶部浮动控制条：鼠标活动时淡入，静止后自动隐藏，不遮挡画面 -->
             <div class="watch-top-bar" id="watchTopBar">
                 <span class="watch-peer" id="watchPeerName">远程画面</span>
-                <button class="watch-collapse" onclick="collapseWatchBar()" title="收起控制条，点击左下角网速徽标唤回">收起</button>
+                <button class="watch-collapse" onclick="collapseWatchBar()" title="收起控制条，点击左上角网速徽标展开">收起</button>
                 <button class="watch-leave" onclick="disconnectWatch()">断开连接</button>
             </div>
             <div class="watch-stats" id="watchStats" title="连接质量：延迟 / 丢包 / 码率 / 帧率；点击唤出控制条" onclick="revealWatchBarFromStats()">采样中…</div>
@@ -1561,6 +1561,8 @@
         reportDropRect()
         window.addEventListener('resize', reportDropRect)
         if (typeof ResizeObserver === 'function') new ResizeObserver(reportDropRect).observe(wrap)
+        // 主进程原生窗口可能晚于页面就绪，每秒兜底上报一次，确保坐标最终同步
+        setInterval(reportDropRect, 1000)
 
         // 点击打开文件选择对话框
         wrap.onclick = async () => {
@@ -1676,15 +1678,17 @@
     // ========== 模式1：我观看别人（主控端） ==========
 
     let watchBarTimer = null
-    // 收起状态：手动收起后控制条彻底不随鼠标移动弹出，只有点击常驻网速徽标才唤回。
-    // 网速徽标独立于控制条常驻左下角，收起期间照常显示实时网速。
+    // 收起状态：手动收起后控制条彻底不随鼠标移动弹出，只有点击常驻网速徽标才展开。
+    // 网速徽标独立于控制条常驻左上角，收起期间照常显示实时网速。
     let watchBarCollapsed = false
+    // 固定展开：点徽标展开后控制条常驻，不再被 2.6 秒静止定时器收起；再点徽标收起。
+    let watchBarPinned = false
 
     /** hint 文案随收起状态切换 */
     function updateWatchHint() {
         const hint = document.getElementById('watchHint')
         if (hint) hint.textContent = watchBarCollapsed
-            ? '点击左下角网速徽标唤出控制条 · ESC 断开'
+            ? '点击左上角网速徽标展开控制条 · ESC 断开'
             : '移动鼠标显示控制 · ESC 断开'
     }
 
@@ -1693,7 +1697,7 @@
      * 手动收起后鼠标移动一律不唤回，避免画面边缘误触；只有点击网速徽标才显式唤回。
      */
     function revealWatchBar() {
-        if (watchBarCollapsed) return
+        if (watchBarCollapsed || watchBarPinned) return
         const bar = document.getElementById('watchTopBar')
         if (!bar) return
         bar.classList.add('visible')
@@ -1701,21 +1705,29 @@
         watchBarTimer = setTimeout(() => bar.classList.remove('visible'), 2600)
     }
 
-    /** 点击常驻网速徽标：解除收起并唤出控制条 */
+    /**
+     * 点击常驻网速徽标切换控制条：收起时展开并固定显示，已固定时再点收起。
+     * 固定显示不受静止定时器和鼠标移动影响，避免展开后一闪就没了。
+     */
     function revealWatchBarFromStats() {
-        if (!watchBarCollapsed) {
-            // 未收起时点击徽标同样唤出（控制条可能已被静止定时器隐藏）
-            revealWatchBar()
+        if (watchBarPinned) {
+            collapseWatchBar()
             return
         }
         watchBarCollapsed = false
+        watchBarPinned = true
         updateWatchHint()
-        revealWatchBar()
+        const bar = document.getElementById('watchTopBar')
+        if (!bar) return
+        clearTimeout(watchBarTimer)
+        watchBarTimer = null
+        bar.classList.add('visible')
     }
 
     /** 手动收起控制条：断开按钮挡画面时用，ESC 断开路径不受影响 */
     function collapseWatchBar() {
         watchBarCollapsed = true
+        watchBarPinned = false
         hideWatchBar()
         updateWatchHint()
     }
@@ -1809,8 +1821,9 @@
                 video.srcObject = null
             }
             mask.classList.remove('show')
-            // 控制条状态复位：下次观看默认自动弹出，不被上次的手动收起影响
+            // 控制条状态复位：下次观看默认自动弹出，不被上次的手动收起/固定展开影响
             watchBarCollapsed = false
+            watchBarPinned = false
             updateWatchHint()
             hideWatchBar()
             pushLog('RTC', `已断开与【${currentWatchTarget?.name}】的连接`, 'log-succ')

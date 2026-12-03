@@ -3569,14 +3569,18 @@ async function runSuite() {
             '两端会话起点：answer 落地与收到 offer 时分别计时')
         ok(/watch-collapse/.test(htmlSrc) && /function collapseWatchBar/.test(htmlSrc),
             '观看控制条含收起按钮：挡画面时可手动隐藏')
-        ok(/if \(watchBarCollapsed\) return/.test(htmlSrc) &&
+        ok(/if \(watchBarCollapsed \|\| watchBarPinned\) return/.test(htmlSrc) &&
             /function revealWatchBarFromStats/.test(htmlSrc),
-            '收起后鼠标移动一律不唤回，仅点击网速徽标显式唤出')
+            '收起后鼠标移动一律不唤回，仅点击网速徽标显式展开')
+        ok(/if \(watchBarPinned\) \{[\s\S]{0,40}collapseWatchBar\(\)/.test(htmlSrc) &&
+            /watchBarPinned = true/.test(htmlSrc) && /watchBarTimer = null/.test(htmlSrc),
+            '点徽标展开后控制条固定显示，再点徽标才收起')
         ok(/id="watchStats"[\s\S]{0,240}onclick="revealWatchBarFromStats\(\)"/.test(htmlSrc) &&
-            /\.watch-stats[\s\S]{0,220}position:\s*absolute/.test(htmlSrc),
-            '网速徽标独立于控制条常驻，收起期间仍可见且可点击唤回')
-        ok(/watchBarCollapsed = false/.test(htmlSrc) && /updateWatchHint\(\)/.test(htmlSrc),
-            '断开观看时复位收起状态与 hint 文案')
+            /\.watch-stats[\s\S]{0,160}left:\s*20px;\s*top:\s*18px/.test(htmlSrc),
+            '网速徽标常驻左上角，收起期间仍可见且可点击展开')
+        ok(/watchBarCollapsed = false/.test(htmlSrc) && /watchBarPinned = false/.test(htmlSrc) &&
+            /updateWatchHint\(\)/.test(htmlSrc),
+            '断开观看时复位收起与固定展开状态')
         ok(/renderLogPending/.test(htmlSrc) && /window\.ea\.onTraceShow/.test(htmlSrc),
             'trace-show 刷新合并：一帧内多条日志只触发一次全量重绘')
         ok(/\.modal-inner[\s\S]{0,120}max-height:\s*calc\(100vh - 40px\)/.test(htmlSrc) &&
@@ -3601,8 +3605,15 @@ async function runSuite() {
         ok(/DragAcceptFiles\(hwnd, true\)/.test(dropSrc) && /DragQueryFileW/.test(dropSrc) &&
             /DragFinish/.test(dropSrc), 'DragAcceptFiles 注册传统拖放并用 DragQueryFileW 取路径')
         ok(/WS_EX_LAYERED \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE \| WS_EX_ACCEPTFILES/.test(dropSrc) &&
-            /SetLayeredWindowAttributes\(hwnd, 0, 1, LWA_ALPHA\)/.test(dropSrc),
-            '接收窗口分层透明、不激活、不进任务栏')
+            /SetLayeredWindowAttributes\(hwnd, 0, 255, LWA_COLORKEY\)/.test(dropSrc),
+            '接收窗口用颜色键透明（alpha 保持 255）、不激活、不进任务栏')
+        ok(/ERROR_CLASS_ALREADY_EXISTS = 1410/.test(dropSrc) && /msgBuf: \{hwnd: 0/.test(dropSrc),
+            '重复窗口类容错且 MSG 缓冲完整初始化，避免消息泵读脏数据')
+        ok(/收到 WM_DROPFILES/.test(dropSrc) && /透明窗口对齐/.test(dropSrc) &&
+            /消息泵异常/.test(dropSrc),
+            '拖放接收与坐标对齐全链路留痕，追踪面板按 DROP 可排查')
+        ok(/GetCursorPos/.test(dropSrc) && /foreground \|\| inside/.test(dropSrc),
+            '鼠标进入上传区即置顶，拖放期间不受前台归属影响')
         ok(/process\.platform !== 'win32'/.test(dropSrc) && /logger\.warn\('DROP'/.test(dropSrc),
             '非 Windows 或原生初始化失败静默降级到前端标准拖放')
         ok(/dropTarget\.start\(/.test(mainSrc) && /dropTarget\.stop\(\)/.test(mainSrc) &&
@@ -3611,7 +3622,8 @@ async function runSuite() {
         ok(/ipcRenderer\.on\('native-file-drop'/.test(preSrc) && /reportDropRect: \(rect\)/.test(preSrc),
             'preload 把原生文件路径转成 file-drop 并暴露上传区坐标报告')
         ok(/function reportDropRect\(\)/.test(htmlSrc) && /window\.ea\.reportDropRect\(/.test(htmlSrc) &&
-            /ResizeObserver/.test(htmlSrc), '页面报告上传区坐标并跟随尺寸变化')
+            /ResizeObserver/.test(htmlSrc) && /setInterval\(reportDropRect, 1000\)/.test(htmlSrc),
+            '页面报告上传区坐标，跟随尺寸变化并每秒兜底同步')
         ok(/module\.exports = \{register, chooseFiles\}/.test(cfgSrc),
             '文件选择对话框导出供原生窗口点击复用')
 
@@ -3624,6 +3636,7 @@ async function runSuite() {
         let opened = 0
         let delivered = null
         let fgHandle = 0
+        let cursorInside = false
         const fakeUser32 = {
             func: (sig) => {
                 if (/RegisterClassExW/.test(sig)) return () => 1
@@ -3633,6 +3646,12 @@ async function runSuite() {
                 if (/SetLayeredWindowAttributes/.test(sig)) return () => true
                 if (/SetWindowPos/.test(sig)) return (h, after, x, y, w, ht) => captured.pos.push([after, x, y, w, ht])
                 if (/GetForegroundWindow/.test(sig)) return () => fgHandle
+                if (/GetCursorPos/.test(sig)) return (pt) => {
+                    if (!cursorInside) return false
+                    pt.x = 150
+                    pt.y = 250
+                    return true
+                }
                 if (/ShowWindow|DestroyWindow|TranslateMessage/.test(sig)) return () => true
                 if (/DefWindowProcW/.test(sig)) return () => 1
                 return () => 0
@@ -3713,6 +3732,11 @@ async function runSuite() {
                 rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
                 ok(captured.pos.length === 2 && captured.pos[1][0] === 0xFFFFFFFF,
                     '主窗口回到前台时透明窗口置顶，不被主窗口盖住')
+                fgHandle = 0
+                cursorInside = true
+                rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
+                ok(captured.pos.length === 3 && captured.pos[2][0] === 0xFFFFFFFF,
+                    '拖文件经过上传区时即使前台是对面窗口也保持置顶')
                 drop.stop()
                 ok(drop.available() === false && rectHandler === null,
                     '停止后释放回调、定时器与原生窗口')

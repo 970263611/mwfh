@@ -31,7 +31,8 @@ const WS_EX_ACCEPTFILES = 0x00000010
 const WS_EX_TOOLWINDOW = 0x00000080
 const WS_EX_LAYERED = 0x00080000
 const WS_EX_NOACTIVATE = 0x08000000
-const LWA_ALPHA = 0x00000002
+const LWA_COLORKEY = 0x00000001
+const ERROR_CLASS_ALREADY_EXISTS = 1410
 const SWP_NOACTIVATE = 0x0010
 const SWP_SHOWWINDOW = 0x0040
 const HWND_TOPMOST = 0xFFFFFFFF
@@ -50,6 +51,8 @@ let dropRect = null
 let handlers = {}
 let api = null
 let lastError = ''
+let lastSyncLogAt = 0
+let lastPumpErrorAt = 0
 
 /** 把 JS 字符串转成 Win32 宽字符缓冲区（含结尾 NUL） */
 function wide(text) {
@@ -76,22 +79,24 @@ function readDropFiles(hDrop) {
 }
 
 /** 窗口过程：只处理拖放文件与点击，其余交给默认过程 */
-function wndProc(target, msg, wParam) {
+function wndProc(target, msg, wParam, lParam) {
     if (msg === WM_DROPFILES) {
         const paths = readDropFiles(wParam)
         api.DragFinish(wParam)
+        logger.info('DROP', `收到 WM_DROPFILES：${paths.length} 个文件`, paths.join(' | '))
         if (paths.length && typeof handlers.onFiles === 'function') {
             try { handlers.onFiles(paths) } catch (err) { logger.error('DROP', '拖放文件派发失败', err) }
         }
         return 0
     }
     if (msg === WM_LBUTTONUP) {
+        logger.info('DROP', '透明窗口收到点击，打开文件选择对话框')
         if (typeof handlers.onOpenDialog === 'function') {
             try { handlers.onOpenDialog() } catch (err) { logger.error('DROP', '透明窗口点击处理失败', err) }
         }
         return 0
     }
-    return api.DefWindowProcW(target, msg, wParam, 0)
+    return api.DefWindowProcW(target, msg, wParam, lParam)
 }
 
 /** 消息泵：每轮取走本窗口全部待处理消息，不阻塞 Electron 主线程 */
@@ -104,6 +109,11 @@ function pump() {
         }
     } catch (err) {
         lastError = err.message
+        const now = Date.now()
+        if (now - lastPumpErrorAt >= 5000) {
+            lastPumpErrorAt = now
+            logger.warn('DROP', '消息泵异常：' + err.message)
+        }
     }
 }
 
@@ -137,8 +147,23 @@ function sync() {
             const handle = win.getNativeWindowHandle()
             if (handle && handle.length === 8) mainHandle = Number(handle.readBigUInt64LE(0))
         } catch { /* 原生句柄不可读时按非前台处理 */ }
-        const after = mainHandle && api.GetForegroundWindow() === mainHandle ? HWND_TOPMOST : HWND_NOTOPMOST
+        const foreground = !!(mainHandle && api.GetForegroundWindow() === mainHandle)
+        // 拖文件经过上传区时前台可能仍是对面的 Explorer，单看前台会把透明窗口
+        // 压回普通 Z 序而被 Electron 窗口盖住。鼠标在区域内时同样置顶。
+        const cursor = {x: 0, y: 0}
+        let inside = false
+        try {
+            if (api.GetCursorPos(cursor)) {
+                inside = cursor.x >= x && cursor.x <= x + w && cursor.y >= y && cursor.y <= y + h
+            }
+        } catch { /* 取鼠标位置失败按前台状态处理 */ }
+        const after = (foreground || inside) ? HWND_TOPMOST : HWND_NOTOPMOST
         api.SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        const now = Date.now()
+        if (now - lastSyncLogAt >= 5000) {
+            lastSyncLogAt = now
+            logger.info('DROP', `透明窗口对齐：x=${x} y=${y} ${w}x${h} scale=${scale} front=${foreground}`)
+        }
     } catch (err) {
         lastError = err.message
     }
@@ -208,13 +233,15 @@ function start(callbacks = {}) {
             SetLayeredWindowAttributes: user32.func('bool SetLayeredWindowAttributes(uintptr hwnd, uint32 key, uint8 alpha, uint32 flags)'),
             SetWindowPos: user32.func('bool SetWindowPos(uintptr hwnd, uintptr after, int32 x, int32 y, int32 cx, int32 cy, uint32 flags)'),
             GetForegroundWindow: user32.func('uintptr GetForegroundWindow()'),
+            GetCursorPos: user32.func('bool GetCursorPos(MWFHDropPoint *pt)'),
             ShowWindow: user32.func('bool ShowWindow(uintptr hwnd, int32 cmd)'),
             DestroyWindow: user32.func('bool DestroyWindow(uintptr hwnd)'),
             UnregisterClassW: user32.func('bool UnregisterClassW(void *className, uintptr instance)'),
             DragQueryFileW: shell32.func('uint32 DragQueryFileW(uintptr hDrop, uint32 index, void *buffer, uint32 cch)'),
             DragFinish: shell32.func('void DragFinish(uintptr hDrop)'),
             DragAcceptFiles: shell32.func('void DragAcceptFiles(uintptr hwnd, bool accept)'),
-            msgBuf: {}
+            GetLastError: kernel32.func('uint32 GetLastError()'),
+            msgBuf: {hwnd: 0, message: 0, wParam: 0, lParam: 0, time: 0, pt: {x: 0, y: 0}, lResult: 0}
         }
 
         const hInstance = kernel32.func('uintptr GetModuleHandleW(void *name)')(null)
@@ -235,7 +262,11 @@ function start(callbacks = {}) {
             hIconSm: 0
         }
         const atom = api.RegisterClassExW(wc)
-        if (!atom) throw new Error('RegisterClassExW 失败')
+        if (!atom) {
+            const err = api.GetLastError ? api.GetLastError() : 0
+            if (err !== ERROR_CLASS_ALREADY_EXISTS) throw new Error(`RegisterClassExW 失败 errno=${err}`)
+            // 同类名已注册时直接用类名建窗，不因重建中断拖放能力
+        }
 
         hwnd = api.CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
@@ -246,20 +277,22 @@ function start(callbacks = {}) {
         )
         if (!hwnd) throw new Error('CreateWindowExW 失败')
 
-        // 分层透明（alpha=1 视觉不可见但保留命中），放行 Explorer 的拖放消息
-        api.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)
+        // DragAcceptFiles 必须在窗口首次显示前调用；分层属性随后设置，
+        // 窗口不绘制任何内容，颜色键透明让整体 alpha 保持 255，避免部分系统
+        // 对 alpha 透明的分层窗口静默丢弃拖放消息。
         api.DragAcceptFiles(hwnd, true)
-        api.ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, 0)
-        api.ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, 0)
+        const layered = api.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_COLORKEY)
+        const allowDrop = api.ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, 0)
+        const allowCopy = api.ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, 0)
         api.ChangeWindowMessageFilter(WM_DROPFILES, MSGFLT_ALLOW)
         api.ChangeWindowMessageFilter(WM_COPYGLOBALDATA, MSGFLT_ALLOW)
 
         ipcMain.on('drop-rect', onDropRect)
-        // 页面可能先于本模块启动报告过坐标，取回缓存
         pumpTimer = setInterval(pump, 25)
         syncTimer = setInterval(sync, 120)
         active = true
-        logger.info('DROP', 'Windows 原生透明拖放接收窗口已启用（提权下绕过 UIPI）', `hwnd=${hwnd}`)
+        logger.info('DROP',
+            `Windows 原生透明拖放接收窗口已启用 hwnd=${hwnd} layered=${layered} filter=${allowDrop}/${allowCopy}`)
         return true
     } catch (err) {
         lastError = err.message

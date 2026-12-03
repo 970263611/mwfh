@@ -16,8 +16,8 @@
   - **开机自动启动**：Windows 写 HKCU Run 键（`app.setLoginItemSettings`，用户级免管理员）；macOS 走系统登录项（仅打包后的 app，dev 模式不注册）；Linux 手写 `~/.config/autostart/mwfh.desktop`。每次启动按 db 状态校正登录项路径，更新安装目录后自愈
   - **保持屏幕常亮**：`powerSaveBlocker('prevent-display-sleep')` 阻止熄屏、屏保、休眠与空闲自动锁屏（Windows `SetThreadExecutionState` / macOS `IOPMAssertion`）。只对空闲触发生效；安全软件或用户主动调 `LockWorkStation`、强制关机属系统行为，无法拦截。启动按 db 状态恢复，`before-quit` 释放电源请求
 - 清空日志与删除节点的确认改为风格化弹窗（`showConfirm`/`settleConfirm`），替代原生 `confirm()`，Windows 上与整体 UI 一致
-- **观看控制条可手动收起**：控制条挡住远端画面顶部内容时点「收起」完全隐藏，之后鼠标移动一律不再唤出；连接质量徽标独立常驻画面左下角，收起期间仍能看到网速，点徽标才显式唤回控制条。断开观看时状态自动复位
-- **Windows 提权下文件拖放**：应用以管理员权限运行（为点击系统级菜单）时，Explorer 是中等完整性级别，拖放消息被 UIPI 拦截、Electron 的 OLE 拖放也收不到。为此在 `uploadDom` 上叠加一个分层透明、不激活的原生 HWND，`DragAcceptFiles` 走传统 `WM_DROPFILES` 路径，并对该窗口单独放行 `WM_DROPFILES`/`WM_COPYGLOBALDATA`；取回的 Unicode 路径经 IPC 转成页面的 `file-drop` 事件。透明窗口覆盖区域也接管点击，复用同一个文件选择对话框；主窗口在前台时置顶、失去前台退回普通 Z 序，弹窗关闭时自动收起。非 Windows 或原生初始化失败时静默降级回前端标准拖放
+- **观看控制条可手动收起**：控制条挡住远端画面顶部内容时点「收起」完全隐藏，之后鼠标移动一律不再唤出；连接质量徽标独立常驻画面左上角，收起期间仍能看到网速。点徽标展开并固定控制条（不再被静止定时器收起），再点徽标收起。断开观看时状态自动复位
+- **Windows 提权下文件拖放**：应用以管理员权限运行（为点击系统级菜单）时，Explorer 是中等完整性级别，拖放消息被 UIPI 拦截、Electron 的 OLE 拖放也收不到。为此在 `uploadDom` 上叠加一个原生 HWND，`DragAcceptFiles` 走传统 `WM_DROPFILES` 路径，并对该窗口单独放行 `WM_DROPFILES`/`WM_COPYGLOBALDATA`；取回的 Unicode 路径经 IPC 转成页面的 `file-drop` 事件。窗口用颜色键透明（整体 alpha 保持 255）、不激活、不进任务栏；主窗口在前台或鼠标进入上传区时置顶，避免拖放期间被 Electron 窗口盖住；弹窗关闭时自动收起。页面每秒兜底上报上传区坐标，主进程按 `DROP` 分类留痕窗口启停、坐标对齐、消息过滤结果与收到的文件路径，追踪面板可直接排查。非 Windows 或原生初始化失败时静默降级回前端标准拖放
 - **会话剪贴板互通**：远控会话期间两端 1.5 秒轮询本地剪贴板，变化即经控制通道 `{t:'clip'}` 同步——主控端复制、被控端粘贴直接可用，反向亦然。收发两侧按内容去重防回环；读写走主进程 `clipboard` IPC，`file://` 页面不受 `navigator.clipboard` 安全上下文限制；单次同步上限 1MB 文本，会话断开自动停止
 - **连接质量实时徽标**：观看控制条常驻徽标，每 2 秒从 `getStats` 接收侧差分出 RTT、丢包率、码率、帧率；RTT>150ms、丢包>2% 或码率<1.5Mbps 时标黄提示。answer 落地开始采样，断开即停并清空
 - **日志单一出口 + 去重**：渲染层日志经 `addTrace` 转交主进程 `logger.writeTrace`，与主进程日志共用 `persistDb` + `trace-show` 一条链路——写库一次、推送一次；同秒同来源同正文的日志走 200 条滑窗去重，重复事件不再入库也不重复推送；渲染层不再自行 `renderLog`，由 `trace-show` 回调合并一帧内多条日志只重绘一次，杜绝条目重复与列表抖动
@@ -175,7 +175,7 @@ node tools/verify-native-capture.js    # 真机验证原生无光标采集帧链
 - **Z 本地抓屏后端**：三端按平台分派；Windows `BITMAPINFO` 32bpp + 负高度、`GetDIBits` 输出 BGRA；Linux 用真实 koffi 从 XImage 偏移读 depth/bytesPerLine、BGR→BGRA 转换含 alpha=255、多像素按行步进无越界；`available` 三端判定；`stop` 回收 helper、定时器与抓屏器
 - **X 断开即时感知与点击兜底**：禁用隐藏窗口的定时器节流、控制通道 onclose 立即触发统一断连、被控断开幂等只清理一次；Windows 按键是单条 SendInput 的纯按键（无同步 Sleep）、看门狗释放残留按键、复用 INPUT 缓冲与屏幕尺寸缓存
 - **AA 点击全链路端到端回放**：真实 `monitor.js` 采集一次单击带微动，全部事件送入可靠通道，再喂给真实 `input.js` 注入并解析 SendInput 的每条 INPUT；断言序列为 MOVE → 补位MOVE → DOWN → MOVE → UP、按下前补位精确、抬起是纯事件不插 MOVE，并覆盖控制事件先到的乱序场景
-- **AB 提权下原生拖放接收窗口**：mock koffi / Win32 消息真实加载 `win-drop-target.js`，验证透明窗口样式与 `DragAcceptFiles` 注册、`WM_DROPFILES`/`WM_COPYGLOBALDATA` 放行、窗口过程按 `DragQueryFileW` 取回全部 Unicode 路径（含中文路径与字符数/字节数换算）、点击复用文件选择、上传区坐标按 DIP 与缩放换算并对齐、前台置顶/非前台退回普通 Z 序、弹窗关闭归零收起、停止时释放回调与原生资源
+- **AB 提权下原生拖放接收窗口**：mock koffi / Win32 消息真实加载 `win-drop-target.js`，验证颜色键透明窗口样式与 `DragAcceptFiles` 注册时序、`WM_DROPFILES`/`WM_COPYGLOBALDATA` 放行、窗口过程按 `DragQueryFileW` 取回全部 Unicode 路径（含中文路径与字符数/字节数换算）、点击复用文件选择、上传区坐标按 DIP 与缩放换算并对齐、前台或鼠标进入上传区时置顶、弹窗关闭归零收起、重复窗口类容错、停止时释放回调与原生资源
 
 测试通过 mock 加载项目真实模块，不修改产品代码、不产生持久化副作用，可放心在每次改动后重复运行。
 
