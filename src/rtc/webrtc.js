@@ -549,8 +549,21 @@ async function startRtc(node, videoDom) {
             }
         }
         remoteStream.addTrack(e.track)
-        videoDom.srcObject = remoteStream
-        videoDom.play().catch(err => AppLog.error('RTC', '画面播放失败：' + err.message))
+        playRemoteVideo()
+    }
+
+    /**
+     * 绑定远端流并播放。多条轨道到达会多次触发：srcObject 只在变化时赋值，
+     * 避免同引用重复触发 load；play() 被新 load request 打断（AbortError）
+     * 属于流切换竞态，新流会照常播放，不报故障。
+     */
+    const playRemoteVideo = () => {
+        if (videoDom.srcObject !== remoteStream) videoDom.srcObject = remoteStream
+        const p = videoDom.play()
+        if (p) p.catch(err => {
+            if (err && err.name === 'AbortError') return
+            AppLog.error('RTC', '画面播放失败：' + err.message)
+        })
     }
 
     // 生成 offer，设置本地描述并等待 ICE 候选收集

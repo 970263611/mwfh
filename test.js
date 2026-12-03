@@ -819,15 +819,24 @@ async function runSuite() {
                 }
                 return peer
             }
-            const videoDom = {srcObject: null, play: () => Promise.resolve()}
+            const videoDom = {srcObject: null}
+            // 首次 play 被新流加载打断（AbortError 竞态），第二次是真实播放失败
+            const playErrs = [{name: 'AbortError', message: 'interrupted by a new load request'},
+                {name: 'TypeError', message: 'paused'}]
+            videoDom.play = () => Promise.reject(playErrs.shift())
+            const logErrs = []
+            r.sandbox.AppLog = {info(){}, success(){}, warn(){}, error: (tag, msg) => logErrs.push(msg)}
             const remoteTrack = {kind: 'video', playoutDelayHint: 5}
             await r.sandbox.startRtc({name: 'n', addr: 'a:1', secret: 's'}, videoDom)
             peer.ontrack({track: remoteTrack})
             peer.ontrack({track: {kind: 'audio'}})
+            await new Promise(resolve => setImmediate(resolve))
             ok(remoteTrack.playoutDelayHint === 0,
                 '远端视频轨道 playoutDelayHint=0，抖动时丢帧不积压')
             ok(videoDom.srcObject !== null, '低延迟设置后远端轨道仍正常播放')
             ok(/playoutDelayHint = 0/.test(rtcCode), '接收端低延迟播放代码就位')
+            ok(logErrs.length === 1 && /paused/.test(logErrs[0]),
+                'play 被新流打断（AbortError）不报故障，真实播放失败才写错误日志')
         }
         {
             // 自适应码率：实测吞吐偏低时降码率；静止画面不误判；定时器可回收
