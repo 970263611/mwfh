@@ -3638,6 +3638,10 @@ async function runSuite() {
             '拖放接收与坐标对齐全链路留痕，追踪面板按 DROP 可排查')
         ok(/GetCursorPos/.test(dropSrc) && /foreground \|\| inside/.test(dropSrc),
             '鼠标进入上传区即置顶，拖放期间不受前台归属影响')
+        ok(/GetCursorPos\(_Out_ MWFHDropPoint \*pt\)/.test(dropSrc) &&
+            /GetWindowRect\(uintptr hwnd, _Out_ MWFHDropRect \*rect\)/.test(dropSrc) &&
+            /PeekMessageW\(_Inout_ MWFHDropMsg \*msg/.test(dropSrc),
+            'koffi 输出结构体参数带 _Out_/_Inout_ 注解，原生写入才能回写 JS 对象（无注解恒为初始值）')
         ok(/process\.platform !== 'win32'/.test(dropSrc) && /logger\.warn\('DROP'/.test(dropSrc),
             '非 Windows 或原生初始化失败静默降级到前端标准拖放')
         ok(/dropTarget\.start\(/.test(mainSrc) && /dropTarget\.stop\(\)/.test(mainSrc) &&
