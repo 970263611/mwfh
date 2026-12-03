@@ -1474,8 +1474,8 @@
         saveFolderPath = await window.ea.getSaveFolderPath()
         currentNodeName = await window.ea.getNodeName()
         secretKey = await window.ea.getMySecret()
-        // 与 renderLog 一致：反转为时间正序，复制/打开位置的索引对齐展示顺序
-        logData = (await window.ea.getTraces()).slice().reverse()
+        // 与 renderLog 一致：最新在前，复制/打开位置的索引对齐展示顺序
+        logData = await window.ea.getTraces()
         // 公网 IPv6 展示
         publicIpv6 = await window.ea.getPublicIPv6()
         document.getElementById('publicIpv6Input').value = '[' + publicIpv6 + ']'
@@ -1882,9 +1882,8 @@
     function renderLog() {
         window.ea.getTraces()
             .then(traces => {
-                // 库内最新在前（unshift），展示层反转为时间正序：旧在上新在下，
-                // 同一秒内按落库先后排列，阅读顺序与事件发生顺序一致
-                logData = traces.slice().reverse()
+                // 库内最新在前（unshift），展示层保持倒序：最新在最上面
+                logData = traces
                 const box = document.getElementById('logBox')
                 if (logData.length === 0) {
                     box.innerHTML = '<div class="empty-tip">暂无交互记录</div>'
