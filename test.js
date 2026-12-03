@@ -3633,6 +3633,8 @@ async function runSuite() {
             '对齐日志打印坐标换算输入与鼠标命中状态，验证有无二次缩放')
         ok(/ERROR_CLASS_ALREADY_EXISTS = 1410/.test(dropSrc) && /msgBuf: \{hwnd: 0/.test(dropSrc),
             '重复窗口类容错且 MSG 缓冲完整初始化，避免消息泵读脏数据')
+        ok(/HWND_TOPMOST = 0xFFFFFFFFFFFFFFFFn/.test(dropSrc) && /HWND_NOTOPMOST = 0xFFFFFFFFFFFFFFFEn/.test(dropSrc),
+            'Z 序常量用 64 位 BigInt：HWND_TOPMOST=(HWND)-1，32 位截断值会被判无效句柄致 SetWindowPos 失败 1400')
         ok(/收到 WM_DROPFILES/.test(dropSrc) && /透明窗口对齐/.test(dropSrc) &&
             /消息泵异常/.test(dropSrc),
             '拖放接收与坐标对齐全链路留痕，追踪面板按 DROP 可排查')
@@ -3763,18 +3765,18 @@ async function runSuite() {
                 ok(opened === 1, '透明窗口点击复用文件选择流程')
                 rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
                 ok(captured.pos.length === 1 && captured.pos[0].slice(1).join(',') === '110,220,300,200',
-                    '上传区坐标按 DIP 与缩放换算为物理像素并对齐', JSON.stringify(captured.pos))
-                ok(captured.pos[0][0] === 0xFFFFFFFE, '主窗口非前台时透明窗口退回普通 Z 序')
+                    '上传区坐标按 DIP 与缩放换算为物理像素并对齐', JSON.stringify(captured.pos, (k, v) => typeof v === 'bigint' ? v.toString() : v))
+                ok(captured.pos[0][0] === 0xFFFFFFFFFFFFFFFEn, '主窗口非前台时透明窗口退回普通 Z 序')
                 rectHandler({}, {left: 0, top: 0, width: 0, height: 0})
                 ok(captured.pos.length === 1, '弹窗关闭后坐标归零，不再更新透明窗口')
                 fgHandle = 777
                 rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
-                ok(captured.pos.length === 2 && captured.pos[1][0] === 0xFFFFFFFF,
+                ok(captured.pos.length === 2 && captured.pos[1][0] === 0xFFFFFFFFFFFFFFFFn,
                     '主窗口回到前台时透明窗口置顶，不被主窗口盖住')
                 fgHandle = 0
                 cursorInside = true
                 rectHandler({}, {left: 10, top: 20, width: 300, height: 200})
-                ok(captured.pos.length === 3 && captured.pos[2][0] === 0xFFFFFFFF,
+                ok(captured.pos.length === 3 && captured.pos[2][0] === 0xFFFFFFFFFFFFFFFFn,
                     '拖文件经过上传区时即使前台是对面窗口也保持置顶')
                 drop.stop()
                 ok(drop.available() === false && rectHandler === null,
