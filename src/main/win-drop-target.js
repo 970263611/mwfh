@@ -202,10 +202,26 @@ function sync() {
                 inside = cursor.x >= x && cursor.x <= x + w && cursor.y >= y && cursor.y <= y + h
             }
         } catch { /* 取鼠标位置失败按前台状态处理 */ }
-        // 决定性诊断：鼠标确实在目标区内时，查鼠标点位下实际命中的窗口。
-        // 若不是本窗口，说明位置/DPI/遮挡有问题；若是本窗口却仍无拖放消息，
-        // 卡点就在 OLE 投递层。类名能直接指出挡住的是谁。
-        if (inside && api.WindowFromPoint && api.GetClassNameW) {
+        const after = (foreground || inside) ? HWND_TOPMOST : HWND_NOTOPMOST
+        api.SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        // 读窗口真实位置：若系统对坐标做了 DPI 虚拟化缩放，实际位置会偏离目标，
+        // 此时鼠标落在真实位置上而目标矩形判 inside=false，诊断必须以实际矩形为准。
+        const actual = {left: x, top: y, right: x + w, bottom: y + h}
+        try {
+            const rect = {left: 0, top: 0, right: 0, bottom: 0}
+            if (api.GetWindowRect(hwnd, rect) && rect.right > rect.left && rect.bottom > rect.top) {
+                actual.left = rect.left
+                actual.top = rect.top
+                actual.right = rect.right
+                actual.bottom = rect.bottom
+            }
+        } catch { /* 读不到按目标位置处理 */ }
+        const insideActual = cursor.x >= actual.left && cursor.x <= actual.right &&
+            cursor.y >= actual.top && cursor.y <= actual.bottom
+        // 决定性诊断：鼠标在目标矩形或窗口真实矩形内时，查鼠标点位下实际命中的
+        // 窗口与类名。命中的不是本窗口→被谁挡/DPI 错位一目了然；是本窗口却仍无
+        // 拖放消息→卡点在 OLE 投递层。
+        if ((inside || insideActual) && api.WindowFromPoint && api.GetClassNameW) {
             try {
                 const hitNow = Date.now()
                 if (hitNow - lastHitLogAt >= 5000) {
@@ -214,25 +230,23 @@ function sync() {
                     const nameBuf = Buffer.alloc(256 * 2)
                     const got = api.GetClassNameW(hit, nameBuf, 256)
                     const cls = got ? nameBuf.toString('utf16le', 0, got * 2) : '?'
-                    const rect = {left: 0, top: 0, right: 0, bottom: 0}
-                    api.GetWindowRect(hwnd, rect)
                     logger.info('DROP',
-                        `命中诊断：鼠标(${cursor.x},${cursor.y})在目标区内，命中的窗口=0x${Number(hit).toString(16)}` +
-                        `(类名=${cls}) 本窗口=0x${Number(hwnd).toString(16)} ` +
-                        `本窗口实际位置=(${rect.left},${rect.top})-(${rect.right},${rect.bottom}) ` +
+                        `命中诊断：鼠标(${cursor.x},${cursor.y}) 目标区=${inside} 实际区=${insideActual} ` +
+                        `命中的窗口=0x${Number(hit).toString(16)}(类名=${cls}) ` +
+                        `本窗口=0x${Number(hwnd).toString(16)} ` +
+                        `窗口实际位置=(${actual.left},${actual.top})-(${actual.right},${actual.bottom}) ` +
                         `目标位置=(${x},${y})-(${x + w},${y + h})`)
                 }
             } catch { /* 诊断失败不影响主流程 */ }
         }
-        const after = (foreground || inside) ? HWND_TOPMOST : HWND_NOTOPMOST
-        api.SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
         const now = Date.now()
         if (now - lastSyncLogAt >= 5000) {
             lastSyncLogAt = now
             logger.info('DROP',
                 `透明窗口对齐：x=${x} y=${y} ${w}x${h} | ` +
                 `内容区原点=(${bounds.x},${bounds.y}) 上传区CSS=(${dropRect.left},${dropRect.top}) ` +
-                `${dropRect.width}x${dropRect.height} scale=${scale} front=${foreground} inside=${inside}`)
+                `${dropRect.width}x${dropRect.height} scale=${scale} front=${foreground} ` +
+                `inside=${inside} 鼠标=(${cursor.x},${cursor.y}) 实际位置=(${actual.left},${actual.top})-(${actual.right},${actual.bottom})`)
         }
     } catch (err) {
         lastError = err.message

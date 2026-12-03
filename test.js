@@ -3622,8 +3622,9 @@ async function runSuite() {
             '强制命中测试返回 HTCLIENT，避免云桌面下分层窗口被判穿透')
         ok(/WindowFromPoint: user32\.func\('uintptr WindowFromPoint\(MWFHDropPoint pt\)'\)/.test(dropSrc) &&
             /GetClassNameW: user32\.func/.test(dropSrc) && /GetWindowRect: user32\.func/.test(dropSrc) &&
-            /命中诊断：鼠标\(/.test(dropSrc) && /本窗口实际位置=/.test(dropSrc),
-            '命中点位诊断：鼠标在目标区内时用 WindowFromPoint 查实际命中的窗口与类名，GetWindowRect 对比目标位置')
+            /命中诊断：鼠标\(/.test(dropSrc) && /窗口实际位置=/.test(dropSrc) &&
+            /insideActual/.test(dropSrc),
+            '命中点位诊断：鼠标在目标矩形或窗口真实矩形内时用 WindowFromPoint 查命中的窗口与类名，GetWindowRect 读取真实位置对比')
         ok(/窗口消息统计/.test(dropSrc) && /msgStat\[msg\]/.test(dropSrc),
             '窗口过程按 5 秒汇总收到的消息 ID，定位拖放最后一公里卡点')
         ok(/内容区原点=\(\$\{bounds\.x\},\$\{bounds\.y\}\)/.test(dropSrc) &&
