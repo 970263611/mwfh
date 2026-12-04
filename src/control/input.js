@@ -8,6 +8,7 @@
 
 const {screen} = require('electron')
 const logger = require('../core/logger')
+const secureBridge = require('../win/secure-input-bridge')
 
 const QMAX = 65535
 
@@ -225,6 +226,11 @@ function createWinBackend(koffi) {
     else inputBuf.writeUInt32LE(0, UNION_OFF + 20)
 
     function sendMouse(flags, dx, dy, data, time = 0) {
+        // SYSTEM helper 已连上时改走管道：它在 Winlogon 安全桌面上注入，
+        // 登录/锁屏界面的密码框才收得到；未连上则维持本进程注入。
+        if (secureBridge.ready()) {
+            return secureBridge.send({t: 'mouse', flags, dx, dy, data, time})
+        }
         inputBuf.writeInt32LE(dx | 0, UNION_OFF)
         inputBuf.writeInt32LE(dy | 0, UNION_OFF + 4)
         inputBuf.writeUInt32LE(data >>> 0, UNION_OFF + 8)
@@ -247,6 +253,7 @@ function createWinBackend(koffi) {
 
     function setCursor(px, py) {
         if (!Number.isFinite(px) || !Number.isFinite(py)) return false
+        if (secureBridge.ready()) return secureBridge.send({t: 'move', x: px, y: py})
         try {
             const ok = SetCursorPos(px, py)
             if (!ok) captureDiag(`SetCursorPos(${px},${py})`)
@@ -256,6 +263,7 @@ function createWinBackend(koffi) {
 
     // 多事件批次：一次 SendInput 原子投递，事件顺序与真实鼠标一致
     function sendBatch(items) {
+        if (secureBridge.ready()) return secureBridge.send({t: 'batch', items})
         const buf = Buffer.alloc(INPUT_SIZE * items.length)
         items.forEach((it, i) => {
             const off = i * INPUT_SIZE
@@ -327,6 +335,9 @@ function createWinBackend(koffi) {
                 scanCache.set(k.w, scan)
             }
             const flags = (k.ext ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP)
+            if (secureBridge.ready()) {
+                return secureBridge.send({t: 'key', vk: k.w, scan, flags})
+            }
             keybdEvent(k.w, scan, flags, 0)
             return true
         },

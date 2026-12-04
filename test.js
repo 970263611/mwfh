@@ -3859,6 +3859,96 @@ async function runSuite() {
         }
     }
 
+    // ========== AC. Windows 登录/锁屏安全桌面输入桥接 ==========
+    console.log('\n[AC] 安全桌面输入桥接（登录界面可输入密码）')
+    {
+        const bridgeCode = fs.readFileSync(path.join(__dirname, 'src/win/secure-input-bridge.js'), 'utf8')
+        const helperCode = fs.readFileSync(path.join(__dirname, 'src/win/secure-input-helper.js'), 'utf8')
+        const inputSrc = fs.readFileSync(path.join(__dirname, 'src/control/input.js'), 'utf8')
+        const mainSrc = fs.readFileSync(path.join(__dirname, 'src/main/main.js'), 'utf8')
+
+        ok(/winlogon\.exe/.test(bridgeCode) && /CreateProcessAsUserW/.test(bridgeCode),
+            '从 winlogon 复制 SYSTEM token 并以 CreateProcessAsUser 拉起 helper')
+        ok(/enableDebugPrivilege/.test(bridgeCode) && /SeDebugPrivilege/.test(bridgeCode),
+            '提权 SeDebugPrivilege 才能打开 winlogon 令牌')
+        ok(/ProcessIdToSessionId/.test(bridgeCode) && /WTSGetActiveConsoleSessionId/.test(bridgeCode),
+            '按当前会话匹配 winlogon，避免注入到其他会话')
+        ok(/ELECTRON_RUN_AS_NODE/.test(bridgeCode),
+            'helper 用 ELECTRON_RUN_AS_NODE 以纯 Node 运行，不启动第二份 Electron')
+        ok(/net\.createServer/.test(bridgeCode) && /\\\\\\\\\.\\\\pipe\\\\/.test(bridgeCode),
+            '主进程建命名管道，helper 连上后转发输入事件')
+
+        ok(/OpenInputDesktop/.test(helperCode) && /SetThreadDesktop/.test(helperCode),
+            'helper 切到当前输入桌面（含 Winlogon）后再注入')
+        ok(/desktopName/.test(helperCode) && /UOI_NAME/.test(helperCode),
+            'helper 记录桌面名变化，锁屏/解锁切换可诊断')
+        ok(/case 'key'/.test(helperCode) && /case 'batch'/.test(helperCode) && /keybdEvent/.test(helperCode),
+            'helper 覆盖按键与鼠标批次两类注入')
+
+        // Pipeline 注入点：4 条注入路径都先问 helper 是否 ready
+        const secureCalls = (inputSrc.match(/secureBridge\.ready\(\)/g) || []).length
+        ok(secureCalls >= 4, 'Windows 后端移动/鼠标/批次/按键 4 条注入路径均接入桥接',
+            `ready() 调用数=${secureCalls}`)
+        ok(/secureBridge\.start\(\)/.test(mainSrc) && /secureBridge\.stop\(\)/.test(mainSrc),
+            '主进程启动时拉起桥接、退出时释放 SYSTEM 进程句柄')
+
+        // helper 注入逻辑 mock 验证：切桌面 + 按 VK/扫描码注入
+        {
+            const calls = {desk: 0, keys: [], batch: 0}
+            const fakeNet = {
+                connect: () => ({
+                    setNoDelay: () => {},
+                    on: (ev, fn) => { if (ev === 'data') calls.dataHandler = fn },
+                    writable: true
+                })
+            }
+            const fakeApi = {
+                OpenInputDesktop: () => 123,
+                SetThreadDesktop: () => { calls.desk++; return true },
+                CloseDesktop: () => true,
+                GetUserObjectInformationW: (h, idx, buf, len, needed) => {
+                    const name = Buffer.from('Winlogon\0', 'utf16le')
+                    name.copy(buf)
+                    needed.writeUInt32LE(name.length, 0)
+                    return true
+                },
+                GetLastError: () => 0,
+                SendInput: (n) => { calls.batch += n; return n },
+                keybd_event: (vk, scan, flags) => calls.keys.push([vk, scan, flags]),
+                SetCursorPos: () => true
+            }
+            const sandbox = {
+                require: (m) => {
+                    if (m === 'net') return fakeNet
+                    if (m === 'koffi') return {
+                        load: () => ({
+                            func: (sig) => {
+                                const name = sig.match(/\b(OpenInputDesktop|SetThreadDesktop|CloseDesktop|GetUserObjectInformationW|SendInput|keybd_event|SetCursorPos|GetLastError)\b/)[1]
+                                return (...args) => fakeApi[name](...args)
+                            }
+                        })
+                    }
+                    if (m === 'fs') return {appendFileSync: () => {}}
+                    return {}
+                },
+                process: {arch: 'x64', argv: ['node', 'helper', '\\\\.\\pipe\\t', ''], pid: 1, exit: () => {}},
+                Buffer, Date, JSON, setTimeout: () => ({unref: () => {}}), console
+            }
+            vm.createContext(sandbox)
+            vm.runInContext(helperCode, sandbox)
+            // 直接调注入函数：模拟收到一条 keydown 与一条批次
+            sandbox.inject({t: 'key', vk: 0x41, scan: 30, flags: 0})
+            sandbox.inject({t: 'key', vk: 0x41, scan: 30, flags: 2})
+            sandbox.inject({t: 'batch', items: [
+                {flags: 0x0801, dx: 100, dy: 200, data: 0, time: 0},
+                {flags: 0x0002, dx: 0, dy: 0, data: 0, time: 0}
+            ]})
+            ok(calls.desk >= 3 && calls.keys.length === 2 && calls.keys[0][0] === 0x41 && calls.keys[1][2] === 2,
+                'helper 每条事件先切输入桌面，按键带 VK/扫描码/抬起标志注入')
+            ok(calls.batch === 2, '鼠标批次按 INPUT 条数投递')
+        }
+    }
+
     console.log(`\n结果：通过 ${pass}，失败 ${fail}`)
     process.exitCode = fail === 0 ? 0 : 1
 }

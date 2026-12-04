@@ -34,6 +34,7 @@ const http = require('./http')
 const power = require('./ipc/power-ipc')
 const configIpc = require('./ipc/config-ipc')
 const dropTarget = require('./win-drop-target')
+const secureBridge = require('../win/secure-input-bridge')
 
 ctx.app = app
 ctx.args = parseAppArgs()
@@ -61,6 +62,11 @@ app.whenReady().then(async () => {
         // Windows 提权后 Explorer 的拖放消息被 UIPI 拦截，启动原生透明接收窗口。
         // 文件路径统一经 native-file-drop 推给页面，点击透明窗口复用文件选择对话框。
         if (process.platform === 'win32') {
+            // 登录/锁屏是 Winlogon 安全桌面，管理员进程的注入到不了那里；
+            // 拉起 SYSTEM helper 转发键鼠，失败时自动回退本进程注入。
+            // 不 await：helper 拉起失败不应阻塞应用启动。
+            secureBridge.start()
+
             const sendFiles = (paths) => {
                 const current = ctx.win
                 if (paths && paths.length && current && !current.isDestroyed()) {
@@ -86,6 +92,7 @@ app.on('before-quit', () => {
     ctx.quitting = true
     power.stopKeepAwake()
     dropTarget.stop()
+    secureBridge.stop()
     logger.unbindWindow()
 })
 

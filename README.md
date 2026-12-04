@@ -104,6 +104,8 @@ Windows 流式移动用 `SetCursorPos` 定位（失败限流写日志）；**按
 
 **注入拒绝诊断（UIPI）**：Windows 不允许普通权限进程在前台为提权窗口（UAC/任务管理器/系统级菜单等）期间注入输入——`SetCursorPos` 返回 FALSE、`SendInput` 被静默丢弃，表现为「桌面图标/右键菜单/系统级菜单左键点不了、右键后全卡死」，而日志只见事件到达不见注入结果。为此后端在每次 `SetCursorPos`/`SendInput`（单条与批次）失败时立即读取 `GetLastError`，并枚举前台窗口 PID 与其提权状态（`OpenProcessToken`+`TokenElevation`），拼成诊断串；`down/up` 注入失败写 warn 留痕（`按下注入被拒绝/抬起注入被拒绝：errno=5，前台 pid=xxxx 提权`）。启动就绪日志标明本进程提权状态，普通权限时直接提示以管理员重启被控端——被控端提权后前台提权窗口不再拦截注入，与 TeamViewer/AnyDesk 服务模式同一架构。
 
+**登录/锁屏安全桌面**：Winlogon 桌面与普通桌面相互隔离，管理员进程的线程附加在 Default 桌面，`keybd_event`/`SendInput` 全部投到 Default，登录界面密码框一个字符都收不到——表现是普通桌面一切正常、唯独登录页输入失效。启动时主进程从当前会话的 `winlogon.exe` 复制 SYSTEM primary token（`SeDebugPrivilege` + `DuplicateTokenEx`），用 `CreateProcessAsUserW` 拉起 `src/win/secure-input-helper.js`；helper 以 SYSTEM 身份对每条事件 `OpenInputDesktop` + `SetThreadDesktop`，注入才真正落到当前接收输入的桌面（登录/锁屏切换时桌面名变化也能跟上）。事件经命名管道 `\\.\pipe\mwfh-secure-input-<pid>` 从主进程转发（`src/win/secure-input-bridge.js`），VK/扫描码/标志位已由 `input.js` 换算好，helper 不解释按键语义，只负责切桌面与调 Win32 注入。未提权、找不到 winlogon、原生调用失败等任何异常一律静默降级回本进程注入，不影响普通桌面控制；helper 30 秒连不上管道即自杀，避免残留 SYSTEM 进程。`Ctrl+Alt+Del` 属于系统保留的 SAS 序列，`SendInput` 无法注入，仍需物理按键——这是 Windows 的安全设计，非本工具缺陷。
+
 双击用浏览器原生 `mousedown.detail` 作为系统级信号，不靠网络到达时间或落点距离猜测：主控端把 detail（单击 1、双击第二下 2）随 down/up 透传。macOS 后端对每个鼠标事件 setField `kCGMouseEventClickState=detail`（clickState 是系统判双击的直接字段，缺失时每次按下都被当第一次点击，双击必然失效）。Windows 双击混合判定：系统按「两次 DOWN 时间差 < `GetDoubleClickTime()`（启动时实测并写日志）+ 位置差 < 容差」判双击。move 分流后到达间隔通常几十~二百 ms，远小于阈值——此时 time 传 0 由系统填真实单调时刻，事件序列与真人双击完全一致；只有网络把到达间隔拖过「阈值-60ms」时才回溯 `MOUSEINPUT.time`（即 `MSG.time`）到第一下 +60ms/下，强制命中。位置吸附回第一下锚点；up 恒为真实时刻（up 时间对双击判定无作用），全序列单调。注入日志输出每次连击的「间隔/阈值/真实或回溯」，端到端延迟同时输出原始值与净值（减去会话最小值，消除两机时钟偏差）。该字段只回溯时间戳、不延迟投递，也不阻塞主线程。无 detail 的旧事件格式仍走原来的即时 pure down/up。Linux 只做落点吸附。看门狗与销毁时清理锚点与时间戳状态，断连不补发迟到的单击。`contextmenu` 拦截挂在 window 而非仅视频元素，避免黑边/工具栏处的浏览器原生菜单抢焦点触发 `handleBlur → releaseAll`。
 
 建连侧：ICE 静默 200ms / 最长 1200ms 结束收集；不配置公网 STUN（节点走局域网 HTTP 发现、公网走 IPv6 直连，两者靠 host 候选即可），避免 Docker/VMware 的 bridge100 虚拟网卡在私网/ULA 地址上 STUN binding 超时刷屏；候选池为 0 不预建。收集时过滤 loopback、link-local、ULA IPv6（`fda2:` 等）候选，只把物理网卡与公网地址发给对端，杜绝 ICE 选中虚拟网卡链路导致「视频通但控制失效」；过滤数量写进追踪日志。被控端收到请求即预热注入器并显示提示，不等系统选屏弹窗；心跳检测周期 500ms、超时 10 秒、握手宽限 15 秒，控制与移动通道同时发送。
@@ -219,7 +221,7 @@ node tools/verify-native-capture.js    # 真机验证原生无光标采集帧链
 
 ## 目录结构
 
-源码按职责分层到 `src/` 五个目录，根目录只保留入口页面、配置、文档与测试：
+源码按职责分层到 `src/` 六个目录，根目录只保留入口页面、配置、文档与测试：
 
 ```text
 src/core/                    通用基础设施（不依赖业务层，单向被上层引用）
@@ -244,6 +246,9 @@ src/main/                    主进程业务编排
 src/control/                 被控端键鼠与采集（koffi FFI）
   input.js                   键鼠注入（Windows/macOS/Linux）
   native-capture.js          三端无光标屏幕采集（GDI / X11 / ScreenCaptureKit）
+src/win/                     Windows 安全桌面输入（仅 win32，失败静默降级）
+  secure-input-bridge.js     主进程侧：SYSTEM helper 拉起 + 命名管道转发
+  secure-input-helper.js     SYSTEM 侧：切 Winlogon 输入桌面后注入键鼠
 src/rtc/                     WebRTC 通信（渲染层脚本）
   webrtc.js                  PeerConnection / DataChannel / 心跳保活 / 自适应码率
 src/renderer/                渲染层脚本
