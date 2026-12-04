@@ -1567,9 +1567,18 @@
      */
     function reportDropRect() {
         if (!window.ea || typeof window.ea.reportDropRect !== 'function') return
+        // 远程控制全屏期间收起原生透明接收窗口：主控全屏视频与被控提示遮罩
+        // 都盖住主面板，上传区虽仍在 DOM 里但已不可见，getBoundingClientRect
+        // 仍返回非零值。若照常上报，置顶透明窗口会停在上传区旧坐标上，远程
+        // 控制时点到该区域就被它拦截并弹出文件选择对话框。
+        const watchMask = document.getElementById('watchScreenMask')
+        const ctrlMask = document.getElementById('controlledScreenMask')
+        const inRemoteSession =
+            (watchMask && watchMask.classList.contains('show')) ||
+            (ctrlMask && ctrlMask.classList.contains('show'))
         // 任何弹窗打开期间收起原生透明接收窗口：窗口置顶于上传区，会拦截
         // 弹窗遮罩与列表的点击，必须上报零尺寸让主进程隐藏它
-        if (document.querySelector('.modal.show')) {
+        if (inRemoteSession || document.querySelector('.modal.show')) {
             window.ea.reportDropRect({left: 0, top: 0, width: 0, height: 0})
             return
         }
@@ -1587,6 +1596,19 @@
         reportDropRect()
         window.addEventListener('resize', reportDropRect)
         if (typeof ResizeObserver === 'function') new ResizeObserver(reportDropRect).observe(wrap)
+        // 进入/退出全屏远程控制的入口分散在连接、断开、ESC、异常断连等多处，
+        // 直接监听两个遮罩的 class 变化即时同步，不等 1 秒兜底，避免这段窗口期
+        // 内透明窗口仍置顶覆盖上传区、点击误触发打开文件。
+        if (typeof MutationObserver === 'function') {
+            for (const id of ['watchScreenMask', 'controlledScreenMask']) {
+                const mask = document.getElementById(id)
+                if (mask) {
+                    new MutationObserver(reportDropRect).observe(mask, {
+                        attributes: true, attributeFilter: ['class']
+                    })
+                }
+            }
+        }
         // 主进程原生窗口可能晚于页面就绪，每秒兜底上报一次，确保坐标最终同步
         setInterval(reportDropRect, 1000)
 
